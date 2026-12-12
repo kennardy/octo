@@ -179,10 +179,11 @@ jobs:
           OCTO_ACOUSTID_APPLICATION_KEY: ${{ secrets.OCTO_ACOUSTID_APPLICATION_KEY }}
         run: |
           if [ -z "$(printf '%s' "$OCTO_ACOUSTID_APPLICATION_KEY" | tr -d '[:space:]')" ]; then
-            echo "::error::The OCTO_ACOUSTID_APPLICATION_KEY secret is empty. The octo image carries Octo's own AcoustID key; set the secret (gh secret set OCTO_ACOUSTID_APPLICATION_KEY) and run this again."
-            exit 1
+            echo "::warning::OCTO_ACOUSTID_APPLICATION_KEY secret is empty; building without built-in AcoustID key (configure your own key in Octo UI)."
+            exit 0
           fi
           echo "arg=OCTO_ACOUSTID_KEY_SHA256=$(printf '%s' "$OCTO_ACOUSTID_APPLICATION_KEY" | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "require=OCTO_REQUIRE_ACOUSTID_KEY=1" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -213,9 +214,9 @@ jobs:
             ${{ matrix.image.build_args }}
             ${{ steps.ytdlp.outputs.arg }}
             ${{ steps.acoustid.outputs.arg }}
-            ${{ matrix.image.name == 'octo' && 'OCTO_REQUIRE_ACOUSTID_KEY=1' || '' }}
+            ${{ steps.acoustid.outputs.require }}
           secrets: |
-            ${{ matrix.image.name == 'octo' && format('acoustid_key={0}', secrets.OCTO_ACOUSTID_APPLICATION_KEY) || '' }}
+            ${{ matrix.image.name == 'octo' && secrets.OCTO_ACOUSTID_APPLICATION_KEY != '' && format('acoustid_key={0}', secrets.OCTO_ACOUSTID_APPLICATION_KEY) || '' }}
           provenance: mode=min
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.image.suffix }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.platform.arch }}
