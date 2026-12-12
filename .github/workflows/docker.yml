@@ -183,7 +183,7 @@ jobs:
             exit 0
           fi
           echo "arg=OCTO_ACOUSTID_KEY_SHA256=$(printf '%s' "$OCTO_ACOUSTID_APPLICATION_KEY" | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          echo "require=OCTO_REQUIRE_ACOUSTID_KEY=1" >> "$GITHUB_OUTPUT"
+          echo "require=1" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -214,7 +214,7 @@ jobs:
             ${{ matrix.image.build_args }}
             ${{ steps.ytdlp.outputs.arg }}
             ${{ steps.acoustid.outputs.arg }}
-            ${{ steps.acoustid.outputs.require }}
+            ${{ steps.acoustid.outputs.require == '1' && 'OCTO_REQUIRE_ACOUSTID_KEY=1' || '' }}
           secrets: |
             ${{ matrix.image.name == 'octo' && secrets.OCTO_ACOUSTID_APPLICATION_KEY != '' && format('acoustid_key={0}', secrets.OCTO_ACOUSTID_APPLICATION_KEY) || '' }}
           provenance: mode=min
