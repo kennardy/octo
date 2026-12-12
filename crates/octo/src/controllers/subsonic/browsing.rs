@@ -258,9 +258,31 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         .as_ref()
         .and_then(|links| links.deezer_artist_id.as_deref())
     {
-        metadata
+        let direct = metadata
             .get_artist_albums_by_catalog_id(&artist_name, deezer_id)
-            .await
+            .await;
+        if !direct.is_empty() || !metadata.catalog_searches_stand_in() {
+            direct
+        } else {
+            // Deezer is unreachable and Apple cannot map this raw Deezer id; search by name.
+            let deezer_artists: Vec<_> = metadata
+                .search_artists(&artist_name, 5)
+                .await
+                .into_iter()
+                .filter(|found| SongIdentity::same_artist_name(&found.name, &artist_name))
+                .collect();
+            if let Some(deezer_artist) = deezer_artists.first()
+                && SongIdentity::same_artist_name(&deezer_artist.name, &artist_name)
+            {
+                let provider = deezer_artist.external_provider.as_deref().unwrap_or_default();
+                let external_id = deezer_artist.external_id.as_deref().unwrap_or_default();
+                metadata
+                    .get_artist_albums_for_library(provider, external_id, Some(&local_album_titles))
+                    .await
+            } else {
+                Vec::new()
+            }
+        }
     } else {
         // The first hit is not reliably this artist: a bigger act whose name contains this one
         // can come first. Of the few asked for, the one with this exact name is.

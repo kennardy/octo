@@ -13,18 +13,33 @@
 //! read under the other.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::services::apple::ApplePace;
 
 /// Network failures in a row that make Deezer unreachable.
 pub const FAILURES_TO_UNREACHABLE: u32 = 3;
+
+/// Minimum time between two counted network failures so one concurrent search burst cannot
+/// flip the catalog to unreachable on a single transient proxy blip.
+pub const FAILURE_MIN_SPACING: Duration = Duration::from_secs(2);
+
+/// Cooldown schedule for probing `/infos` while Deezer is unreachable.
+pub const UNREACHABLE_PROBE_DELAYS: &[Duration] = &[
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
 
 /// Pages answered from Apple between two reads of `/infos` nothing waits on.
 pub const PAGES_PER_REREAD: u32 = 20;
@@ -135,6 +150,9 @@ pub struct ReachStatus {
 struct State {
     reach: Reach,
     failures: u32,
+    /// When the previous counted network failure arrived; another within
+    /// [`FAILURE_MIN_SPACING`] belongs to the same concurrent wave.
+    last_failure_at: Option<Instant>,
     /// Bumped by every applied `/infos` answer and every set of catalog rows; an `/infos` answer
     /// from a read started before the last of them is dropped. Answers and failures of other
     /// requests leave it alone: they say whether Deezer answers, which an `/infos` answer says too.
@@ -147,6 +165,10 @@ struct State {
     changed: bool,
     /// Pages answered from Apple since the last read nothing waits on started.
     pages: u32,
+    /// Consecutive silent probes since entering [`Reach::Unreachable`].
+    unreachable_probes: u32,
+    /// When [`Reach::Unreachable`] was entered or last probed.
+    last_probe_at: Option<Instant>,
 }
 
 /// A read of `/infos` in flight, joined by the reads asked for while it runs.
@@ -160,6 +182,7 @@ struct Reading {
 pub struct DeezerReach {
     state: Mutex<State>,
     switches: watch::Sender<u64>,
+    reach_notify: Arc<Notify>,
     reader: OnceLock<Arc<dyn InfosReader>>,
     reading: Mutex<Option<Reading>>,
     reads: std::sync::atomic::AtomicU64,
@@ -173,19 +196,28 @@ impl DeezerReach {
             state: Mutex::new(State {
                 reach: Reach::Unknown,
                 failures: 0,
+                last_failure_at: None,
                 seen: 0,
                 settled: None,
                 generation: 0,
                 read_needed: true,
                 changed: false,
                 pages: 0,
+                unreachable_probes: 0,
+                last_probe_at: None,
             }),
             switches,
+            reach_notify: Arc::new(Notify::new()),
             reader: OnceLock::new(),
             reading: Mutex::new(None),
             reads: std::sync::atomic::AtomicU64::new(0),
             pace,
         }
+    }
+
+    fn probe_delay(probes: u32) -> Duration {
+        let idx = usize::try_from(probes).unwrap_or(usize::MAX);
+        UNREACHABLE_PROBE_DELAYS[idx.min(UNREACHABLE_PROBE_DELAYS.len() - 1)]
     }
 
     /// How `/infos` is read; set once, before the first request.
@@ -222,32 +254,56 @@ impl DeezerReach {
 
     /// What happened to a request the door sent to Deezer's API.
     pub fn observe(self: &Arc<Self>, outcome: &Outcome) {
-        let start_read = {
+        let now = Instant::now();
+        let (start_read, notify) = {
             let mut state = self.state.lock();
             match outcome {
-                Outcome::NotSent => false,
+                Outcome::NotSent => (false, false),
                 Outcome::Answered(_) => {
                     state.failures = 0;
+                    state.last_failure_at = None;
+                    state.unreachable_probes = 0;
+                    state.last_probe_at = None;
                     if matches!(state.reach, Reach::Unreachable { .. }) {
                         state.changed = true;
                         self.set(&mut state, Reach::Unknown);
-                        true
+                        (true, true)
                     } else {
-                        false
+                        (false, false)
                     }
                 }
                 Outcome::NetworkFailed(error) => {
+                    // Once Deezer is confirmed Open, collapse a concurrent burst of failures from
+                    // one transient proxy blip into a single counted failure. While Unknown/Closed,
+                    // count every failure immediately so a genuinely dead server flips quickly.
+                    let spaced = !matches!(state.reach, Reach::Open { .. })
+                        || state
+                            .last_failure_at
+                            .is_none_or(|prev| now.saturating_duration_since(prev) >= FAILURE_MIN_SPACING);
+                    if !spaced {
+                        return;
+                    }
+                    state.last_failure_at = Some(now);
                     state.failures += 1;
                     if state.failures >= FAILURES_TO_UNREACHABLE
                         && !matches!(state.reach, Reach::Unreachable { .. })
                     {
-                        state.changed = true;
+                        // Do not set `changed = true`: burning a recovery probe on the very next
+                        // millisecond hits the same transient blip. Recovery probes run after a
+                        // cooldown via `run_recovery` and `page_answered`.
+                        state.unreachable_probes = 0;
+                        state.last_probe_at = Some(now);
                         self.set(&mut state, Reach::Unreachable { error: error.clone() });
+                        (false, true)
+                    } else {
+                        (false, false)
                     }
-                    false
                 }
             }
         };
+        if notify {
+            self.reach_notify.notify_waiters();
+        }
         if start_read {
             self.start_read();
         }
@@ -255,36 +311,105 @@ impl DeezerReach {
 
     /// A catalog search answered at least one row: Deezer serves this server.
     pub fn observe_rows(&self) {
-        let mut state = self.state.lock();
-        if matches!(state.reach, Reach::Open { .. }) {
-            return;
+        {
+            let mut state = self.state.lock();
+            if matches!(state.reach, Reach::Open { .. }) {
+                return;
+            }
+            state.seen += 1;
+            state.changed = true;
+            state.failures = 0;
+            state.last_failure_at = None;
+            state.unreachable_probes = 0;
+            state.last_probe_at = None;
+            let (country_iso, country) = match &state.reach {
+                Reach::Closed { country_iso, country } => (country_iso.clone(), country.clone()),
+                _ => (String::new(), String::new()),
+            };
+            self.set(&mut state, Reach::Open { country_iso, country });
         }
-        state.seen += 1;
-        state.changed = true;
-        let (country_iso, country) = match &state.reach {
-            Reach::Closed { country_iso, country } => (country_iso.clone(), country.clone()),
-            _ => (String::new(), String::new()),
-        };
-        self.set(&mut state, Reach::Open { country_iso, country });
+        self.reach_notify.notify_waiters();
     }
 
     /// A page someone opened was answered from Apple because of the reach: Deezer is asked again
     /// whether it serves this server (a VPN, a returning network), on the first such page after the
     /// reach changed or while no read has been sent yet, and then on every
-    /// [`PAGES_PER_REREAD`]th.
+    /// [`PAGES_PER_REREAD`]th. While unreachable, a probe is due once the cooldown elapsed.
     pub fn page_answered(self: &Arc<Self>) {
+        let now = Instant::now();
         let due = {
             let mut state = self.state.lock();
-            state.pages += 1;
-            let due = state.read_needed || state.changed || state.pages >= PAGES_PER_REREAD;
-            if due {
-                state.changed = false;
-                state.pages = 0;
+            if matches!(state.reach, Reach::Unreachable { .. }) {
+                let delay = Self::probe_delay(state.unreachable_probes);
+                let elapsed = state
+                    .last_probe_at
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= delay);
+                if elapsed {
+                    state.last_probe_at = Some(now);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                state.pages += 1;
+                let due = state.read_needed || state.changed || state.pages >= PAGES_PER_REREAD;
+                if due {
+                    state.changed = false;
+                    state.pages = 0;
+                }
+                due
             }
-            due
         };
         if due {
             self.start_read();
+        }
+    }
+
+    /// Background recovery loop active only while [`Reach::Unreachable`]. Probes `/infos` on a
+    /// backoff (`UNREACHABLE_PROBE_DELAYS`) so a transient proxy/network blip recovers
+    /// automatically without requiring 20 uncached pages or a server restart.
+    pub async fn run_recovery(self: Arc<Self>, stopping: CancellationToken) {
+        loop {
+            let wait = {
+                let state = self.state.lock();
+                if matches!(state.reach, Reach::Unreachable { .. }) {
+                    let delay = Self::probe_delay(state.unreachable_probes);
+                    let elapsed = state
+                        .last_probe_at
+                        .map_or(delay, |prev| Instant::now().saturating_duration_since(prev));
+                    Some(delay.saturating_sub(elapsed))
+                } else {
+                    None
+                }
+            };
+            match wait {
+                None => {
+                    tokio::select! {
+                        () = stopping.cancelled() => return,
+                        () = self.reach_notify.notified() => {}
+                    }
+                }
+                Some(remaining) => {
+                    tokio::select! {
+                        () = stopping.cancelled() => return,
+                        () = self.reach_notify.notified() => {}
+                        () = tokio::time::sleep(remaining) => {
+                            let should_probe = {
+                                let mut state = self.state.lock();
+                                if matches!(state.reach, Reach::Unreachable { .. }) {
+                                    state.last_probe_at = Some(Instant::now());
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_probe {
+                                let _ = self.read(true).await;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -351,30 +476,58 @@ impl DeezerReach {
     }
 
     fn apply_infos(&self, infos: &Infos, started_at: u64) {
-        let mut state = self.state.lock();
-        if !matches!(infos, Infos::NotSent) {
-            state.read_needed = false;
-        }
-        if state.seen > started_at {
-            return;
-        }
-        state.seen += 1;
-        match infos {
-            Infos::Open { country_iso, country } => self.set(
-                &mut state,
-                Reach::Open {
-                    country_iso: country_iso.clone(),
-                    country: country.clone(),
-                },
-            ),
-            Infos::Closed { country_iso, country } => self.set(
-                &mut state,
-                Reach::Closed {
-                    country_iso: country_iso.clone(),
-                    country: country.clone(),
-                },
-            ),
-            Infos::Silent | Infos::NotSent => {}
+        let notify = {
+            let mut state = self.state.lock();
+            if !matches!(infos, Infos::NotSent) {
+                state.read_needed = false;
+            }
+            if state.seen > started_at {
+                return;
+            }
+            state.seen += 1;
+            match infos {
+                Infos::Open { country_iso, country } => {
+                    state.failures = 0;
+                    state.last_failure_at = None;
+                    state.unreachable_probes = 0;
+                    state.last_probe_at = None;
+                    self.set(
+                        &mut state,
+                        Reach::Open {
+                            country_iso: country_iso.clone(),
+                            country: country.clone(),
+                        },
+                    );
+                    true
+                }
+                Infos::Closed { country_iso, country } => {
+                    state.failures = 0;
+                    state.last_failure_at = None;
+                    state.unreachable_probes = 0;
+                    state.last_probe_at = None;
+                    self.set(
+                        &mut state,
+                        Reach::Closed {
+                            country_iso: country_iso.clone(),
+                            country: country.clone(),
+                        },
+                    );
+                    true
+                }
+                Infos::Silent => {
+                    if matches!(state.reach, Reach::Unreachable { .. }) {
+                        state.unreachable_probes = state.unreachable_probes.saturating_add(1);
+                        state.last_probe_at = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Infos::NotSent => false,
+            }
+        };
+        if notify {
+            self.reach_notify.notify_waiters();
         }
     }
 

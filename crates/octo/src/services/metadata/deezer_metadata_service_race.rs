@@ -7,7 +7,7 @@ use octo_core::common::dotnet::is_blank;
 use serde_json::Value;
 
 use super::{AlbumHit, ArtistHit, AskFor, Cached, DeezerMetadataService, album_hits, artist_hits};
-use crate::services::metadata::deezer_race::{Raced, race_with_apple};
+use crate::services::metadata::deezer_race::{Raced, Searched, race_with_apple};
 use crate::services::metadata::deezer_stand_in::Question;
 
 impl DeezerMetadataService {
@@ -82,6 +82,51 @@ impl DeezerMetadataService {
             }
         };
         race_with_apple(&self.inner.http, watch, normal, apple).await
+    }
+
+    /// [`Self::search_tracks`] for a search a person is waiting on, raced against Apple's
+    /// catalog so a Deezer/proxy stall never blocks `search3` for the full 8s Deezer timeout.
+    pub async fn search_tracks_raced(
+        &self,
+        query: &str,
+        limit: i32,
+    ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
+        if is_blank(query) || limit <= 0 {
+            return Some(Vec::new());
+        }
+        let watch = self
+            .inner
+            .http
+            .watch_sent(&self.track_search_url(query, limit), false);
+        let normal = {
+            let (this, query) = (self.clone(), query.to_string());
+            async move {
+                match this.search_tracks(&query, limit).await {
+                    Some(hits) => Searched::Answered(hits),
+                    None => Searched::CouldNotAsk,
+                }
+            }
+        };
+        let apple = {
+            let this = self.clone();
+            let generation = self.generation();
+            let question = Question::Tracks {
+                q: query.to_string(),
+                limit: u32::try_from(limit).unwrap_or(0),
+                index: 0,
+            };
+            async move {
+                let doc = this.ask_apple_for_rows(&question).await?;
+                let hits = this.parse_track_search_hits(generation, Some(&doc), false).ok()?;
+                (!hits.is_empty()).then_some(hits)
+            }
+        };
+        let raced = race_with_apple(&self.inner.http, watch, normal, apple).await;
+        if raced.rows.is_empty() && !raced.from_apple {
+            None
+        } else {
+            Some(raced.rows)
+        }
     }
 
     /// Apple's catalog's answer to a search, as the document Deezer would have sent, on the

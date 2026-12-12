@@ -58,6 +58,8 @@ use crate::services::soulseek::external_id_registry::ExternalIdRegistry;
 const ARTIST_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const CHART_TTL: Duration = Duration::from_secs(60 * 60);
 const SHORT_TTL: Duration = Duration::from_secs(10 * 60);
+/// An empty incomplete list (e.g. during a transient Deezer/proxy outage) retries quickly.
+const EMPTY_TTL: Duration = Duration::from_secs(20);
 /// The country's genre menu changes rarely.
 const MENU_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -278,6 +280,24 @@ impl TopSongsService {
             .is_some_and(|l| l.key_usable_for("artist.gettoptracks"))
     }
 
+    /// Clears cached top-song lists whenever Deezer's reach switches catalog generation, so
+    /// empty/Apple fallback answers never linger after Deezer recovers.
+    pub fn follow_switches(&self, reach: &Arc<crate::services::metadata::DeezerReach>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut switches = reach.switches();
+        let inner = Arc::downgrade(&self.inner);
+        handle.spawn(async move {
+            while switches.changed().await.is_ok() {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                inner.cache.clear();
+            }
+        });
+    }
+
     // ---- artists ---------------------------------------------------------------------------
 
     /// An artist's most played songs. `artist_id` may be an outside artist's id from search,
@@ -331,13 +351,24 @@ impl TopSongsService {
             }
         };
         let catalog_task = async {
-            let id = match known {
-                Some(id) => Some(id),
-                None => self.find_catalog_artist(name).await,
-            };
-            match id {
-                None => Some(Arc::new(Vec::new())),
-                Some(id) => self.inner.deezer.get_artist_top(&id, CHART_LIMIT).await,
+            match known {
+                Some(id) => {
+                    if let Some(top) = self.inner.deezer.get_artist_top(&id, CHART_LIMIT).await {
+                        return Some(top);
+                    }
+                    // When Deezer is standing in with Apple, a persisted Deezer artist id gets 503;
+                    // fall back to finding the artist by name in the active catalog.
+                    if let Some(alt) = self.find_catalog_artist(name).await
+                        && alt != id
+                    {
+                        return self.inner.deezer.get_artist_top(&alt, CHART_LIMIT).await;
+                    }
+                    None
+                }
+                None => match self.find_catalog_artist(name).await {
+                    None => Some(Arc::new(Vec::new())),
+                    Some(id) => self.inner.deezer.get_artist_top(&id, CHART_LIMIT).await,
+                },
             }
         };
         let (catalog, counts) = tokio::join!(catalog_task, counts_task);
@@ -992,6 +1023,8 @@ impl TopSongsService {
                 let list = Arc::new(list);
                 let keep = if whole && !list.songs.is_empty() {
                     ttl
+                } else if !whole && list.songs.is_empty() {
+                    EMPTY_TTL
                 } else {
                     SHORT_TTL
                 };

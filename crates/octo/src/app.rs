@@ -2327,6 +2327,7 @@ struct CatalogStandIn {
     reach: Arc<DeezerReach>,
     apple: Arc<AppleCatalog>,
     stand_in: Arc<DeezerStandIn>,
+    top_songs: Arc<std::sync::OnceLock<TopSongsService>>,
 }
 
 impl CatalogStandIn {
@@ -2374,11 +2375,13 @@ impl CatalogStandIn {
             reach,
             apple,
             stand_in,
+            top_songs: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
     /// Which Apple store to ask: the server's own country, once the charts can tell it.
     fn use_store_of(&self, settings: &Arc<SettingsStore>, top_songs: &TopSongsService) {
+        let _ = self.top_songs.set(top_songs.clone());
         let (pages, apple_has) = (top_songs.clone(), top_songs.clone());
         self.apple.set_store_source(Arc::new(ServerStore::new(
             Arc::clone(settings),
@@ -2391,17 +2394,27 @@ impl CatalogStandIn {
     /// At start: Deezer's `/infos` is read once, and the Deezer service's caches and what the
     /// stand-in learned are cleared at every catalog switch from then on.
     fn register_workers(&self, workers: &WorkerSupervisor, deezer: &Arc<DeezerMetadataService>) {
-        let (reach, stand_in, deezer) = (
+        let (reach, stand_in, deezer, top_songs) = (
             Arc::clone(&self.reach),
             Arc::clone(&self.stand_in),
             Arc::clone(deezer),
+            Arc::clone(&self.top_songs),
         );
-        workers.register("DeezerReach", move |_stopping| {
-            let (reach, stand_in, deezer) = (Arc::clone(&reach), Arc::clone(&stand_in), Arc::clone(&deezer));
+        workers.register("DeezerReach", move |stopping| {
+            let (reach, stand_in, deezer, top_songs) = (
+                Arc::clone(&reach),
+                Arc::clone(&stand_in),
+                Arc::clone(&deezer),
+                Arc::clone(&top_songs),
+            );
             async move {
                 deezer.follow_switches();
                 stand_in.follow_switches();
+                if let Some(top_songs) = top_songs.get() {
+                    top_songs.follow_switches(&reach);
+                }
                 reach.read_at_start();
+                reach.run_recovery(stopping).await;
                 Ok(())
             }
         });

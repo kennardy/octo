@@ -164,7 +164,11 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
                 if let Some(rows_looked_up) = rows_looked_up {
                     rows_looked_up.await;
                 }
-                let standings = judge_albums(&judging, &albums, scope).await;
+                let standings = if albums.is_empty() || started.elapsed() >= Duration::from_secs(4) {
+                    Vec::new()
+                } else {
+                    judge_albums(&judging, &albums, scope).await
+                };
                 (albums, standings, found, started.elapsed())
             })
         });

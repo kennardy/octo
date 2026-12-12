@@ -81,7 +81,14 @@ async fn infos_closed_makes_the_reach_closed_and_the_pace_strict() {
     assert_eq!(reach.generation(), 0, "the first settled state is no switch");
 }
 
-#[tokio::test]
+async fn fail_spaced(reach: &Arc<DeezerReach>, count: u32, error: &str) {
+    for _ in 0..count {
+        reach.observe(&Outcome::NetworkFailed(error.into()));
+        tokio::time::advance(FAILURE_MIN_SPACING).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_switch_between_open_and_closed_bumps_the_generation_once() {
     let (reach, reader, pace) = reach_with(open(), None);
     let mut switches = reach.switches();
@@ -93,23 +100,19 @@ async fn a_switch_between_open_and_closed_bumps_the_generation_once() {
     assert!(switches.has_changed().unwrap());
     assert_eq!(*switches.borrow_and_update(), 1);
     // Closed to Unreachable is no switch: both stand in.
-    for _ in 0..FAILURES_TO_UNREACHABLE {
-        reach.observe(&Outcome::NetworkFailed("connect refused".into()));
-    }
+    fail_spaced(&reach, FAILURES_TO_UNREACHABLE, "connect refused").await;
     assert!(matches!(reach.reach(), Reach::Unreachable { .. }));
     assert_eq!(reach.generation(), 1);
     assert!(pace.strict());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_network_failures_in_a_row_make_deezer_unreachable() {
     let (reach, _, pace) = reach_with(open(), None);
     reach.read_infos().await;
-    reach.observe(&Outcome::NetworkFailed("timed out".into()));
-    reach.observe(&Outcome::NetworkFailed("timed out".into()));
+    fail_spaced(&reach, 2, "timed out").await;
     reach.observe(&Outcome::Answered(200));
-    reach.observe(&Outcome::NetworkFailed("timed out".into()));
-    reach.observe(&Outcome::NetworkFailed("timed out".into()));
+    fail_spaced(&reach, 2, "timed out").await;
     assert!(
         matches!(reach.reach(), Reach::Open { .. }),
         "an answer in between resets the count"
@@ -118,6 +121,53 @@ async fn three_network_failures_in_a_row_make_deezer_unreachable() {
     assert!(matches!(reach.reach(), Reach::Unreachable { .. }));
     assert!(pace.strict());
     assert_eq!(reach.generation(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_network_failures_within_spacing_count_as_one() {
+    let (reach, _, _) = reach_with(open(), None);
+    reach.read_infos().await;
+    // A concurrent 3-request search burst failing in the same millisecond counts as 1 failure.
+    for _ in 0..5 {
+        reach.observe(&Outcome::NetworkFailed("proxy drop".into()));
+    }
+    assert!(matches!(reach.reach(), Reach::Open { .. }));
+    // Two more spaced failures actually trip unreachable.
+    tokio::time::advance(FAILURE_MIN_SPACING).await;
+    reach.observe(&Outcome::NetworkFailed("proxy drop".into()));
+    assert!(matches!(reach.reach(), Reach::Open { .. }));
+    tokio::time::advance(FAILURE_MIN_SPACING).await;
+    reach.observe(&Outcome::NetworkFailed("proxy drop".into()));
+    assert!(matches!(reach.reach(), Reach::Unreachable { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_worker_probes_after_cooldown_and_returns_to_open() {
+    let (reach, reader, pace) = reach_with(open(), None);
+    reach.read_infos().await;
+    *reader.answer.lock() = Infos::Silent;
+    fail_spaced(&reach, FAILURES_TO_UNREACHABLE, "proxy drop").await;
+    assert!(matches!(reach.reach(), Reach::Unreachable { .. }));
+    assert!(pace.strict());
+
+    let stopping = CancellationToken::new();
+    let worker = tokio::spawn(Arc::clone(&reach).run_recovery(stopping.clone()));
+
+    // First probe after 30s sees Silent -> backs off to 60s.
+    tokio::time::advance(UNREACHABLE_PROBE_DELAYS[0]).await;
+    settle(&reader, 2).await;
+    assert!(matches!(reach.reach(), Reach::Unreachable { .. }));
+
+    // Deezer comes back; after 60s second probe returns Open automatically.
+    *reader.answer.lock() = open();
+    tokio::time::advance(UNREACHABLE_PROBE_DELAYS[1]).await;
+    settle(&reader, 3).await;
+    assert!(matches!(reach.reach(), Reach::Open { .. }));
+    assert!(!pace.strict());
+    assert_eq!(reach.generation(), 2);
+
+    stopping.cancel();
+    worker.await.unwrap();
 }
 
 #[tokio::test]
@@ -130,12 +180,10 @@ async fn requests_that_never_left_say_nothing_about_deezer() {
     assert!(matches!(reach.reach(), Reach::Open { .. }));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn any_answer_ends_unreachable_and_reads_infos_again() {
     let (reach, reader, pace) = reach_with(closed(), None);
-    for _ in 0..FAILURES_TO_UNREACHABLE {
-        reach.observe(&Outcome::NetworkFailed("dns".into()));
-    }
+    fail_spaced(&reach, FAILURES_TO_UNREACHABLE, "dns").await;
     assert!(matches!(reach.reach(), Reach::Unreachable { .. }));
     reach.observe(&Outcome::Answered(503));
     assert_eq!(reach.reach(), Reach::Unknown);
@@ -321,13 +369,11 @@ async fn a_read_whose_waiter_leaves_still_finishes_lands_and_is_joined() {
     assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_infos_answer_that_ends_unreachable_lands() {
     let hold = Arc::new(Notify::new());
     let (reach, _, _) = reach_with(closed(), Some(Arc::clone(&hold)));
-    for _ in 0..FAILURES_TO_UNREACHABLE {
-        reach.observe(&Outcome::NetworkFailed("connect refused".into()));
-    }
+    fail_spaced(&reach, FAILURES_TO_UNREACHABLE, "connect refused").await;
     let read = tokio::spawn({
         let reach = Arc::clone(&reach);
         async move { reach.read_infos().await }
@@ -346,7 +392,7 @@ async fn the_infos_answer_that_ends_unreachable_lands() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_reach_change_is_logged_once_and_a_repeat_not_at_all() {
     use tracing::Level;
     let (logs, _guard) = crate::services::test_support::LogCapture::start();
@@ -356,9 +402,7 @@ async fn every_reach_change_is_logged_once_and_a_repeat_not_at_all() {
     *reader.answer.lock() = closed();
     reach.read_infos().await;
     reach.read_infos().await;
-    for _ in 0..FAILURES_TO_UNREACHABLE + 2 {
-        reach.observe(&Outcome::NetworkFailed("connect refused".into()));
-    }
+    fail_spaced(&reach, FAILURES_TO_UNREACHABLE + 2, "connect refused").await;
     reach.observe(&Outcome::Answered(200));
     for _ in 0..50 {
         if reach.stands_in() {

@@ -2104,78 +2104,70 @@ impl DeezerMetadataService {
         ))
     }
 
-    /// Deezer's own track search for a free-text query, in Deezer's order: each hit's artist
-    /// and title, its track remembered as [`Self::enrich_track`] would remember it (without a
-    /// year) so the rows built from it need no lookup of their own. None when Deezer could not
-    /// answer.
-    pub async fn search_tracks(
-        &self,
-        query: &str,
-        limit: i32,
-    ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
-        if is_blank(query) || limit <= 0 {
-            return Some(Vec::new());
-        }
-        let generation = self.generation();
-        let url = format!(
+    pub(super) fn track_search_url(&self, query: &str, limit: i32) -> String {
+        format!(
             "{}/search?q={}&limit={limit}",
             self.base(),
             escape_data_string(query.trim())
-        );
-        let r = self.get_json_for(&url, AskFor::page()).await;
-        if r.transient {
-            return None;
+        )
+    }
+
+    pub(super) fn parse_track_search_hits(
+        &self,
+        generation: u64,
+        doc: Option<&Value>,
+        remember_tracks: bool,
+    ) -> ElementResult<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
+        let mut found = Vec::new();
+        let Some(data) = data_array(doc)? else {
+            return Ok(found);
+        };
+        // A song is explicit when any hit of it in the same version is: each hit's song and
+        // version key read once, rather than every hit compared with every other.
+        let song_key = |hit: &Value| -> ElementResult<Option<String>> {
+            let title = str_prop(hit, "title")?.unwrap_or("");
+            let artist = match try_get_property(hit, "artist")? {
+                Some(a) => str_prop(a, "name")?.unwrap_or(""),
+                None => "",
+            };
+            Ok((!is_blank(title)).then(|| SongIdentity::match_key(artist, title)))
+        };
+        let mut explicit_songs = std::collections::HashSet::new();
+        for hit in enumerate_array(data)? {
+            if catalog_explicit(hit)? == Some(explicit_status::EXPLICIT)
+                && let Some(key) = song_key(hit)?
+            {
+                explicit_songs.insert(key);
+            }
         }
-        let read = || -> ElementResult<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
-            let mut found = Vec::new();
-            let Some(data) = data_array(r.doc.as_ref())? else {
-                return Ok(found);
+        for hit in enumerate_array(data)? {
+            let Some(title) = str_prop(hit, "title")?.filter(|t| !is_blank(t)) else {
+                continue;
             };
-            // A song is explicit when any hit of it in the same version is: each hit's song and
-            // version key read once, rather than every hit compared with every other.
-            let song_key = |hit: &Value| -> ElementResult<Option<String>> {
-                let title = str_prop(hit, "title")?.unwrap_or("");
-                let artist = match try_get_property(hit, "artist")? {
-                    Some(a) => str_prop(a, "name")?.unwrap_or(""),
-                    None => "",
-                };
-                Ok((!is_blank(title)).then(|| SongIdentity::match_key(artist, title)))
+            let artist = match try_get_property(hit, "artist")? {
+                Some(a) => str_prop(a, "name")?,
+                None => None,
             };
-            let mut explicit_songs = std::collections::HashSet::new();
-            for hit in enumerate_array(data)? {
-                if catalog_explicit(hit)? == Some(explicit_status::EXPLICIT)
-                    && let Some(key) = song_key(hit)?
-                {
-                    explicit_songs.insert(key);
+            let Some(artist) = artist.filter(|a| !is_blank(a)) else {
+                continue;
+            };
+            let (mut alb_title, mut cover, mut alb_id) = (None, None, 0);
+            if let Some(alb) = try_get_property(hit, "album")? {
+                alb_title = str_prop(alb, "title")?;
+                cover = deezer_image(alb, &["cover_xl", "cover_medium"])?;
+                if let Some(aid @ Value::Number(_)) = try_get_property(alb, "id")? {
+                    alb_id = get_int64(aid)?;
                 }
             }
-            for hit in enumerate_array(data)? {
-                let Some(title) = str_prop(hit, "title")?.filter(|t| !is_blank(t)) else {
-                    continue;
-                };
-                let artist = match try_get_property(hit, "artist")? {
-                    Some(a) => str_prop(a, "name")?,
-                    None => None,
-                };
-                let Some(artist) = artist.filter(|a| !is_blank(a)) else {
-                    continue;
-                };
-                let (mut alb_title, mut cover, mut alb_id) = (None, None, 0);
-                if let Some(alb) = try_get_property(hit, "album")? {
-                    alb_title = str_prop(alb, "title")?;
-                    cover = deezer_image(alb, &["cover_xl", "cover_medium"])?;
-                    if let Some(aid @ Value::Number(_)) = try_get_property(alb, "id")? {
-                        alb_id = get_int64(aid)?;
-                    }
-                }
-                let art_img = match try_get_property(hit, "artist")? {
-                    Some(a) => deezer_image(a, &["picture_xl", "picture_medium"])?,
-                    None => None,
-                };
-                let duration = match try_get_property(hit, "duration")? {
-                    Some(du @ Value::Number(_)) => Some(get_int32(du)?),
-                    _ => None,
-                };
+            let art_img = match try_get_property(hit, "artist")? {
+                Some(a) => deezer_image(a, &["picture_xl", "picture_medium"])?,
+                None => None,
+            };
+            let duration = match try_get_property(hit, "duration")? {
+                Some(du @ Value::Number(_)) => Some(get_int32(du)?),
+                _ => None,
+            };
+            if remember_tracks {
                 let key = Self::track_key(artist, title);
                 if self.get_cached(&key).is_none() {
                     let meta = TrackMeta {
@@ -2195,15 +2187,35 @@ impl DeezerMetadataService {
                     };
                     self.put(generation, key, Cached::Track(Some(meta)), POSITIVE_TTL);
                 }
-                found.push(crate::services::i_music_metadata_service::CatalogHit {
-                    artist: artist.to_string(),
-                    title: title.to_string(),
-                    seconds: duration.filter(|seconds| *seconds > 0),
-                });
             }
-            Ok(found)
-        };
-        match read() {
+            found.push(crate::services::i_music_metadata_service::CatalogHit {
+                artist: artist.to_string(),
+                title: title.to_string(),
+                seconds: duration.filter(|seconds| *seconds > 0),
+            });
+        }
+        Ok(found)
+    }
+
+    /// Deezer's own track search for a free-text query, in Deezer's order: each hit's artist
+    /// and title, its track remembered as [`Self::enrich_track`] would remember it (without a
+    /// year) so the rows built from it need no lookup of their own. None when Deezer could not
+    /// answer.
+    pub async fn search_tracks(
+        &self,
+        query: &str,
+        limit: i32,
+    ) -> Option<Vec<crate::services::i_music_metadata_service::CatalogHit>> {
+        if is_blank(query) || limit <= 0 {
+            return Some(Vec::new());
+        }
+        let generation = self.generation();
+        let url = self.track_search_url(query, limit);
+        let r = self.get_json_for(&url, AskFor::page()).await;
+        if r.transient {
+            return None;
+        }
+        match self.parse_track_search_hits(generation, r.doc.as_ref(), true) {
             Ok(found) => Some(found),
             Err(e) => {
                 debug!("deezer track search '{query}' could not be read: {e}");
