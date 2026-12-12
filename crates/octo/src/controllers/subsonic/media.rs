@@ -330,6 +330,13 @@ fn play_started(
             state
                 .stream_size_warmer
                 .ask_loudness_for(&player, LoudnessClass::Next, &next);
+            if !next.is_empty() {
+                let metadata = state.music_metadata.clone();
+                let upcoming = next;
+                tokio::spawn(async move {
+                    metadata.prewarm_next_streams(&upcoming, 3).await;
+                });
+            }
         }
         if state.settings.current().prefetch.enabled {
             state

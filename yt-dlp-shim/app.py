@@ -98,6 +98,7 @@ import ytdlp_unpack
 import dlprogress
 import facts as stream_info
 import loudness as loudness_info
+import worker_pool
 from gate import URGENT, TieredGate
 from loudness import LoudnessQueue
 
@@ -184,9 +185,56 @@ _URL_CACHE_MAX = int(os.environ.get("URL_CACHE_MAX", "512"))
 _URL_CACHE_TTL = int(os.environ.get("URL_CACHE_TTL", "3600"))  # 1 hour, well under signed-URL lifetime
 
 # Single-flight: collapse concurrent resolves of the same video id onto one
-# yt-dlp -g. Second callers wait on the per-id lock and reuse the cached URL.
+# yt-dlp -g. Second callers wait on the per-id inflight handle and reuse the cached URL.
 _INFLIGHT_LOCK = threading.Lock()
-_INFLIGHT: "dict[str, threading.Lock]" = {}
+_INFLIGHT: "dict[str, _InflightCall]" = {}
+_INFLIGHT_CURRENT = threading.local()
+
+
+class _InflightCall:
+    """Tracks one in-flight URL resolve so interactive followers can wait for an actively
+    running leader without getting stuck behind a background leader queued in the gate."""
+
+    def __init__(self, bg: bool):
+        self.bg = bool(bg)
+        self.running = False
+        self.done = False
+        self._cond = threading.Condition()
+
+    def mark_running(self) -> None:
+        with self._cond:
+            if not self.running:
+                self.running = True
+                self._cond.notify_all()
+
+    def mark_done(self) -> None:
+        with self._cond:
+            self.done = True
+            self._cond.notify_all()
+
+    def wait_for_result(self, follower_bg: bool, max_wait: float, bg_queue_grace: float = 0.25) -> bool:
+        """Wait for the leader to finish. Returns True if done, False if timed out or bypassed."""
+        deadline = time.monotonic() + max_wait
+        with self._cond:
+            if not follower_bg and self.bg:
+                # Give a background leader a short grace period to clear the gate; if it is
+                # already running (or finishes within grace), stay coalesced for max_wait.
+                grace_deadline = min(deadline, time.monotonic() + bg_queue_grace)
+                while not self.done and not self.running:
+                    remaining = grace_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(remaining)
+                if self.done:
+                    return True
+                if not self.running:
+                    return False
+            while not self.done:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            return True
 
 # What /health reports: /stream bodies being sent now, and yt-dlp processes running now.
 _COUNTS_LOCK = threading.Lock()
@@ -430,7 +478,12 @@ _GATE_WAIT_SEC = int(os.environ.get("GATE_WAIT_SEC", "45"))
 _BG_GATE_WAIT_SEC = int(os.environ.get("BG_GATE_WAIT_SEC", "10"))
 # How long an interactive resolve coalesces behind an in-flight one before
 # giving up and resolving in parallel. See _resolve_url.
-_INFLIGHT_WAIT_SEC = float(os.environ.get("INFLIGHT_WAIT_SEC", "0.25"))
+_INFLIGHT_WAIT_SEC = float(os.environ.get("INFLIGHT_WAIT_SEC", "15.0"))
+# Persistent yt_dlp worker pool for metadata/resolve calls (YTDLP_WORKER_POOL=0 disables).
+_WORKER_POOL_ON = os.environ.get("YTDLP_WORKER_POOL", "1").strip().lower() not in ("0", "false", "no", "off")
+_REAL_SUBPROCESS_RUN = subprocess.run
+_WORKER_POOL = worker_pool.WorkerPool(max_workers=_MAX_CONCURRENT)
+_POOL_EXCLUDED_FLAGS = frozenset(("-U", "--update", "--version", "-o", "--output", "-x", "--extract-audio"))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("ytdlp-shim")
@@ -545,6 +598,19 @@ def _run_reporting(full: list[str], timeout: int, sink) -> "subprocess.Completed
     return subprocess.CompletedProcess(full, proc.returncode, "".join(out), "".join(err))
 
 
+def _pool_source(args: list[str], zip_only: bool, sink) -> Optional[str]:
+    """Return the importable yt-dlp path for the persistent worker pool, or None to use subprocess."""
+    if not _WORKER_POOL_ON or zip_only or sink is not None or subprocess.run is not _REAL_SUBPROCESS_RUN:
+        return None
+    if any(arg in _POOL_EXCLUDED_FLAGS for arg in args):
+        return None
+    with _RUN_LOCK:
+        folder = _UNPACKED_FOLDER
+    if folder and os.path.isfile(os.path.join(folder, "__main__.py")):
+        return folder
+    return YTDLP
+
+
 def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
          bg: bool = False, capture: bool = False, min_wait: float = 0.0,
          zip_only: bool = False):
@@ -574,6 +640,9 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
             raise GateFull()
         return None
     gate_ms = (time.monotonic() - t_acquire) * 1000.0
+    inflight = getattr(_INFLIGHT_CURRENT, "call", None)
+    if inflight is not None:
+        inflight.mark_running()
     try:
         # NOTE: --no-cache-dir intentionally removed. The cache stores the
         # player base.js + solved nsig signatures; disabling it forced a
@@ -586,7 +655,24 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
             _count("ytdlp_running", 1)
             try:
                 sink = getattr(_PROGRESS_SINK, "on", None) if capture else None
-                if sink is None:
+                pool_src = _pool_source(args, zip_only, sink)
+                if pool_src is not None:
+                    try:
+                        cp = _WORKER_POOL.run(
+                            ["--no-warnings", "--no-playlist", *args],
+                            source_path=pool_src,
+                            timeout=timeout,
+                        )
+                    except worker_pool.WorkerUnavailable as exc:
+                        log.debug("worker pool fallback (%s): %s", label, exc)
+                        cp = subprocess.run(
+                            full,
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                            check=False,
+                        )
+                elif sink is None:
                     cp = subprocess.run(
                         full,
                         capture_output=True,
@@ -773,12 +859,14 @@ def _search_single(q: str, bg: bool = False) -> Optional[dict]:
 _TAKE = re.compile(
     r"\b(live|unplugged|in concert|concert|bootleg|remix(?:ed)?|rmx|sped[\s-]*up|speed[\s-]*up|slowed|"
     r"nightcore|daycore|reverb|8d|karaoke|instrumental|cover|acapella|a cappella|acoustic|demo|mashup|"
-    r"bass boosted|lo[\s-]?fi|\d+\s*hours?)\b",
+    r"bass boosted|lo[\s-]?fi|\d+\s*hours?|"
+    r"clean|censored|edited|radio[\s-]+(?:edit|version|mix|cut))\b",
     re.IGNORECASE,
 )
 # Spellings of one take word that count as the same word.
 _TAKE_SPELLINGS = {"remixed": "remix", "rmx": "remix", "speedup": "spedup", "acappella": "acapella",
-                   "inconcert": "concert"}
+                   "inconcert": "concert", "censored": "clean", "edited": "clean",
+                   "radioversion": "radioedit", "radiomix": "radioedit", "radiocut": "radioedit"}
 # A bracketed clause: "(feat. Drake)", "[Official Video]", "(Radio Edit)".
 _BRACKETED = re.compile(r"[(\[][^)\]]*[)\]]")
 # Words a video's title may leave out without being another song.
@@ -1140,19 +1228,43 @@ def _resolve_url(video_id: str, bg: bool = False) -> Optional[str]:
     # resolving this id, wait for it and reuse its result instead of forking a
     # second identical `yt-dlp -g`.
     with _INFLIGHT_LOCK:
-        lock = _INFLIGHT.setdefault(video_id, threading.Lock())
+        existing = _INFLIGHT.get(video_id)
+        if existing is None:
+            leader = _InflightCall(bool(bg))
+            _INFLIGHT[video_id] = leader
+        else:
+            leader = None
 
-    # An interactive caller must not inherit a background leader's queue
-    # position. The leader may be parked in the gate for seconds, and that wait
-    # is invisible to the reserve because a follower never reaches a gate at
-    # all -- it is asleep on this lock. If the leader does not hand over
-    # promptly, resolve in parallel: one extra yt-dlp fork is far cheaper than a
-    # user-visible stall.
-    coalesced = lock.acquire(timeout=_GATE_WAIT_SEC if bg else _INFLIGHT_WAIT_SEC)
+    if existing is not None:
+        existing.wait_for_result(
+            follower_bg=bool(bg),
+            max_wait=_GATE_WAIT_SEC if bg else _INFLIGHT_WAIT_SEC,
+        )
+        cached = _url_cache_get(video_id)
+        if cached:
+            return cached
+        # Leader timed out, failed, or is a bg leader still queued behind the gate: resolve now.
+        out = _run_with_client(
+            [
+                "-f", _AUDIO_FORMAT,
+                "--print", stream_info.FORMAT_PRINT,
+                "--print", "%(urls)s",
+                f"https://www.youtube.com/watch?v={video_id}",
+            ],
+            label="resolve",
+            bg=bg,
+        )
+        if not out:
+            return None
+        _, format_line, url = stream_info.split_run(out)
+        if url:
+            _keep_url(video_id, format_line, url)
+        return url or None
+
+    assert leader is not None
+    prev_inflight = getattr(_INFLIGHT_CURRENT, "call", None)
+    _INFLIGHT_CURRENT.call = leader
     try:
-        # Re-check on BOTH branches. The leader may have finished while we
-        # waited, and without this every interactive caller for a contended id
-        # forks its own resolve -- burning the very slots the reserve protects.
         cached = _url_cache_get(video_id)
         if cached:
             return cached
@@ -1174,11 +1286,11 @@ def _resolve_url(video_id: str, bg: bool = False) -> Optional[str]:
             _keep_url(video_id, format_line, url)
         return url or None
     finally:
-        # Only the thread that actually holds the lock may pop and release it.
-        if coalesced:
-            with _INFLIGHT_LOCK:
+        _INFLIGHT_CURRENT.call = prev_inflight
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT.get(video_id) is leader:
                 _INFLIGHT.pop(video_id, None)
-            lock.release()
+        leader.mark_done()
 
 
 def _purge_ytdlp_cache(video_id: str) -> None:
@@ -1229,6 +1341,7 @@ def _purge_cache_contents() -> None:
         except OSError as e:
             log.warning("cache purge could not remove %s: %s", target, e)
     log.info("yt-dlp cache purged (%d entries)", removed)
+    _WORKER_POOL.recycle()
 
 
 def _seed_writable_ytdlp() -> None:
@@ -1322,7 +1435,7 @@ def _unpack_job(zip_hash: str, version: str, startup: bool) -> None:
         if startup:
             ytdlp_unpack.clean_partials(root)
         folder = ytdlp_unpack.unpack(YTDLP, root, zip_hash, version,
-                                     reuse_roots=[_UNPACK_BAKED_ROOT])
+                                     reuse_roots=[_UNPACK_BAKED_ROOT], bytecode=True)
         if folder is None:
             log.warning("yt-dlp stays the zip: no unpacked copy of it could be made")
             return
@@ -1342,6 +1455,7 @@ def _unpack_job(zip_hash: str, version: str, startup: bool) -> None:
                      "ready", folder)
             return
         log.info("yt-dlp runs unpacked from %s", folder)
+        _WORKER_POOL.recycle()
         if startup and version:
             keep = {os.path.basename(folder), *ytdlp_unpack.folders_in(_UNPACK_BAKED_ROOT)}
             ytdlp_unpack.prune(root, keep)
@@ -1355,6 +1469,7 @@ def _zip_replaced(zip_hash: str, version: str) -> None:
     with _RUN_LOCK:
         _live_zip_hash = zip_hash
         _UNPACKED_FOLDER = None
+    _WORKER_POOL.recycle()
     _unpack_in_background(zip_hash, version)
 
 

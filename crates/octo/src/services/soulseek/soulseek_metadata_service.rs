@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -125,6 +125,10 @@ struct Inner {
 
     /// The background learner a length lookup hands a song to once no catalog knows it.
     warmer: std::sync::OnceLock<Arc<StreamSizeWarmer>>,
+
+    /// Video ids whose stream URL was warmed in the shim during this shim boot, with the boot
+    /// id and timestamp so `prewarm_next_streams` refreshes after shim restarts or TTL expiry.
+    warmed_shim_urls: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 /// What the foreground durations pass settled before its answer went out: whether it went out,
@@ -207,6 +211,10 @@ const LENGTH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const TOP_DURATION_RESOLVE_LIMIT: usize = 8;
 
 const PREWARM_QUEUE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a warmed stream URL is treated as still hot in the shim's 1-hour URL cache.
+const SHIM_URL_WARM_TTL: Duration = Duration::from_secs(45 * 60);
+const WARMED_SHIM_URLS_CAP: usize = 1024;
 
 /// How long an artist's page waits for its albums' track counts.
 const TRACK_COUNT_WAIT: Duration = Duration::from_secs(2);
@@ -430,6 +438,7 @@ impl SoulseekMetadataService {
                 release_walks: InFlight::new(),
                 count_walks: InFlight::new(),
                 warmer: std::sync::OnceLock::new(),
+                warmed_shim_urls: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -722,23 +731,60 @@ impl Inner {
         self.id_registry.video_seconds_of(song_id, &plays)
     }
 
+    /// True when `video_id` is still expected to be warm in the current shim boot's URL cache.
+    /// When the shim has not reported a boot id (e.g. legacy shims or unit-test fakes), returns
+    /// true so persisted stream facts continue to short-circuit as before.
+    fn shim_url_warm(&self, video_id: &str) -> bool {
+        let features = self.youtube.features();
+        let Some(boot) = features.boot() else {
+            return true;
+        };
+        self.warmed_shim_urls
+            .lock()
+            .get(video_id)
+            .is_some_and(|(seen_boot, at)| seen_boot == boot && at.elapsed() < SHIM_URL_WARM_TTL)
+    }
+
+    fn note_shim_url_warm(&self, video_id: &str) {
+        let features = self.youtube.features();
+        let Some(boot) = features.boot() else {
+            return;
+        };
+        let mut map = self.warmed_shim_urls.lock();
+        if map.len() >= WARMED_SHIM_URLS_CAP && !map.contains_key(video_id) {
+            let now = Instant::now();
+            map.retain(|_, (b, at)| b == boot && now.saturating_duration_since(*at) < SHIM_URL_WARM_TTL);
+            if map.len() >= WARMED_SHIM_URLS_CAP {
+                map.clear();
+            }
+        }
+        map.insert(video_id.to_string(), (boot.to_string(), Instant::now()));
+    }
+
     /// Picks the video for the song under `id` and pins it for playback, unless a play pinned
     /// one meanwhile: YouTube Music's row for the song first, its stream then resolved through
     /// the shim's facts, else the shim's yt-dlp search, which resolves the stream in the same
     /// run. Either way a play of the video starts from the shim's cache. Background work.
     async fn pick_and_warm_video(&self, id: &str, routing: &SharedRouting) {
-        let (artist, title, length, refused) = {
+        let (artist, title, length, refused, prefer_clean) = {
             let r = routing.lock();
+            let clean = r.explicit_content == Some(explicit_status::CLEAN)
+                || r.version
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("clean"))
+                || octo_core::tagging::explicit_advisory::says_clean(r.title.as_deref())
+                || octo_core::tagging::explicit_advisory::says_clean(r.album.as_deref());
             (
                 r.artist.clone().unwrap_or_default(),
                 r.title.clone().unwrap_or_default(),
                 ExternalIdRegistry::catalog_of(&r),
                 r.refused_videos.clone(),
+                clean,
             )
         };
         match self
             .youtube
-            .music_song_lookup(&artist, &title, length, true)
+            .music_song_lookup_with_preference(&artist, &title, length, true, prefer_clean)
             .await
         {
             Lookup::Found(hit) if !refused.contains(&hit.video_id) => {
@@ -748,6 +794,7 @@ impl Inner {
                 }
                 if let Some(facts) = self.youtube.facts(&hit.video_id, true).await {
                     self.id_registry.remember_stream(id, &hit.video_id, &facts);
+                    self.note_shim_url_warm(&hit.video_id);
                 }
                 return;
             }
@@ -765,7 +812,9 @@ impl Inner {
             return;
         };
         debug!("'{artist} - {title}': video {} from yt-dlp", hit.video_id);
-        self.keep_prewarmed_video(id, routing, &hit);
+        if self.keep_prewarmed_video(id, routing, &hit) {
+            self.note_shim_url_warm(&hit.video_id);
+        }
     }
 
     /// Offers a prewarmed video as the song's pick, its facts and listed length in the same
@@ -997,11 +1046,16 @@ impl Inner {
         if let Some(known) = known_id.filter(|k| !k.is_empty()) {
             let releases = self.deezer.get_artist_albums(&known, &name).await;
             if !library_page {
-                return releases;
-            }
-            if shared_count(&releases, &owned) > 0 {
-                self.keep_library_pick(&page_key, &known);
-                return releases;
+                // While standing in with Apple, a persisted Deezer artist id gets 503 because
+                // d2a has no mapping for it; fall through to name search so Apple answers by name.
+                if !releases.is_empty() || !self.deezer.searches_stand_in() || apple_id(&known).is_some() {
+                    return releases;
+                }
+            } else {
+                if shared_count(&releases, &owned) > 0 {
+                    self.keep_library_pick(&page_key, &known);
+                    return releases;
+                }
             }
             known_releases = Some(releases);
         }
@@ -1051,7 +1105,12 @@ impl Inner {
         } else {
             let changed = {
                 let mut r = routing.lock();
-                if self.may_settle(&pick.deezer_id)
+                let keeps_deezer = apple_id(&pick.deezer_id).is_some()
+                    && r.external_artist_id
+                        .as_deref()
+                        .is_some_and(|cur| !cur.is_empty() && apple_id(cur).is_none());
+                if !keeps_deezer
+                    && self.may_settle(&pick.deezer_id)
                     && r.external_artist_id.as_deref() != Some(pick.deezer_id.as_str())
                 {
                     r.external_artist_id = Some(pick.deezer_id.clone());
@@ -1445,7 +1504,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
     }
 
     async fn search_catalog_tracks(&self, query: &str, limit: i32) -> Option<Vec<CatalogHit>> {
-        self.inner.deezer.search_tracks(query, limit).await
+        self.inner.deezer.search_tracks_raced(query, limit).await
     }
 
     fn catalog_searches_stand_in(&self) -> bool {
@@ -1751,18 +1810,23 @@ impl IMusicMetadataService for SoulseekMetadataService {
 
     async fn prewarm_you_tube_ids_for_song_ids(&self, song_ids: &[String], top_n: usize) {
         let inner = &self.inner;
-        // Skip ids whose YouTube resolution is already cached on the routing:
-        // those are already warm and don't need a yt-dlp roundtrip. This is the
-        // path used by the scrobble-driven sliding window: as the user advances
-        // through a queue most upcoming items will still be cold, but if they
-        // jump back to one we resolved earlier we don't burn shim cycles re-doing it.
+        // Pick songs that either have no YouTube video pinned yet OR have a pinned video whose
+        // stream URL has not been resolved in the shim yet (e.g. top-8 search hits whose video id
+        // was pinned via /ytm/search by `resolve_top_durations_within` without resolving a stream
+        // URL). Songs already warm with both video id and stream URL are skipped.
         let targets: Vec<(String, SharedRouting)> = song_ids
             .iter()
             .filter(|id| !id.is_empty())
             .filter_map(|id| inner.lookup(id).map(|routing| (id.clone(), routing)))
             .filter(|(_, routing)| {
                 let r = routing.lock();
-                r.you_tube_id.as_deref().is_none_or(str::is_empty) && r.has_artist_title()
+                if !r.has_artist_title() {
+                    return false;
+                }
+                match r.you_tube_id.as_deref().filter(|y| !y.is_empty()) {
+                    None => true,
+                    Some(vid) => r.stream_size.is_none() || !inner.shim_url_warm(vid),
+                }
             })
             .take(top_n)
             .collect();
@@ -1778,15 +1842,23 @@ impl IMusicMetadataService for SoulseekMetadataService {
             let Some(_permit) = bounded_wait(&inner.prewarm_gate).await else {
                 return;
             };
-            if routing
-                .lock()
-                .you_tube_id
-                .as_deref()
-                .is_some_and(|y| !y.is_empty())
-            {
-                return;
+            let existing = {
+                let r = routing.lock();
+                (
+                    r.you_tube_id.clone().filter(|y| !y.is_empty()),
+                    r.stream_size.is_some(),
+                )
+            };
+            match existing {
+                (None, _) => inner.pick_and_warm_video(&id, &routing).await,
+                (Some(video), has_size) if !has_size || !inner.shim_url_warm(&video) => {
+                    if let Some(facts) = inner.youtube.facts(&video, true).await {
+                        inner.id_registry.remember_stream(&id, &video, &facts);
+                        inner.note_shim_url_warm(&video);
+                    }
+                }
+                _ => {}
             }
-            inner.pick_and_warm_video(&id, &routing).await;
         });
         futures::future::join_all(tasks).await;
     }
@@ -1811,7 +1883,8 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 return;
             };
             let resolved = raw.facts.size.is_some() && (raw.seconds.is_some() || !lengths_listed);
-            if raw.video.is_some() && raw.video == raw.pinned && resolved {
+            let warm_in_shim = raw.video.as_deref().is_some_and(|v| inner.shim_url_warm(v));
+            if raw.video.is_some() && raw.video == raw.pinned && resolved && warm_in_shim {
                 return;
             }
             let Some(_permit) = bounded_wait(&inner.prewarm_gate).await else {
@@ -1823,6 +1896,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 Some(video) if raw.pinned.as_deref() == Some(video.as_str()) => {
                     if let Some(facts) = inner.youtube.facts(&video, true).await {
                         inner.id_registry.remember_stream(&id, &video, &facts);
+                        inner.note_shim_url_warm(&video);
                     }
                 }
                 // A chosen video the song switches to at its next play: warmed in the shim, and
@@ -1830,6 +1904,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 Some(video) => {
                     if let Some(facts) = inner.youtube.facts(&video, true).await {
                         inner.id_registry.fill_choice_seconds(&id, &video, facts.seconds);
+                        inner.note_shim_url_warm(&video);
                     }
                 }
                 None => inner.pick_and_warm_video(&id, &routing).await,
