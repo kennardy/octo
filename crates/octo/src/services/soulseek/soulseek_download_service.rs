@@ -25,16 +25,16 @@ use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardRecording, Hear
 use octo_core::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use octo_core::fingerprint::recording_identity::{RecordingKind, Takes};
 use octo_core::fingerprint::{InconclusiveReason, VerificationResult, VerificationVerdict};
-use octo_core::models::domain::{Album, Song};
+use octo_core::models::domain::{Album, Song, explicit_status};
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
-use octo_core::settings::{DownloadSource, SoulseekSettings};
+use octo_core::settings::{DownloadSource, ExplicitFilter, SoulseekSettings};
 use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_client::{
     FIRST_BYTE_WAIT, WAITING_NOTE_AFTER, contains_ignore_case, normalize_extension,
 };
 use octo_core::soulseek::soulseek_download_service::{
     BROWSE_TIMEOUT, CandidateWant, PEER_FOLDERS_TO_BROWSE, adds_version, album_search_text,
-    duration_plausible, filename_plausibly_matches_title, folder_of_file, from_version_folder,
+    duration_plausible, explicit_tier, filename_plausibly_matches_title, folder_of_file, from_version_folder,
     planned_queries, rank,
 };
 use octo_core::soulseek::stream_facts::SecondsFrom;
@@ -42,8 +42,9 @@ use octo_core::soulseek::{
     AlbumFolderPicker, AlbumTrack, RoutingKind, SearchProfile, SoulseekFileHit, SoulseekLinkState,
     SoulseekRouting, SoulseekTransferProgress, SoulseekTransferState, StreamFacts,
 };
+use octo_core::tagging::explicit_advisory;
 use octo_media::audio::SpectrumReport;
-use octo_media::tags::TagFile;
+use octo_media::tags::{TagFile, tag_writer_extras};
 use parking_lot::Mutex;
 use regex::Regex;
 use tokio_util::sync::CancellationToken;
@@ -166,13 +167,24 @@ pub struct PreparedTransfer {
     pub queued_utc: DateTime<Utc>,
 }
 
-/// A likely transcode held back while other peers are tried, and what it took to get it.
-struct TranscodedReserve {
+/// Provenance of a held file so that if it is later refused after waiting for AcoustID, the
+/// offending Soulseek peer or YouTube video is still blacklisted instead of re-downloaded forever.
+#[derive(Debug, Clone)]
+enum HeldSource {
+    Soulseek { username: String, filename: String },
+    YouTube { video_id: String },
+}
+
+/// A likely transcode or clean fallback held back while other peers are tried, and what it took
+/// to get it.
+struct DownloadReserve {
     path: String,
     hit: SoulseekFileHit,
     attempt: usize,
     verdict: VerificationResult,
     spectrum: SpectrumReport,
+    is_clean_fallback: bool,
+    is_transcode: bool,
     started_utc: DateTime<Utc>,
 }
 
@@ -244,6 +256,9 @@ pub struct SoulseekDownloadService {
 
     // Where a play's own pick is registered, so a settle of the same song joins it.
     pick_flights: std::sync::OnceLock<Arc<crate::services::you_tube::PickFlights>>,
+
+    // Source peer/video for held files currently waiting on AcoustID, keyed by held file path.
+    held_sources: Mutex<HashMap<String, HeldSource>>,
 }
 
 impl SoulseekDownloadService {
@@ -276,6 +291,7 @@ impl SoulseekDownloadService {
             learned_roots: Mutex::new(Vec::new()),
             album_batches: Mutex::new(HashMap::new()),
             pick_flights: std::sync::OnceLock::new(),
+            held_sources: Mutex::new(HashMap::new()),
         }
     }
 
@@ -950,6 +966,11 @@ impl SoulseekDownloadService {
                 crate::services::common::folder_token::shared()
                     .judge_known_async(vec![moved.clone()])
                     .await;
+                if let Some(video_id) = self.id_registry.song_video(&r) {
+                    self.held_sources
+                        .lock()
+                        .insert(moved.clone(), HeldSource::YouTube { video_id });
+                }
                 return Err(AcquisitionHeld {
                     waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::AcoustId,
                     line: "Waiting for AcoustID".to_string(),
@@ -1498,6 +1519,7 @@ impl SoulseekDownloadService {
         album: Option<&str>,
         artist: Option<&str>,
         scope: Option<&SongScope>,
+        want_clean: bool,
     ) -> Vec<SoulseekFileHit> {
         let remembers = self.verification.remembers_rejections();
         rank(
@@ -1505,11 +1527,42 @@ impl SoulseekDownloadService {
             &CandidateWant::new(title, expected_duration)
                 .strict(strict)
                 .album(album)
-                .artist(artist),
+                .artist(artist)
+                .want_clean(want_clean),
             &self.settings.preferred_extension,
             self.settings.min_file_size_bytes,
             |h| candidate_allowed(h, Some(&self.rejected_peers), remembers, scope),
         )
+    }
+
+    /// Whether this download specifically wants the clean version (because the server is set to
+    /// `ExplicitFilter::CleanOnly`, a Family kid profile with `clean_only` requested it, or the
+    /// song itself is marked as clean in routing/title/album).
+    fn wants_clean(
+        &self,
+        base: &BaseDownloadService,
+        routing: &SoulseekRouting,
+        download: &TrackDownload,
+    ) -> bool {
+        if base.settings().current().subsonic.explicit_filter == ExplicitFilter::CleanOnly {
+            return true;
+        }
+        if routing.explicit_content == Some(explicit_status::CLEAN)
+            || routing
+                .version
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("clean"))
+            || explicit_advisory::says_clean(routing.title.as_deref())
+            || explicit_advisory::says_clean(routing.album.as_deref())
+        {
+            return true;
+        }
+        if let Some(family) = base.services().family.as_ref()
+            && download.gates.iter().any(|gate| family.is_clean_only(&gate.user))
+        {
+            return true;
+        }
+        false
     }
 
     /// A search that found the song only lossy (an MP3 where FLAC is preferred) looks in the
@@ -1522,6 +1575,7 @@ impl SoulseekDownloadService {
         hits: &[SoulseekFileHit],
         routing: &SoulseekRouting,
         scope: &SongScope,
+        want_clean: bool,
     ) -> anyhow::Result<Vec<SoulseekFileHit>> {
         let wanted = normalize_extension(Some(&self.settings.preferred_extension), "");
         let title = routing.title.clone().unwrap_or_default();
@@ -1573,6 +1627,7 @@ impl SoulseekDownloadService {
             routing.album.as_deref(),
             routing.artist.as_deref(),
             Some(scope),
+            want_clean,
         );
         info!(
             "Soulseek: no {} of '{} - {title}' in the search; looked in {} peers' folders beside their lossy copy and found {}",
@@ -1595,6 +1650,7 @@ impl SoulseekDownloadService {
         scope: &SongScope,
         profile: &SearchProfile,
         pass_over: Option<&SoulseekFileHit>,
+        want_clean: bool,
         ct: &CancellationToken,
     ) -> anyhow::Result<(Vec<SoulseekFileHit>, HashSet<(String, String)>)> {
         let (artist, title) = names(routing);
@@ -1619,6 +1675,7 @@ impl SoulseekDownloadService {
                 routing.album.as_deref(),
                 routing.artist.as_deref(),
                 Some(scope),
+                want_clean,
             )
             .into_iter()
             .filter(not_passed_over)
@@ -1693,7 +1750,7 @@ impl SoulseekDownloadService {
         }
         if found.is_empty() {
             found = self
-                .beside_lossy_copies(&every_hit, routing, scope)
+                .beside_lossy_copies(&every_hit, routing, scope, want_clean)
                 .await?
                 .into_iter()
                 .filter(not_passed_over)
@@ -1871,12 +1928,13 @@ impl SoulseekDownloadService {
         let mut prepared_arrived = false;
         // The files only the search by title alone returned, whose own artist tags are held to
         // the song's.
+        let want_clean = self.wants_clean(base, routing, download);
         let mut title_only: HashSet<(String, String)> = HashSet::new();
         let mut ranked = match (&picked, &prepared) {
             (Some(picked), _) => vec![picked.clone()],
             (None, None) => {
                 let (found, marked) = self
-                    .search_ranked(base, &track_key, routing, &scope, profile, None, ct)
+                    .search_ranked(base, &track_key, routing, &scope, profile, None, want_clean, ct)
                     .await?;
                 title_only = marked;
                 found
@@ -1913,10 +1971,11 @@ impl SoulseekDownloadService {
         let mut start_announced = false;
 
         // A file that claims to be lossless and whose spectrum says it was made from a lossy
-        // one. It is still the right song, so it is held back rather than thrown away: a later
-        // peer's genuine copy replaces it, and when no peer has one it is what this download
-        // delivers, never a reason to fail the song or fall back to YouTube.
-        let mut reserve: Option<TranscodedReserve> = None;
+        // one, or a clean-tagged copy received when an Explicit version is preferred. Both are
+        // still the right song, so they are held back rather than thrown away: a later peer's
+        // better copy replaces them (GenuineExplicit > TranscodedExplicit > GenuineClean >
+        // TranscodedClean), and when no peer has one it is what this download delivers.
+        let mut reserve: Option<DownloadReserve> = None;
 
         // Every peer tried, across the album folder's copy and the search after it.
         let mut tried = 0;
@@ -2260,6 +2319,18 @@ impl SoulseekDownloadService {
                                 "Soulseek attempt {attempt_idx} for '{artist} - {title}' waits: {}",
                                 held.line
                             );
+                            {
+                                let mut sources = self.held_sources.lock();
+                                for moved in &held.files {
+                                    sources.insert(
+                                        moved.clone(),
+                                        HeldSource::Soulseek {
+                                            username: hit.username.clone(),
+                                            filename: hit.filename.clone(),
+                                        },
+                                    );
+                                }
+                            }
                             if let Some(kept) = &reserve {
                                 discard_rejected_download(&kept.path, kept.started_utc);
                             }
@@ -2349,18 +2420,26 @@ impl SoulseekDownloadService {
                         }
                     };
 
-                    // Last, and the only check that never rejects: the right song made from an MP3 is
-                    // still the right song. It decides only whether another peer's copy is worth a
-                    // try, which is why it runs after the checks that can throw a file away.
+                    // Last, and the only checks that never reject outright: transcode detection and
+                    // clean-version fallback when Explicit is preferred. Both still deliver the
+                    // right song if no better peer copy arrives.
                     let spectrum = self
                         .verification
                         .check_lossless(&local_path, routing.artist.as_deref(), routing.title.as_deref())
                         .await;
-                    if spectrum.is_likely_lossy() {
-                        match weigh_transcode(
+                    let is_transcode = spectrum.is_likely_lossy();
+                    let is_clean_fallback = !want_clean
+                        && picked.is_none()
+                        && is_clean_downloaded_file(&local_path, &hit.filename, routing.artist.as_deref());
+                    if is_transcode || is_clean_fallback {
+                        match weigh_reserve(
                             reserve.as_ref().map(|r| r.path.as_str()),
+                            reserve.as_ref().is_some_and(|r| r.is_clean_fallback),
+                            reserve.as_ref().is_some_and(|r| r.is_transcode),
                             reserve.as_ref().and_then(|r| r.spectrum.cutoff_hz),
                             &local_path,
+                            is_clean_fallback,
+                            is_transcode,
                             spectrum.cutoff_hz,
                         ) {
                             ReserveChoice::AlreadyHeld => {
@@ -2372,12 +2451,14 @@ impl SoulseekDownloadService {
                                 if let Some(held) = &reserve {
                                     discard_rejected_download(&held.path, held.started_utc);
                                 }
-                                reserve = Some(TranscodedReserve {
+                                reserve = Some(DownloadReserve {
                                     path: local_path.clone(),
                                     hit: hit.clone(),
                                     attempt: attempt_idx,
                                     verdict,
                                     spectrum: spectrum.clone(),
+                                    is_clean_fallback,
+                                    is_transcode,
                                     started_utc: attempt_started_utc,
                                 });
                             }
@@ -2386,25 +2467,43 @@ impl SoulseekDownloadService {
                             }
                         }
 
-                        warn!(
-                            "Soulseek attempt {attempt_idx} for '{artist} - {title}' is {}; {}",
-                            spectrum.describe(),
-                            if caller_gave_up {
-                                "the caller has left, so no other copy is tried"
-                            } else {
-                                "holding it back and trying the next lossless copy"
-                            }
-                        );
-                        last_error = Some(format!("the file is {}", spectrum.describe()));
-                        base.log_step(
-                            &track_key,
-                            acquisition_event_kinds::CHECK,
-                            "Looks made from a lossy file",
-                            Some(&format!(
-                                "{}; held back while another copy is tried",
-                                spectrum.describe()
-                            )),
-                        );
+                        if is_clean_fallback && !is_transcode {
+                            warn!(
+                                "Soulseek attempt {attempt_idx} for '{artist} - {title}' is a clean/edited version; {}",
+                                if caller_gave_up {
+                                    "the caller has left, so no other copy is tried"
+                                } else {
+                                    "holding it in reserve and trying the next peer for an explicit copy"
+                                }
+                            );
+                            last_error = Some("the file is a clean/edited version".into());
+                            base.log_step(
+                                &track_key,
+                                acquisition_event_kinds::CHECK,
+                                "Clean/edited copy",
+                                Some("Held in reserve while another peer is tried for an explicit copy"),
+                            );
+                        } else {
+                            warn!(
+                                "Soulseek attempt {attempt_idx} for '{artist} - {title}' is {}; {}",
+                                spectrum.describe(),
+                                if caller_gave_up {
+                                    "the caller has left, so no other copy is tried"
+                                } else {
+                                    "holding it back and trying the next lossless copy"
+                                }
+                            );
+                            last_error = Some(format!("the file is {}", spectrum.describe()));
+                            base.log_step(
+                                &track_key,
+                                acquisition_event_kinds::CHECK,
+                                "Looks made from a lossy file",
+                                Some(&format!(
+                                    "{}; held back while another copy is tried",
+                                    spectrum.describe()
+                                )),
+                            );
+                        }
                         if caller_gave_up {
                             break;
                         }
@@ -2434,7 +2533,7 @@ impl SoulseekDownloadService {
                         && !same_path(&held.path, &local_path)
                     {
                         info!(
-                            "Soulseek attempt {attempt_idx} is a genuine copy; it replaces the transcoded one from attempt {}",
+                            "Soulseek attempt {attempt_idx} is a genuine explicit copy; it replaces the held-back one from attempt {}",
                             held.attempt
                         );
                         discard_rejected_download(&held.path, held.started_utc);
@@ -2546,6 +2645,7 @@ impl SoulseekDownloadService {
                     &scope,
                     profile,
                     Some(&album_copy.hit),
+                    want_clean,
                     ct,
                 )
                 .await?;
@@ -2563,27 +2663,46 @@ impl SoulseekDownloadService {
 
         if let Some(kept) = reserve {
             if file_exists(&kept.path) {
-                // Kept, not failed: the song asked for is on disk, only not in the quality its
-                // extension claims. Written down so it can be found and upgraded later.
-                warn!(
-                    "Soulseek: no genuine lossless copy of '{artist} - {title}' among {} candidates; keeping attempt {} \
-                     from {}, which is {}: {}",
-                    ranked.len(),
-                    kept.attempt,
-                    kept.hit.username,
-                    kept.spectrum.describe(),
-                    kept.path
-                );
-                base.log_step(
-                    &track_key,
-                    acquisition_event_kinds::CHECK,
-                    &format!("Keeping the copy from {}", kept.hit.username),
-                    Some(&format!(
-                        "No genuine lossless copy was found; this one is {}",
-                        kept.spectrum.describe()
-                    )),
-                );
-                let estimate = kept.spectrum.estimate.clone();
+                if kept.is_clean_fallback && !kept.is_transcode {
+                    warn!(
+                        "Soulseek: no explicit copy of '{artist} - {title}' among {} candidates; keeping clean fallback attempt {} from {}: {}",
+                        ranked.len(),
+                        kept.attempt,
+                        kept.hit.username,
+                        kept.path
+                    );
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::CHECK,
+                        &format!("Keeping clean fallback from {}", kept.hit.username),
+                        Some("No explicit copy was found; keeping this clean copy"),
+                    );
+                } else {
+                    // Kept, not failed: the song asked for is on disk, only not in the quality its
+                    // extension claims. Written down so it can be found and upgraded later.
+                    warn!(
+                        "Soulseek: no genuine lossless copy of '{artist} - {title}' among {} candidates; keeping attempt {} \
+                         from {}, which is {}: {}",
+                        ranked.len(),
+                        kept.attempt,
+                        kept.hit.username,
+                        kept.spectrum.describe(),
+                        kept.path
+                    );
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::CHECK,
+                        &format!("Keeping the copy from {}", kept.hit.username),
+                        Some(&format!(
+                            "No genuine lossless copy was found; this one is {}",
+                            kept.spectrum.describe()
+                        )),
+                    );
+                }
+                let estimate = kept
+                    .is_transcode
+                    .then(|| kept.spectrum.estimate.clone())
+                    .flatten();
                 return Ok(accept(
                     &mut download.song,
                     kept.path,
@@ -2714,7 +2833,16 @@ impl SoulseekDownloadService {
                 .await
                 .map_err(client_error)?;
             all.extend(outcome.hits.iter().cloned());
-            ranked = self.rank_candidates(&outcome.hits, title, duration, strict, album, Some(artist), scope);
+            ranked = self.rank_candidates(
+                &outcome.hits,
+                title,
+                duration,
+                strict,
+                album,
+                Some(artist),
+                scope,
+                explicit_advisory::says_clean(Some(title)) || explicit_advisory::says_clean(album),
+            );
             if ranked.is_empty() && outcome.hit_limit && !widened {
                 // As a download does: once, wider, when the limit filled with nothing usable.
                 widened = true;
@@ -2725,7 +2853,16 @@ impl SoulseekDownloadService {
                     .map_err(client_error)?
                     .hits;
                 all.extend(hits.iter().cloned());
-                ranked = self.rank_candidates(&hits, title, duration, strict, album, Some(artist), scope);
+                ranked = self.rank_candidates(
+                    &hits,
+                    title,
+                    duration,
+                    strict,
+                    album,
+                    Some(artist),
+                    scope,
+                    explicit_advisory::says_clean(Some(title)) || explicit_advisory::says_clean(album),
+                );
             }
             if !ranked.is_empty() {
                 break;
@@ -2931,6 +3068,7 @@ impl SoulseekDownloadService {
             {
                 FileJudged::Keep(verdict) => {
                     info!("Resumed with its held file: {file}");
+                    self.held_sources.lock().remove(&file);
                     verdict.apply_tags_to(&mut download.song);
                     download.song.verification = Some(Box::new(verdict));
                     let_go(&mut left);
@@ -2948,11 +3086,49 @@ impl SoulseekDownloadService {
                         download.song.title
                     );
                 }
-                FileJudged::NotProven(_) | FileJudged::Refuse { .. } => {
+                FileJudged::NotProven(_) => {
                     info!(
                         "A held file of '{}' failed its checks again; thrown away: {file}",
                         download.song.title
                     );
+                    self.held_sources.lock().remove(&file);
+                    let _ = std::fs::remove_file(&file);
+                }
+                FileJudged::Refuse { reason, .. } => {
+                    info!(
+                        "A held file of '{}' failed its checks again; thrown away: {file}",
+                        download.song.title
+                    );
+                    if let Some(source) = self.held_sources.lock().remove(&file) {
+                        match source {
+                            HeldSource::Soulseek { username, filename }
+                                if self.verification.remembers_rejections() =>
+                            {
+                                if let Some(track_key) = download.song.external_id.as_deref() {
+                                    let (artist, title) = names(routing);
+                                    let provider = download
+                                        .song
+                                        .external_provider
+                                        .as_deref()
+                                        .unwrap_or(SOULSEEK_SOURCE);
+                                    let scope = SongScope::of_routing(provider, track_key, routing);
+                                    self.rejected_peers.deny_for_song(
+                                        &scope,
+                                        Some(&username),
+                                        Some(&filename),
+                                        &reason,
+                                        &format!("{artist} - {title}"),
+                                    );
+                                }
+                            }
+                            HeldSource::YouTube { video_id } => {
+                                if let Some(track_key) = download.song.external_id.as_deref() {
+                                    self.id_registry.refuse_video(track_key, &video_id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let _ = std::fs::remove_file(&file);
                 }
             }
@@ -4009,6 +4185,59 @@ pub fn new_job_dir() -> String {
 /// was made from. And the resolver matches on leaf name and size, so a later peer offering
 /// the same rip can resolve to the very file already held back: that is not a new file, and
 /// deleting it as one would lose the only copy.
+/// Decides whether a newly downloaded file should replace a held-back reserve.
+/// Tier priority (best first): `(false, true)` (TranscodedExplicit) < `(true, false)` (GenuineClean)
+/// < `(true, true)` (TranscodedClean). Within the same transcoded tier, higher frequency cutoff wins.
+#[allow(clippy::too_many_arguments)]
+pub fn weigh_reserve(
+    held_path: Option<&str>,
+    held_clean: bool,
+    held_transcode: bool,
+    held_cutoff_hz: Option<f64>,
+    path: &str,
+    is_clean: bool,
+    is_transcode: bool,
+    cutoff_hz: Option<f64>,
+) -> ReserveChoice {
+    match held_path {
+        Some(held) if same_path(held, path) => ReserveChoice::AlreadyHeld,
+        None => ReserveChoice::Hold,
+        Some(_) => {
+            let new_tier = (is_clean, is_transcode);
+            let held_tier = (held_clean, held_transcode);
+            match new_tier.cmp(&held_tier) {
+                std::cmp::Ordering::Less => ReserveChoice::Hold,
+                std::cmp::Ordering::Greater => ReserveChoice::DiscardNew,
+                std::cmp::Ordering::Equal if is_transcode => {
+                    if cutoff_hz.unwrap_or(0.0) > held_cutoff_hz.unwrap_or(0.0) {
+                        ReserveChoice::Hold
+                    } else {
+                        ReserveChoice::DiscardNew
+                    }
+                }
+                std::cmp::Ordering::Equal => ReserveChoice::DiscardNew,
+            }
+        }
+    }
+}
+
+/// True when a downloaded audio file is tagged as Clean (`ITUNESADVISORY=2` / MP4 `rtng=2`),
+/// has a clean/edited marker in its embedded `TITLE`/`ALBUM` tags, or its peer filename/folder
+/// marks it clean (ignoring the artist name, e.g. Clean Bandit).
+fn is_clean_downloaded_file(local_path: &str, remote_filename: &str, artist: Option<&str>) -> bool {
+    if explicit_tier(remote_filename, artist, false) == 2 {
+        return true;
+    }
+    let Ok(tf) = TagFile::open(local_path) else {
+        return false;
+    };
+    if tag_writer_extras::read_advisory(&tf) == Some(explicit_advisory::CLEAN) {
+        return true;
+    }
+    explicit_advisory::says_clean(tf.title().as_deref())
+        || explicit_advisory::says_clean(tf.album().as_deref())
+}
+
 pub fn weigh_transcode(
     held_path: Option<&str>,
     held_cutoff_hz: Option<f64>,

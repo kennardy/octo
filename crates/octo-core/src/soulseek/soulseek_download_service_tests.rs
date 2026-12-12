@@ -695,3 +695,52 @@ fn the_artist_is_looked_for_in_the_name_and_two_folders_only() {
     assert!(!artist_missing(file, None));
     assert!(!artist_missing(file, Some("  ")));
 }
+
+#[test]
+fn explicit_ranks_ahead_of_neutral_and_clean_only_is_used_as_fallback() {
+    let neutral = named(r"music\Masked Wolf\01 - Astronaut In The Ocean.flac", "flac", 0);
+    let explicit = named(
+        r"music\Masked Wolf\01 - Astronaut In The Ocean (Explicit).flac",
+        "flac",
+        5,
+    );
+    let clean = named(
+        r"music\Masked Wolf\01 - Astronaut In The Ocean (Clean).flac",
+        "flac",
+        0,
+    );
+    let want = CandidateWant::new("Astronaut In The Ocean", Some(354)).artist(Some("Masked Wolf"));
+    // Explicit beats neutral, and clean is excluded while non-clean copies exist.
+    let got: Vec<String> = rank(
+        &[clean.clone(), neutral.clone(), explicit.clone()],
+        &want,
+        "flac",
+        0,
+        |_| true,
+    )
+    .into_iter()
+    .map(|h| h.filename)
+    .collect();
+    assert_eq!(got, [explicit.filename.clone(), neutral.filename.clone()]);
+
+    // When ONLY clean exists, it is returned as fallback instead of failing.
+    let fallback: Vec<String> = rank(std::slice::from_ref(&clean), &want, "flac", 0, |_| true)
+        .into_iter()
+        .map(|h| h.filename)
+        .collect();
+    assert_eq!(fallback, std::slice::from_ref(&clean.filename));
+
+    // When want_clean is true (CleanOnly / kid profile), clean ranks first.
+    let clean_want = want.want_clean(true);
+    let clean_first: Vec<String> = rank(
+        &[explicit.clone(), neutral.clone(), clean.clone()],
+        &clean_want,
+        "flac",
+        0,
+        |_| true,
+    )
+    .into_iter()
+    .map(|h| h.filename)
+    .collect();
+    assert_eq!(clean_first, [clean.filename, neutral.filename, explicit.filename]);
+}

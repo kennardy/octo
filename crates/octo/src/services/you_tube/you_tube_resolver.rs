@@ -821,6 +821,20 @@ impl YouTubeResolver {
         length: Option<i32>,
         background: bool,
     ) -> Lookup<YouTubeHit> {
+        self.music_song_lookup_with_preference(artist, title, length, background, false)
+            .await
+    }
+
+    /// Like [`Self::music_song_lookup`], preferring Explicit rows by default (`prefer_clean = false`)
+    /// or Clean rows when `prefer_clean = true`.
+    pub async fn music_song_lookup_with_preference(
+        &self,
+        artist: &str,
+        title: &str,
+        length: Option<i32>,
+        background: bool,
+        prefer_clean: bool,
+    ) -> Lookup<YouTubeHit> {
         let Some(rows) = self.music_rows(artist, title, background) else {
             return Lookup::None;
         };
@@ -830,7 +844,13 @@ impl YouTubeResolver {
             Lookup::Failed(failure) => return Lookup::Failed(failure),
         };
         let query = format!("{artist} {title}");
-        let Some(row) = pick_song(artist, title, length, &rows) else {
+        let Some(row) = super::you_tube_music_client::pick_song_with_preference(
+            artist,
+            title,
+            length,
+            &rows,
+            prefer_clean,
+        ) else {
             debug!("no YouTube Music row is '{query}' (length {length:?})");
             return Lookup::None;
         };

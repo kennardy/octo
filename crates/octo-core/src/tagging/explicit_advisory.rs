@@ -34,6 +34,22 @@ pub const CLEAN: i32 = 2;
 
 /// The source a decision names when the file's own name said clean.
 pub const FILE_NAME_SOURCE: &str = "the file name";
+/// The source a decision names when the file's own advisory tag already marked it clean.
+pub const FILE_TAG_SOURCE: &str = "the file's advisory tag";
+
+/// Like [`decide`], but also respects an existing clean advisory tag (`ITUNESADVISORY=2`) on the
+/// downloaded file so a clean fallback is never overwritten as Explicit (`1`).
+pub fn decide_with_file_advisory(
+    song: &Song,
+    plan: Option<&TagPlan>,
+    source_file: Option<&str>,
+    file_advisory: Option<i32>,
+) -> Option<AdvisoryDecision> {
+    if file_advisory == Some(CLEAN) {
+        return Some(AdvisoryDecision::new(CLEAN, FILE_TAG_SOURCE));
+    }
+    decide(song, plan, source_file)
+}
 
 /// The advisory for this download, or None when nothing that matched this exact version said.
 /// `source_file` is the peer's file name, when there was a peer.
@@ -128,7 +144,7 @@ fn landed_codes(song: &Song, plan: &TagPlan) -> IndexSet<String> {
     SongIdentity::isrcs(song.isrc.as_deref())
 }
 
-fn says_clean(title: Option<&str>) -> bool {
+pub fn says_clean(title: Option<&str>) -> bool {
     title.is_some_and(|title| {
         !crate::common::dotnet::is_blank(title)
             && SongIdentity::parse_title(title, None)

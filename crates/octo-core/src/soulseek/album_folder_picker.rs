@@ -10,7 +10,7 @@ use crate::common::song_identity::SongIdentity;
 use crate::common::version_variant;
 use crate::soulseek::soulseek_client::SoulseekFileHit;
 use crate::soulseek::soulseek_download_service::{
-    adds_version, duration_plausible, filename_plausibly_matches_title, quality_penalty,
+    adds_version, duration_plausible, explicit_tier, filename_plausibly_matches_title, quality_penalty,
 };
 
 /// One track of an album, as the picker matches files to it.
@@ -95,6 +95,17 @@ impl AlbumFolderPicker {
         usable: impl Fn(&SoulseekFileHit) -> bool,
         pair_usable: impl Fn(&AlbumTrack, &SoulseekFileHit) -> bool,
     ) -> Option<AlbumFolderChoice> {
+        Self::choose_pairs_with_preference(hits, tracks, usable, pair_usable, false)
+    }
+
+    /// `choose_pairs` with explicit/clean preference (`want_clean = true` prefers Clean folders).
+    pub fn choose_pairs_with_preference(
+        hits: &[SoulseekFileHit],
+        tracks: &[AlbumTrack],
+        usable: impl Fn(&SoulseekFileHit) -> bool,
+        pair_usable: impl Fn(&AlbumTrack, &SoulseekFileHit) -> bool,
+        want_clean: bool,
+    ) -> Option<AlbumFolderChoice> {
         if tracks.is_empty() {
             return None;
         }
@@ -142,12 +153,18 @@ impl AlbumFolderPicker {
         };
         let free_and_enough =
             |f: &Candidate| free_now(&f.files) && f.files.len() as f64 >= FREE_SLOT_SHARE * fullest as f64;
+        let folder_explicit_tier = |f: &Candidate| -> u8 {
+            f.files
+                .first()
+                .map_or(1, |(_, file)| explicit_tier(&file.filename, None, want_clean))
+        };
         // A stable sort, so the first of equals is the first folder found.
         let mut order: Vec<usize> = (0..folders.len()).collect();
         order.sort_by(|&a, &b| {
             let (x, y) = (&folders[a], &folders[b]);
-            free_and_enough(y)
-                .cmp(&free_and_enough(x))
+            folder_explicit_tier(x)
+                .cmp(&folder_explicit_tier(y))
+                .then(free_and_enough(y).cmp(&free_and_enough(x)))
                 .then(y.files.len().cmp(&x.files.len()))
                 .then(average_quality(x).total_cmp(&average_quality(y)))
                 .then(
@@ -362,11 +379,16 @@ fn exact_title(leaf: &str, title: &str) -> bool {
         None => leaf,
     }
     .trim_start_matches([' ', '-', '.', '_']);
-    if SongIdentity::key(rest) == wanted {
+    let matches_title = |candidate: &str| {
+        SongIdentity::key(candidate) == wanted
+            || (SongIdentity::added_versions(title, candidate, None).is_empty()
+                && SongIdentity::key(&SongIdentity::parse_title(candidate, None).core) == wanted)
+    };
+    if matches_title(rest) {
         return true;
     }
     match rest.rfind(" - ") {
-        Some(dash) => SongIdentity::key(&rest[dash + 3..]) == wanted,
+        Some(dash) => matches_title(&rest[dash + 3..]),
         None => false,
     }
 }

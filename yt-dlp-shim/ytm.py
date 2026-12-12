@@ -33,7 +33,7 @@ def _row(item):
     if not video_id or not title:
         return None
     album = item.get("album")
-    return {
+    row = {
         "videoId": video_id,
         "title": title,
         "artists": [a.get("name") for a in (item.get("artists") or []) if a and a.get("name")],
@@ -41,6 +41,9 @@ def _row(item):
         "durationSeconds": item.get("duration_seconds") or seconds(item.get("length") or item.get("duration")),
         "videoType": item.get("videoType") or ("MUSIC_VIDEO_TYPE_ATV" if item.get("resultType") == "song" else None),
     }
+    if isinstance(item.get("isExplicit"), bool):
+        row["isExplicit"] = item["isExplicit"]
+    return row
 
 
 def search(query, filter_name="songs", limit=10):

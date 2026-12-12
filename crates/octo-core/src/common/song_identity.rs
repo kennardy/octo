@@ -608,7 +608,7 @@ static MARKERS: LazyLock<Vec<Marker>> = LazyLock::new(|| {
         marker(r"\bbootleg\b", "bootleg"),
         marker(r"\brework(?:ed)?\b", "rework"),
         credited(r"^(.*?)\s*\bdub(?:\s+(?:mix|version))?\b", "dub", false),
-        marker(r"\b(?:clean|censored)(?:\s+(?:version|edit))?\b", "clean"),
+        marker(r"\b(?:clean|censored|edited)(?:\s+(?:version|edit))?\b", "clean"),
         marker(r"\b(?:explicit|dirty)(?:\s+version)?\b", "explicit"),
         marker(r"\bmono(?:\s+(?:version|mix))?\b", "mono"),
         marker(r"\bstereo(?:\s+(?:version|mix))?\b", "stereo"),

@@ -657,6 +657,52 @@ fn the_copy_already_held_is_never_discarded_as_a_new_one() {
     );
 }
 
+#[test]
+fn weigh_reserve_ranks_transcoded_explicit_over_genuine_clean_over_transcoded_clean() {
+    // Transcoded explicit beats genuine clean.
+    assert_eq!(
+        weigh_reserve(
+            Some(&held()),
+            true,
+            false,
+            None,
+            &other(),
+            false,
+            true,
+            Some(16900.0),
+        ),
+        ReserveChoice::Hold
+    );
+    // Genuine clean does NOT replace transcoded explicit.
+    assert_eq!(
+        weigh_reserve(
+            Some(&held()),
+            false,
+            true,
+            Some(16900.0),
+            &other(),
+            true,
+            false,
+            None,
+        ),
+        ReserveChoice::DiscardNew
+    );
+    // Genuine clean beats transcoded clean.
+    assert_eq!(
+        weigh_reserve(
+            Some(&held()),
+            true,
+            true,
+            Some(16900.0),
+            &other(),
+            true,
+            false,
+            None,
+        ),
+        ReserveChoice::Hold
+    );
+}
+
 // ---- Album folders: the walk, through the real download service against a fake slskd -------
 
 /// A FLAC whose STREAMINFO says it lasts this long, so the length check passes.

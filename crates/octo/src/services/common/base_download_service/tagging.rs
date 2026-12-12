@@ -166,7 +166,17 @@ impl BaseDownloadService {
         Self::apply_single_fallback(song, settings.album_from_title);
 
         // Explicit or clean, from what landed; the library server shows it on every song.
-        let advisory = explicit_advisory::decide(song, song.tag_plan.as_deref(), song.source_file.as_deref());
+        // Preserve an existing clean advisory tag (`ITUNESADVISORY=2` / MP4 `rtng=2`) on the
+        // downloaded file so a clean fallback is never overwritten as Explicit.
+        let file_advisory = TagFile::open(file_path)
+            .ok()
+            .and_then(|tf| tag_writer_extras::read_advisory(&tf));
+        let advisory = explicit_advisory::decide_with_file_advisory(
+            song,
+            song.tag_plan.as_deref(),
+            song.source_file.as_deref(),
+            file_advisory,
+        );
         song.advisory = advisory.as_ref().map(|advisory| advisory.value);
         if let (Some(plan), Some(advisory)) = (song.tag_plan.as_deref_mut(), advisory.as_ref()) {
             plan.fields
@@ -180,6 +190,8 @@ impl BaseDownloadService {
             };
             let why = if advisory.source == explicit_advisory::FILE_NAME_SOURCE {
                 "The file's name says it is the clean edit"
+            } else if advisory.source == explicit_advisory::FILE_TAG_SOURCE {
+                "The file's own advisory tag marks it as the clean edit"
             } else {
                 "The catalog's match for this exact version says so"
             };

@@ -373,6 +373,10 @@ pub trait FamilyPlacement: Send + Sync {
     async fn find_song(&self, provider: &str, external_id: &str, song: &Song) -> Option<PoolFile>;
     /// Whether a pool file is a FLAC the spectrum check found was made from lossy audio.
     fn made_from_lossy(&self, path: &str) -> bool;
+    /// Whether `user` is under a Clean-only policy (server-wide or managed kid profile).
+    fn is_clean_only(&self, _user: &str) -> bool {
+        false
+    }
     /// The path the first member's link has, for a file about to be linked.
     fn link_path_for(&self, pool_path: &str, user: &str) -> Option<String>;
     /// The owner's copy of a song recorded at `path`: a file in the pool (with Family on or
@@ -2657,6 +2661,11 @@ impl FamilyPlacement for FamilyPool {
 
     fn is_pool_path(&self, path: &str) -> bool {
         self.active() && self.relative_in_pool(path).is_some()
+    }
+
+    fn is_clean_only(&self, user: &str) -> bool {
+        super::kid_filter::explicit_filter_for(&self.settings.current(), Some(&self.family), Some(user))
+            == octo_core::settings::ExplicitFilter::CleanOnly
     }
 
     async fn find_song(&self, provider: &str, external_id: &str, song: &Song) -> Option<PoolFile> {

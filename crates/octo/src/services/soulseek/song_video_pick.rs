@@ -5,7 +5,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use octo_core::models::domain::explicit_status;
 use octo_core::soulseek::SoulseekRouting;
+use octo_core::tagging::explicit_advisory;
 use parking_lot::Mutex;
 use tracing::info;
 
@@ -47,6 +49,16 @@ pub enum VideoPick {
 pub struct StartVideo {
     pub video: Option<String>,
     pub left: Vec<String>,
+}
+
+/// Whether a song routing specifically asks for the clean version.
+fn routing_wants_clean(r: &SoulseekRouting) -> bool {
+    r.explicit_content == Some(explicit_status::CLEAN)
+        || r.version
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("clean"))
+        || explicit_advisory::says_clean(r.title.as_deref())
+        || explicit_advisory::says_clean(r.album.as_deref())
 }
 
 /// Picks and keeps the video each song plays from.
@@ -190,9 +202,16 @@ impl VideoPicker {
                 ..Default::default()
             });
             if hit.is_none() {
+                let prefer_clean = routing_wants_clean(&r);
                 match self
                     .youtube
-                    .music_song_lookup(&artist, &title, hint, lane.is_background())
+                    .music_song_lookup_with_preference(
+                        &artist,
+                        &title,
+                        hint,
+                        lane.is_background(),
+                        prefer_clean,
+                    )
                     .await
                 {
                     Lookup::Found(found) if usable(&found.video_id) && takes.marks(&found.video_id) => {
@@ -362,7 +381,12 @@ impl VideoPicker {
                 && !skip.iter().any(|v| v == video)
         };
         let mut failed = false;
-        match self.youtube.music_song_lookup(&artist, &title, hint, false).await {
+        let prefer_clean = routing_wants_clean(&r);
+        match self
+            .youtube
+            .music_song_lookup_with_preference(&artist, &title, hint, false, prefer_clean)
+            .await
+        {
             Lookup::Found(row) if usable(&row.video_id) => {
                 self.registry.replace_marked(id, &row);
                 return VideoPick::Picked(row);
@@ -430,11 +454,12 @@ impl VideoPicker {
             },
             None => match self
                 .youtube
-                .music_song_lookup(
+                .music_song_lookup_with_preference(
                     &artist,
                     &title,
                     ExternalIdRegistry::catalog_of(&r),
                     lane.is_background(),
+                    routing_wants_clean(&r),
                 )
                 .await
             {

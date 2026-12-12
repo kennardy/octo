@@ -23,6 +23,7 @@ pub struct YtmRow {
     pub album: Option<String>,
     pub duration_seconds: Option<i32>,
     pub video_type: Option<String>,
+    pub is_explicit: Option<bool>,
 }
 
 pub struct YouTubeMusicClient {
@@ -226,6 +227,10 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             Some(value @ Value::Number(_)) => Some(get_int32(value)?),
             _ => None,
         };
+        let is_explicit = match try_get_property(row, "isExplicit")? {
+            Some(Value::Bool(flag)) => Some(*flag),
+            _ => None,
+        };
         rows.push(YtmRow {
             video_id: id,
             title,
@@ -233,6 +238,7 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             album: text(row, "album")?,
             duration_seconds: seconds,
             video_type: text(row, "videoType")?,
+            is_explicit,
         });
     }
     Ok(rows)
@@ -255,29 +261,95 @@ pub fn pick_song<'a>(
     length: Option<i32>,
     rows: &'a [YtmRow],
 ) -> Option<&'a YtmRow> {
+    pick_song_with_preference(artist, title, length, rows, false)
+}
+
+/// Like [`pick_song`], preferring Explicit rows by default (`prefer_clean = false`) and falling
+/// back to Clean rows only if no Explicit/neutral match exists, or preferring Clean rows when
+/// `prefer_clean = true` (CleanOnly / kid profile / clean version requested).
+pub fn pick_song_with_preference<'a>(
+    artist: &str,
+    title: &str,
+    length: Option<i32>,
+    rows: &'a [YtmRow],
+    prefer_clean: bool,
+) -> Option<&'a YtmRow> {
     let options = SongMatchOptions {
         length_tolerance_seconds: Some(SAME_LENGTH_SECONDS),
         ..Default::default()
     };
     let length = length.filter(|&seconds| seconds > 0);
     let wanted = SongRef::new(title, artist).with_seconds(length.map(f64::from));
+    let want_clean = prefer_clean || octo_core::tagging::explicit_advisory::says_clean(Some(title));
+
+    let explicit_tier = |row: &YtmRow| -> u8 {
+        let clean_title = octo_core::tagging::explicit_advisory::says_clean(Some(&row.title))
+            || octo_core::tagging::explicit_advisory::says_clean(row.album.as_deref());
+        if want_clean {
+            if clean_title || row.is_explicit == Some(false) {
+                0
+            } else if row.is_explicit.is_none() {
+                1
+            } else {
+                2
+            }
+        } else if clean_title {
+            2
+        } else if row.is_explicit == Some(true) {
+            0
+        } else {
+            1
+        }
+    };
+
+    let rank = |index: usize, row: &YtmRow| {
+        let not_release = row.video_type.as_deref() != Some(RELEASE);
+        let apart = match (length, row.duration_seconds) {
+            (Some(want), Some(got)) => (want - got).abs(),
+            _ => 0,
+        };
+        (not_release, explicit_tier(row), apart, index)
+    };
+
+    let base_ok = |row: &&YtmRow| {
+        row.video_type.as_deref() != Some(PODCAST_EPISODE)
+            && SongLength::sane_video_length(row.duration_seconds).is_some()
+    };
+
+    let same_song = |row: &YtmRow| {
+        let found = SongRef::new(row.title.clone(), row.artists.join(", "))
+            .with_seconds(row.duration_seconds.map(f64::from));
+        SongIdentity::same(&wanted, &found, Some(&options)).is_same()
+    };
+
+    // Match where the only version difference is an extra "clean" marker on the row's title.
+    let same_song_clean_fallback = |row: &YtmRow| {
+        let added = SongIdentity::added_versions(title, &row.title, None);
+        if added.is_empty() || !added.iter().all(|v| v == "clean") {
+            return false;
+        }
+        let clean_wanted =
+            SongRef::new(format!("{title} (Clean)"), artist).with_seconds(length.map(f64::from));
+        let found = SongRef::new(row.title.clone(), row.artists.join(", "))
+            .with_seconds(row.duration_seconds.map(f64::from));
+        SongIdentity::same(&clean_wanted, &found, Some(&options)).is_same()
+    };
+
+    let primary = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| base_ok(row))
+        .filter(|(_, row)| same_song(row) || (want_clean && same_song_clean_fallback(row)))
+        .min_by_key(|(index, row)| rank(*index, row))
+        .map(|(_, row)| row);
+    if primary.is_some() || want_clean {
+        return primary;
+    }
     rows.iter()
         .enumerate()
-        .filter(|(_, row)| row.video_type.as_deref() != Some(PODCAST_EPISODE))
-        .filter(|(_, row)| SongLength::sane_video_length(row.duration_seconds).is_some())
-        .filter(|(_, row)| {
-            let found = SongRef::new(row.title.clone(), row.artists.join(", "))
-                .with_seconds(row.duration_seconds.map(f64::from));
-            SongIdentity::same(&wanted, &found, Some(&options)).is_same()
-        })
-        .min_by_key(|(index, row)| {
-            let not_release = row.video_type.as_deref() != Some(RELEASE);
-            let apart = match (length, row.duration_seconds) {
-                (Some(want), Some(got)) => (want - got).abs(),
-                _ => 0,
-            };
-            (not_release, apart, *index)
-        })
+        .filter(|(_, row)| base_ok(row))
+        .filter(|(_, row)| same_song_clean_fallback(row))
+        .min_by_key(|(index, row)| rank(*index, row))
         .map(|(_, row)| row)
 }
 
@@ -326,6 +398,7 @@ mod tests {
             album: None,
             duration_seconds: seconds,
             video_type: kind.map(str::to_string),
+            is_explicit: None,
         }
     }
 
@@ -377,5 +450,48 @@ mod tests {
         ];
         assert!(pick_song("Kendrick Lamar", "Humble", Some(177), &others).is_none());
         assert!(pick_song("Kendrick Lamar", "Humble", None, &[]).is_none());
+    }
+
+    #[test]
+    fn explicit_release_wins_by_default_and_clean_wins_when_preferred() {
+        let mut clean = row(
+            "clean",
+            "Astronaut In The Ocean",
+            "Masked Wolf",
+            Some(133),
+            Some(RELEASE),
+        );
+        clean.is_explicit = Some(false);
+        let mut explicit = row(
+            "exp",
+            "Astronaut In The Ocean",
+            "Masked Wolf",
+            Some(133),
+            Some(RELEASE),
+        );
+        explicit.is_explicit = Some(true);
+        let rows = [clean.clone(), explicit.clone()];
+        assert_eq!(
+            pick_song("Masked Wolf", "Astronaut In The Ocean", Some(133), &rows).map(|r| r.video_id.as_str()),
+            Some("exp")
+        );
+        assert_eq!(
+            pick_song_with_preference("Masked Wolf", "Astronaut In The Ocean", Some(133), &rows, true)
+                .map(|r| r.video_id.as_str()),
+            Some("clean")
+        );
+        // Clean-titled row still serves as fallback when no uncut row exists.
+        let clean_titled = [row(
+            "clean_t",
+            "Astronaut In The Ocean (Clean)",
+            "Masked Wolf",
+            Some(133),
+            Some(RELEASE),
+        )];
+        assert_eq!(
+            pick_song("Masked Wolf", "Astronaut In The Ocean", Some(133), &clean_titled)
+                .map(|r| r.video_id.as_str()),
+            Some("clean_t")
+        );
     }
 }

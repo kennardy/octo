@@ -234,6 +234,7 @@ pub struct CandidateWant {
     pub strict: bool,
     pub album: Option<String>,
     pub artist: Option<String>,
+    pub want_clean: bool,
 }
 
 impl CandidateWant {
@@ -259,6 +260,65 @@ impl CandidateWant {
         self.artist = artist.map(str::to_string);
         self
     }
+
+    pub fn want_clean(mut self, want_clean: bool) -> Self {
+        self.want_clean = want_clean;
+        self
+    }
+}
+
+/// Whether `filename` carries an explicit/dirty marker or clean/edited marker in its own name or
+/// album folder (ignoring the artist's own name, e.g. "Clean Bandit").
+pub fn explicit_tier(filename: &str, artist: Option<&str>, want_clean: bool) -> u8 {
+    let leaf = version_variant::without_artist(&leaf_title(filename), artist);
+    let folders: Vec<String> = version_variant::album_folders(filename)
+        .into_iter()
+        .map(|folder| version_variant::without_artist(&folder, artist))
+        .collect();
+    let has_version = |wanted: &str| {
+        SongIdentity::parse_title(&leaf, None)
+            .versions
+            .iter()
+            .any(|v| v == wanted)
+            || folders.iter().any(|folder| {
+                SongIdentity::parse_title(folder, None)
+                    .versions
+                    .iter()
+                    .any(|v| v == wanted)
+            })
+    };
+    let is_clean = has_version("clean");
+    let is_explicit = !is_clean && has_version("explicit");
+    if want_clean {
+        if is_clean {
+            0
+        } else if is_explicit {
+            2
+        } else {
+            1
+        }
+    } else if is_explicit {
+        0
+    } else if is_clean {
+        2
+    } else {
+        1
+    }
+}
+
+/// True when the only unrequested version marker a hit adds (in its name or folder) is `"clean"`,
+/// with no live/remix/radio-edit/instrumental/mashup additions.
+fn only_adds_clean(filename: &str, title: &str, album: Option<&str>, artist: Option<&str>) -> bool {
+    if from_live_folder(filename, title, album, artist)
+        || version_variant::mash_up(filename, Some(title), artist)
+        || !version_variant::unrequested_in_name(filename, Some(title), artist).is_empty()
+    {
+        return false;
+    }
+    let added_leaf = SongIdentity::added_versions(title, &leaf_title(filename), None);
+    let added_folder = version_variant::unrequested_from_folder(filename, Some(title), album, artist);
+    let any_clean = added_leaf.iter().any(|v| v == "clean") || added_folder.iter().any(|v| v == "clean");
+    any_clean && added_leaf.iter().all(|v| v == "clean") && added_folder.iter().all(|v| v == "clean")
 }
 
 /// How many of the best candidates a song's download tries, one peer after another.
@@ -276,27 +336,35 @@ pub fn rank(
     let wanted = normalize_extension(Some(preferred_extension), "");
     let title = want.title.as_str();
     let artist = want.artist.as_deref();
+    let album = want.album.as_deref();
+    let base_ok = |h: &&SoulseekFileHit| {
+        allowed(h)
+            && crate::common::dotnet::eq_ignore_case(&h.extension, &wanted)
+            && h.size >= min_file_size_bytes
+            && filename_plausibly_matches_title(&h.filename, title, want.strict)
+            && duration_plausible(h.length, want.duration, want.strict)
+            && !version_variant::other_remixer(&h.filename, Some(title), artist)
+            && !version_variant::lacks_requested(&h.filename, Some(title), artist)
+            && !version_variant::cut_not_plain(&h.filename, Some(title), artist)
+    };
     let mut found: Vec<&SoulseekFileHit> = hits
         .iter()
-        // First because it is the cheapest filter and the only one backed by evidence
-        // from a completed transfer: these exact files were downloaded, inspected and
-        // found to be the wrong recording. Offering them again spends a whole transfer
-        // to reach the same verdict.
-        .filter(|h| allowed(h))
-        .filter(|h| crate::common::dotnet::eq_ignore_case(&h.extension, &wanted))
-        .filter(|h| h.size >= min_file_size_bytes)
-        .filter(|h| filename_plausibly_matches_title(&h.filename, title, want.strict))
-        .filter(|h| duration_plausible(h.length, want.duration, want.strict))
-        .filter(|h| !adds_version(&h.filename, title, artist))
-        // "(Teklife remix)" is never the Bear//Face remix asked for, however alike the rest reads.
-        .filter(|h| !version_variant::other_remixer(&h.filename, Some(title), artist))
-        .filter(|h| !from_version_folder(&h.filename, title, want.album.as_deref(), artist))
-        // "Song (Acoustic)" is never answered by the plain studio file. A radio edit may be
-        // named plainly, so that one is only ranked, below.
-        .filter(|h| !version_variant::lacks_requested(&h.filename, Some(title), artist))
-        // A radio edit may be named plainly, but only as just the song: never a name with more in it.
-        .filter(|h| !version_variant::cut_not_plain(&h.filename, Some(title), artist))
+        .filter(base_ok)
+        .filter(|h| {
+            let plain_ok = !adds_version(&h.filename, title, artist)
+                && !from_version_folder(&h.filename, title, album, artist);
+            plain_ok || (want.want_clean && only_adds_clean(&h.filename, title, album, artist))
+        })
         .collect();
+    // When no Explicit or neutral copy exists at all and the caller didn't explicitly ask for
+    // clean, fall back to clean-only copies rather than failing the download outright.
+    if found.is_empty() && !want.want_clean {
+        found = hits
+            .iter()
+            .filter(base_ok)
+            .filter(|h| only_adds_clean(&h.filename, title, album, artist))
+            .collect();
+    }
     // The copy that says it is the version asked for goes first: "Too Close (Radio Edit)"
     // takes "Too Close [Radio Edit].flac" before a plain "Too Close.flac". Then an unnamed
     // bracketed addition sorts last rather than being dropped: it may be a different take
@@ -304,7 +372,8 @@ pub fn rank(
     found.sort_by_cached_key(|h| {
         (
             version_variant::missing(&h.filename, Some(title), artist).len(),
-            variant_penalty(&h.filename, title),
+            variant_penalty_for(&h.filename, title, want.want_clean),
+            explicit_tier(&h.filename, artist, want.want_clean),
             quality_penalty(h),
             artist_missing(&h.filename, artist),
             h.queue_length.unwrap_or(i32::MAX),
@@ -672,10 +741,17 @@ static YEAR: LazyLock<Regex> = LazyLock::new(|| rx(r"^(19|20)\d{2}$"));
 /// Ranked rather than rejected, for the generic half: a bracket may only be a peer's own
 /// label. A named version the request lacks is rejected before ranking, by AddsVersion.
 pub fn variant_penalty(filename: &str, title: &str) -> i32 {
+    variant_penalty_for(filename, title, false)
+}
+
+fn variant_penalty_for(filename: &str, title: &str, want_clean: bool) -> i32 {
     let leaf = leaf_of(filename);
     let wanted = SongIdentity::plain(title);
 
-    let mut penalty = SongIdentity::added_versions(title, &leaf_title(filename), None).len() as i32;
+    let mut penalty = SongIdentity::added_versions(title, &leaf_title(filename), None)
+        .into_iter()
+        .filter(|v| !(want_clean && v == "clean"))
+        .count() as i32;
 
     for group in BRACKET_GROUP.captures_iter(leaf) {
         let inner_text = SongIdentity::plain(&group[1]);
@@ -687,7 +763,26 @@ pub fn variant_penalty(filename: &str, title: &str) -> i32 {
         if YEAR.is_match(&utf16_class_view(inner)) {
             continue;
         }
-        if matches!(inner, "flac" | "hi-res" | "hires" | "16-44" | "24-96" | "24-44") {
+        if matches!(
+            inner,
+            "flac"
+                | "hi-res"
+                | "hires"
+                | "16-44"
+                | "24-96"
+                | "24-44"
+                | "explicit"
+                | "explicit version"
+                | "dirty"
+        ) {
+            continue;
+        }
+        if want_clean
+            && matches!(
+                inner,
+                "clean" | "clean version" | "clean edit" | "censored" | "edited" | "edited version"
+            )
+        {
             continue;
         }
         if !wanted.contains(inner) {

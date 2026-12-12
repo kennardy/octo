@@ -151,3 +151,29 @@ def test_background_ytm_search_never_fills_the_cache(monkeypatch):
         assert busy.get_json() == {"error": "busy"}
     finally:
         app_module._YTM_BG_GATE.release()
+
+
+def test_clean_and_radio_edit_sort_behind_studio_but_remain_as_fallback():
+    candidates = [
+        {"id": "clean", "title": "Masked Wolf - Astronaut In The Ocean (Clean Version)",
+         "duration": 133, "channel": "Masked Wolf"},
+        {"id": "radio", "title": "Masked Wolf - Astronaut In The Ocean (Radio Edit)",
+         "duration": 133, "channel": "Masked Wolf"},
+        {"id": "studio", "title": "Masked Wolf - Astronaut In The Ocean (Official Music Video)",
+         "duration": 133, "channel": "Masked Wolf"},
+    ]
+    assert first(candidates, "Masked Wolf Astronaut In The Ocean", 133) == "studio"
+    # When only clean exists, it is still returned as fallback.
+    assert first(candidates[:1], "Masked Wolf Astronaut In The Ocean", 133) == "clean"
+    # When the query explicitly asks for Clean, Clean wins.
+    assert first(candidates, "Masked Wolf Astronaut In The Ocean (Clean)", 133) == "clean"
+
+
+def test_clean_bandit_artist_name_is_not_penalized():
+    candidates = [
+        {"id": "clean_ver", "title": "Clean Bandit - Symphony (Clean Version)",
+         "duration": 212, "channel": "Clean Bandit"},
+        {"id": "studio", "title": "Clean Bandit - Symphony (feat. Zara Larsson)",
+         "duration": 212, "channel": "Clean Bandit"},
+    ]
+    assert first(candidates, "Clean Bandit Symphony", 212) == "studio"

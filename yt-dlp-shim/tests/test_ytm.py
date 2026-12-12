@@ -40,6 +40,15 @@ def test_a_row_without_an_id_is_dropped():
     assert ytm._row({"title": "No id"}) is None
 
 
+def test_explicit_flag_is_preserved_when_present():
+    explicit = ytm._row({"videoId": "v3", "title": "Song", "isExplicit": True})
+    clean = ytm._row({"videoId": "v4", "title": "Song", "isExplicit": False})
+    unknown = ytm._row({"videoId": "v5", "title": "Song"})
+    assert explicit["isExplicit"] is True
+    assert clean["isExplicit"] is False
+    assert "isExplicit" not in unknown
+
+
 def test_each_thread_has_its_own_client(monkeypatch):
     made = []
     monkeypatch.setattr(ytm, "YTMusic", lambda: made.append(object()) or made[-1])
