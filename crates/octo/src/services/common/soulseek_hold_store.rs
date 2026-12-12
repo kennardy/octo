@@ -396,7 +396,7 @@ impl HeldAcquisition {
 
     /// Keeps the labels of the Lidarr files it still holds, one per file: a file that left the
     /// record takes its labels with it, and its folder token.
-    fn tidy_lidarr_files(&mut self) {
+    pub(crate) fn tidy_lidarr_files(&mut self) {
         let held = &self.held_files;
         let mut seen: Vec<String> = Vec::new();
         self.lidarr_files.retain(|file| {

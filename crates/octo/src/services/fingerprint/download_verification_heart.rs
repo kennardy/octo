@@ -3004,7 +3004,10 @@ impl HeartGates for DownloadVerificationService {
             WaitingFor::AcoustId => {
                 let resume = self.resume.lock().clone();
                 if let Some(resume) = resume {
-                    self.client.hold_lookup(Box::new(move || resume(&key)));
+                    let class = parts.holds.get(&key).map_or(LookupClass::Heart, |record| {
+                        LookupClass::for_origin(record.origin())
+                    });
+                    self.client.hold_lookup_for(class, Box::new(move || resume(&key)));
                 }
             }
             WaitingFor::MusicBrainz => {

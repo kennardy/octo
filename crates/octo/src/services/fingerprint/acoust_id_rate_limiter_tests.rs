@@ -477,3 +477,36 @@ async fn an_idle_lane_wakes_one_held_lookup_each_person_gap() {
         ]
     );
 }
+
+/// A bulk hold on Octo's own key waits the bulk gap (20 s), never spinning on the 2 s person gap.
+#[tokio::test(start_paused = true)]
+async fn a_bulk_hold_waits_the_bulk_gap_and_not_the_person_gap() {
+    let limiter = steady();
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let start = Instant::now();
+    call(&limiter, KeyLane::BuiltIn, LookupClass::Bulk).await;
+    limiter.hold_for(KeyLane::BuiltIn, LookupClass::Bulk, waker(&woken, 1));
+    tokio::time::sleep(Duration::from_secs(19)).await;
+    assert!(
+        woken.lock().is_empty(),
+        "bulk hold must not wake on the 2 s person gap"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(*woken.lock(), [(1, start + AcoustIdRateLimiter::BULK_GAP)]);
+}
+
+/// `has_free_turn` lets callers avoid spawning fpcalc when `if_free` cannot get a turn, and
+/// marks the `if_free` scope as turned away so downstream checks know verification was deferred.
+#[tokio::test(start_paused = true)]
+async fn has_free_turn_marks_if_free_turned_away_without_waiting() {
+    let limiter = steady();
+    call(&limiter, KeyLane::BuiltIn, LookupClass::Bulk).await;
+    let (free, turned_away) = AcoustIdRateLimiter::if_free(async {
+        let free = limiter.has_free_turn(KeyLane::BuiltIn, LookupClass::Bulk);
+        assert!(AcoustIdRateLimiter::turned_away_now());
+        free
+    })
+    .await;
+    assert!(!free);
+    assert!(turned_away);
+}

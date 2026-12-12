@@ -726,11 +726,24 @@ impl AcoustIdClient {
     /// after an answered call on the lane a heart's lookup now takes, or at that lane's person gap
     /// while nothing else is sent on it.
     pub fn hold_lookup(&self, wake: Box<dyn FnOnce() + Send>) {
+        self.hold_lookup_for(LookupClass::Heart, wake);
+    }
+
+    /// Holds a lookup of `class` until its own pace (`PERSON_GAP` or `BULK_GAP`) is free again.
+    pub fn hold_lookup_for(&self, class: LookupClass, wake: Box<dyn FnOnce() + Send>) {
         let lane = self
             .keys
-            .key_for(LookupClass::Heart)
+            .key_for(class)
             .map_or(KeyLane::BuiltIn, |(_, lane)| lane);
-        self.http.limiter().hold(lane, wake);
+        self.http.limiter().hold_for(lane, class, wake);
+    }
+
+    /// Non-blocking check whether a turn is currently free for `class` on the lane its key takes.
+    pub fn has_free_turn_for(&self, class: LookupClass) -> bool {
+        let Some((_, lane)) = self.keys.key_for(class) else {
+            return true;
+        };
+        self.http.limiter().has_free_turn(lane, class)
     }
 
     /// Whether AcoustID refused the user key pasted in Settings: it is not sent until another is
@@ -937,9 +950,9 @@ impl AcoustIdClient {
             .permit(lane, AcoustIdRateLimiter::class_now(), true)
             .await
         else {
-            // The sweep yielding to a download, not AcoustID failing.
-            if AcoustIdRateLimiter::in_background_now() {
-                debug!("acoustid background lookup deferred");
+            // The sweep or a bulk if_free deferral yielding to pacing, not AcoustID failing.
+            if AcoustIdRateLimiter::in_background_now() || AcoustIdRateLimiter::if_free_now() {
+                debug!("acoustid lookup deferred by rate limiter");
             } else {
                 warn!("acoustid rate limiter rejected a lookup");
             }

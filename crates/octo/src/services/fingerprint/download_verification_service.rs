@@ -636,10 +636,19 @@ impl DownloadVerificationService {
             VerificationResult::inconclusive()
         };
 
-        let verdict = Self::with_tagged_isrc(verdict, isrc.as_deref(), tagged_match);
+        // When a bulk if_free deferral occurred, AcoustID was not consulted (only paced), so do
+        // not promote tagged ISRC / recording metadata into a false Confirmed verdict that the
+        // caller will immediately discard to hold the file.
+        let deferred = AcoustIdRateLimiter::turned_away_now();
+        let verdict = if deferred {
+            verdict
+        } else {
+            Self::with_tagged_isrc(verdict, isrc.as_deref(), tagged_match)
+        };
         let verdict = match tags.as_deref() {
             Some(tags)
-                if verdict.verdict == VerificationVerdict::Inconclusive
+                if !deferred
+                    && verdict.verdict == VerificationVerdict::Inconclusive
                     && matches!(takes, Takes::Only(_)) =>
             {
                 self.with_tagged_recording(verdict, tags, requested_title, background, identity)
@@ -880,6 +889,14 @@ impl DownloadVerificationService {
         background: bool,
         identity: &AskedIdentity,
     ) -> VerificationResult {
+        // Check if an if_free bulk turn is available BEFORE spawning fpcalc so deferred files do
+        // not waste CPU/disk decoding audio just to be turned away immediately after.
+        if AcoustIdRateLimiter::if_free_now()
+            && !self.client.has_free_turn_for(AcoustIdRateLimiter::class_now())
+        {
+            return reason(InconclusiveReason::LookupFailed);
+        }
+
         let settings = self.settings.current().soulseek.clone();
         let fingerprint = self
             .file_printer()

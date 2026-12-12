@@ -4296,7 +4296,10 @@ impl HeartAcquisitionCoordinator {
         let Some(record) = self.keeps_first(record).await else {
             return;
         };
-        // Its files judged again after the keeps: none may be left that cannot be told, and whether all are gone.
+        // Its files judged again after the keeps: none may be left that cannot be told, and
+        // any paths already deleted from disk (`FileState::Gone`) are pruned from the hold store
+        // so `HeldFiles` never grows unbounded across refusal/re-hold cycles.
+        let mut record = record;
         let all_gone = match self.extras.holds.as_ref() {
             Some(holds) if !record.held_files.is_empty() => {
                 let told = holds.tell_async(&record).await;
@@ -4307,7 +4310,24 @@ impl HeartAcquisitionCoordinator {
                     self.park_for_folder(&record);
                     return;
                 }
-                told.iter().all(|(_, judged)| judged.state == FileState::Gone)
+                let all_gone = told.iter().all(|(_, judged)| judged.state == FileState::Gone);
+                if !all_gone {
+                    let gone: std::collections::HashSet<String> = told
+                        .iter()
+                        .filter(|(_, judged)| judged.state == FileState::Gone)
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    if !gone.is_empty()
+                        && let Some(updated) = holds.update(&record.key(), |kept| {
+                            kept.held_files.retain(|f| !gone.contains(f));
+                            kept.file_tokens.retain(|f, _| !gone.contains(f));
+                            kept.tidy_lidarr_files();
+                        })
+                    {
+                        record = updated;
+                    }
+                }
+                all_gone
             }
             _ => false,
         };
@@ -6292,8 +6312,16 @@ impl HeartAcquisitionCoordinator {
         }
         self.hold_copies(&kept);
         if let Some(gates) = &self.extras.gates {
-            for user in &users {
-                gates.on_filed(&kept, user);
+            if waiting_for == WaitingFor::AcoustId {
+                // One wake per hold key is enough for AcoustID; registering per user would
+                // push duplicate wakes onto the limiter's held queue.
+                if let Some(first) = users.first() {
+                    gates.on_filed(&kept, first);
+                }
+            } else {
+                for user in &users {
+                    gates.on_filed(&kept, user);
+                }
             }
         }
         filed.extend(users.into_iter().map(|user| (user, key.clone())));

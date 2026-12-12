@@ -96,6 +96,9 @@ impl SoulseekHoldResumer {
         }
         // Each with since when it waits, so the chain below goes oldest first.
         let mut waiting_on_people: Vec<(DateTime<Utc>, String)> = Vec::new();
+        // Holds waiting on AcoustID run sequentially in their own chain instead of stampeding
+        // concurrently on startup.
+        let mut waiting_for_acoust_id: Vec<(DateTime<Utc>, String)> = Vec::new();
         // Keeps saved before the restart, of holds that wait for the shim's round or for a person.
         let mut keeps = Vec::new();
         let keyless = self.keyless.as_ref().is_some_and(|keyless| keyless());
@@ -132,6 +135,10 @@ impl SoulseekHoldResumer {
                     }
                     waiting_on_people.push((entry.held_since_utc, entry.key()));
                 }
+                (Some(WaitingFor::AcoustId), _) => {
+                    self.hearts.hold_row_for(&entry);
+                    waiting_for_acoust_id.push((entry.held_since_utc, entry.key()));
+                }
                 // It runs again now, its saved keeps first.
                 (Some(_), _) => {
                     self.hearts.hold_row_for(&entry);
@@ -150,6 +157,17 @@ impl SoulseekHoldResumer {
             hearts.spawn_chain(Vec::new(), Vec::new(), async move {
                 chain.finish_keeps(keeps).await;
                 chain.recheck_at_start(waiting_on_people).await;
+            });
+        }
+        if !waiting_for_acoust_id.is_empty() {
+            waiting_for_acoust_id.sort_by_key(|(since, _)| *since);
+            let keys: Vec<String> = waiting_for_acoust_id.into_iter().map(|(_, key)| key).collect();
+            let hearts = self.hearts.clone();
+            let chain = hearts.clone();
+            hearts.spawn_chain(Vec::new(), Vec::new(), async move {
+                for key in keys {
+                    chain.recheck_held(&key).await;
+                }
             });
         }
         // Octo's start is one of the shim's round events.

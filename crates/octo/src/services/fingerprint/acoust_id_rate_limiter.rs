@@ -145,15 +145,17 @@ struct Pacing {
     waiting: BTreeSet<(LookupClass, u64)>,
     next_ticket: u64,
     in_flight: usize,
-    held: VecDeque<Wake>,
-    /// When the lane last woke a held lookup, so it wakes at most one each person gap.
-    last_woken: Option<Instant>,
-    /// A task is waking held lookups while the lane is idle.
-    waking: bool,
-    /// Held lookups answered calls have earned a wake for, each woken once its call can go.
-    owed: usize,
-    /// A task is waking the held lookups answered calls earned.
-    paying: bool,
+    /// Held lookups split by pace (`0` = interactive, `1` = bulk) so bulk holds never spin on
+    /// the 2s person gap while their actual cooldown is 20s+.
+    held: [VecDeque<Wake>; 2],
+    /// When each pace last woke a held lookup, so it wakes at most one per pace gap.
+    last_woken: [Option<Instant>; 2],
+    /// A task is waking held lookups for that pace while the lane is idle.
+    waking: [bool; 2],
+    /// Held lookups answered calls have earned a wake for, per pace.
+    owed: [usize; 2],
+    /// A task is waking the held lookups answered calls earned, per pace.
+    paying: [bool; 2],
 }
 
 /// One lane: its pacing, and for the user's lane the 3-a-second budget it keeps.
@@ -268,42 +270,50 @@ impl Lanes {
 
     fn end(self: &Arc<Self>, kind: KeyLane, class: LookupClass, end: Option<CallEnd>) {
         let lane = self.lane(kind);
+        let pace = lane.pace(class);
         let jitter = (self.jitter)();
         let earned = {
             let mut pacing = lane.pacing.lock();
             pacing.in_flight = pacing.in_flight.saturating_sub(1);
             if let Some(end) = end {
-                let pace = lane.pace(class);
                 pacing.gaps[pace].end(end, jitter);
             }
-            // An answer earns the oldest held lookup a wake, paid once its call can go at once:
-            // woken before the person gap has passed, its call would be turned away and it would
-            // be held again behind the others.
-            let earned = end == Some(CallEnd::Answered) && pacing.owed < pacing.held.len();
-            if earned {
-                pacing.owed += 1;
+            // Any answered call on the lane proves AcoustID is reachable again and earns the
+            // oldest held lookup a wake, preferring person holds over bulk holds. Each pace pays
+            // its own wake only after its own gap has passed (never waking a 20s bulk hold off a
+            // 2s person gap).
+            if end == Some(CallEnd::Answered) {
+                let target = [0usize, 1usize]
+                    .into_iter()
+                    .find(|&p| pacing.owed[p] < pacing.held[p].len());
+                if let Some(p) = target {
+                    pacing.owed[p] += 1;
+                }
+                target
+            } else {
+                None
             }
-            earned
         };
         lane.changed.notify_waiters();
-        if earned {
-            self.pay_wakes(kind);
+        if let Some(wake_pace) = earned {
+            self.pay_wakes(kind, wake_pace);
         }
-        self.wake_when_idle(kind);
+        self.wake_when_idle(kind, 0);
+        self.wake_when_idle(kind, 1);
     }
 
-    /// Wakes the held lookups answers earned, oldest first, each once the lane's person gap has
+    /// Wakes the held lookups answers earned for `pace`, oldest first, each once `pace`'s gap has
     /// passed since its last call and its last wake.
-    fn pay_wakes(self: &Arc<Self>, kind: KeyLane) {
+    fn pay_wakes(self: &Arc<Self>, kind: KeyLane, pace: usize) {
         {
             let mut pacing = self.lane(kind).pacing.lock();
-            if pacing.paying || pacing.owed == 0 {
+            if pacing.paying[pace] || pacing.owed[pace] == 0 {
                 return;
             }
-            pacing.paying = true;
+            pacing.paying[pace] = true;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.lane(kind).pacing.lock().paying = false;
+            self.lane(kind).pacing.lock().paying[pace] = false;
             return;
         };
         let lanes = Arc::clone(self);
@@ -311,21 +321,21 @@ impl Lanes {
             loop {
                 let woken = {
                     let mut pacing = lanes.lane(kind).pacing.lock();
-                    if pacing.held.is_empty() {
-                        pacing.owed = 0;
+                    if pacing.held[pace].is_empty() {
+                        pacing.owed[pace] = 0;
                     }
-                    if pacing.owed == 0 {
-                        pacing.paying = false;
+                    if pacing.owed[pace] == 0 {
+                        pacing.paying[pace] = false;
                         return;
                     }
-                    let gap = pacing.gaps[0].current;
-                    let since = pacing.last_sent[0].max(pacing.last_woken);
+                    let gap = pacing.gaps[pace].current;
+                    let since = pacing.last_sent[pace].max(pacing.last_woken[pace]);
                     match since.map(|at| at + gap) {
                         Some(due) if Instant::now() < due => Err(due),
                         _ => {
-                            pacing.owed -= 1;
-                            pacing.last_woken = Some(Instant::now());
-                            Ok(pacing.held.pop_front())
+                            pacing.owed[pace] -= 1;
+                            pacing.last_woken[pace] = Some(Instant::now());
+                            Ok(pacing.held[pace].pop_front())
                         }
                     }
                 };
@@ -341,26 +351,27 @@ impl Lanes {
         });
     }
 
-    /// Holds a lookup until the lane answers a call, or, while nothing else is sent, until the
-    /// lane's person gap has passed since its last call.
-    fn hold(self: &Arc<Self>, kind: KeyLane, wake: Wake) {
-        self.lane(kind).pacing.lock().held.push_back(wake);
-        self.wake_when_idle(kind);
+    /// Holds a lookup of `class` until its pace answers a call, or while nothing else is sent on
+    /// the lane, until that pace's own gap (`PERSON_GAP` or `BULK_GAP`) has passed.
+    fn hold(self: &Arc<Self>, kind: KeyLane, class: LookupClass, wake: Wake) {
+        let lane = self.lane(kind);
+        let pace = lane.pace(class);
+        lane.pacing.lock().held[pace].push_back(wake);
+        self.wake_when_idle(kind, pace);
     }
 
-    /// With held lookups and nothing else on the lane, sends the oldest held one again at the
-    /// lane's person gap, so an install with no other traffic still resumes once AcoustID
-    /// recovers. Its own answer wakes the next.
-    fn wake_when_idle(self: &Arc<Self>, kind: KeyLane) {
+    /// With held lookups for `pace` and nothing else on the lane, sends the oldest held one again
+    /// at `pace`'s own gap, so bulk holds wait their full 20s+ cooldown instead of spinning every 2s.
+    fn wake_when_idle(self: &Arc<Self>, kind: KeyLane, pace: usize) {
         {
             let mut pacing = self.lane(kind).pacing.lock();
-            if pacing.waking || pacing.held.is_empty() || !Lane::idle(&pacing) {
+            if pacing.waking[pace] || pacing.held[pace].is_empty() || !Lane::idle(&pacing) {
                 return;
             }
-            pacing.waking = true;
+            pacing.waking[pace] = true;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.lane(kind).pacing.lock().waking = false;
+            self.lane(kind).pacing.lock().waking[pace] = false;
             return;
         };
         let lanes = Arc::clone(self);
@@ -368,17 +379,17 @@ impl Lanes {
             loop {
                 let woken = {
                     let mut pacing = lanes.lane(kind).pacing.lock();
-                    if pacing.held.is_empty() || !Lane::idle(&pacing) {
-                        pacing.waking = false;
+                    if pacing.held[pace].is_empty() || !Lane::idle(&pacing) {
+                        pacing.waking[pace] = false;
                         return;
                     }
-                    let gap = pacing.gaps[0].current;
-                    let since = pacing.last_sent[0].max(pacing.last_woken);
+                    let gap = pacing.gaps[pace].current;
+                    let since = pacing.last_sent[pace].max(pacing.last_woken[pace]);
                     match since.map(|at| at + gap) {
                         Some(due) if Instant::now() < due => Err(due),
                         _ => {
-                            pacing.last_woken = Some(Instant::now());
-                            Ok(pacing.held.pop_front())
+                            pacing.last_woken[pace] = Some(Instant::now());
+                            Ok(pacing.held[pace].pop_front())
                         }
                     }
                 };
@@ -447,11 +458,11 @@ impl AcoustIdRateLimiter {
                 waiting: BTreeSet::new(),
                 next_ticket: 0,
                 in_flight: 0,
-                held: VecDeque::new(),
-                last_woken: None,
-                waking: false,
-                owed: 0,
-                paying: false,
+                held: [VecDeque::new(), VecDeque::new()],
+                last_woken: [None, None],
+                waking: [false, false],
+                owed: [0, 0],
+                paying: [false, false],
             })
         };
         // A test's shorter floors keep the outage caps in the same proportion.
@@ -542,13 +553,46 @@ impl AcoustIdRateLimiter {
     }
 
     /// Whether the current work takes only a turn that is free at once.
-    fn if_free_now() -> bool {
+    pub fn if_free_now() -> bool {
         TURNED_AWAY.try_with(|_| true).unwrap_or(false)
+    }
+
+    /// Whether a call inside the current [`Self::if_free`] scope was already turned away.
+    pub fn turned_away_now() -> bool {
+        TURNED_AWAY
+            .try_with(|flag| flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
     }
 
     /// Notes that a call of [`Self::if_free`]'s work found no free turn.
     fn note_turned_away() {
         let _ = TURNED_AWAY.try_with(|flag| flag.store(true, Ordering::SeqCst));
+    }
+
+    /// Non-blocking check for whether a turn on `lane` for `class` is free right now. When inside
+    /// [`Self::if_free`] and no turn is free, marks `turned_away` so callers can bail out before
+    /// spawning `fpcalc`.
+    pub fn has_free_turn(&self, lane: KeyLane, class: LookupClass) -> bool {
+        let shared = self.lanes.lane(lane);
+        let free = {
+            let pacing = shared.pacing.lock();
+            if shared.kind == KeyLane::BuiltIn && !pacing.waiting.is_empty() {
+                false
+            } else {
+                let pace = shared.pace(class);
+                let gap = pacing.gaps[pace];
+                let spacing = if shared.kind == KeyLane::User && gap.current <= gap.floor {
+                    Duration::ZERO
+                } else {
+                    gap.current
+                };
+                !matches!(pacing.last_sent[pace], Some(sent) if Instant::now() < sent + spacing)
+            }
+        };
+        if !free && Self::if_free_now() {
+            Self::note_turned_away();
+        }
+        free
     }
 
     /// Whether a class's pace on a lane is backed off above where it starts: AcoustID answered a
@@ -664,11 +708,14 @@ impl AcoustIdRateLimiter {
         Some(permit)
     }
 
-    /// Holds a lookup on a lane until AcoustID answers a call there again: `wake` runs once, the
-    /// oldest held first, after an answered call, or at the lane's person gap while nothing else
-    /// is sent on it.
+    /// Holds a lookup on a lane until AcoustID answers a call there again (interactive pace).
     pub fn hold(&self, lane: KeyLane, wake: Box<dyn FnOnce() + Send>) {
-        self.lanes.hold(lane, wake);
+        self.lanes.hold(lane, LookupClass::Heart, wake);
+    }
+
+    /// Holds a lookup of `class` on `lane` until its own pace's gap has passed.
+    pub fn hold_for(&self, lane: KeyLane, class: LookupClass, wake: Box<dyn FnOnce() + Send>) {
+        self.lanes.hold(lane, class, wake);
     }
 }
 
