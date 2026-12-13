@@ -375,15 +375,35 @@ pub(crate) fn requester_for(username: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether the caller explicitly asked to download without favoriting (`octoNoFavorite=1`).
+pub(crate) fn no_favorite_requested(call: &SubsonicCall) -> bool {
+    is_true(call.param("octoNoFavorite"))
+}
+
 /// `FavoriteCredential`: the sign-in to favorite a hearted outside song or album with, or
 /// `None`. Held for every heart from another app, not only while downloads are favorited: a
 /// song that turns out to be in the library already is always that person's favorite. Octo's
 /// own apps send star for Add, which asks for a copy and not a favorite.
 pub(crate) fn favorite_credential(call: &SubsonicCall) -> Option<SubsonicCredential> {
-    if StarOnArrival::is_octo_app(call.param_opt("c")) {
+    if no_favorite_requested(call) || StarOnArrival::is_octo_app(call.param_opt("c")) {
         return None;
     }
     SubsonicCredential::from(&call.parameters)
+}
+
+/// Like [`favorite_credential`], but when `instant_hearts` is enabled also accepts Octo's own
+/// apps (`c=Octo`) unless `octoNoFavorite=1` was explicitly requested.
+pub(crate) fn instant_heart_credential(
+    call: &SubsonicCall,
+    instant_hearts: bool,
+) -> Option<SubsonicCredential> {
+    if no_favorite_requested(call) {
+        return None;
+    }
+    if instant_hearts {
+        return SubsonicCredential::from(&call.parameters);
+    }
+    favorite_credential(call)
 }
 
 /// `IsFirstByteRequest`: no Range, or a Range from byte 0, starts a track. A HEAD plays

@@ -234,6 +234,28 @@ pub fn with_stream_versions_extensions(reply: SubsonicReply, format: &str, may_p
     }
 }
 
+/// octoInstantHearts: hearts on outside songs are persisted immediately, keep strict click-time
+/// ordering, and download quietly in the background (`octoNoFavorite=1` downloads without liking).
+pub const INSTANT_HEARTS_EXTENSION: &str = "octoInstantHearts";
+pub const INSTANT_HEARTS_EXTENSION_VERSION: i32 = 1;
+
+/// A getOpenSubsonicExtensions answer with [`INSTANT_HEARTS_EXTENSION`] added.
+pub fn with_instant_hearts_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const EXT: &[(&str, &[i32])] = &[(INSTANT_HEARTS_EXTENSION, &[INSTANT_HEARTS_EXTENSION_VERSION])];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, EXT)
+    } else {
+        merge_extensions_xml(&reply.body, EXT)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
 /// Fields only a file in the library can truthfully have: an outside row never carries `path`
 /// or `created`, and carries `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];

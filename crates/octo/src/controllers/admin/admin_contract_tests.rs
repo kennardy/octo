@@ -1352,7 +1352,7 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource,
     // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics.
-    assert_eq!(rows.len(), 214);
+    assert_eq!(rows.len(), 216);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()

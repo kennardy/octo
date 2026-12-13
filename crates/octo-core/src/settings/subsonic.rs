@@ -384,6 +384,21 @@ pub struct SubsonicSettings {
     /// in memory until the song arrives, and a restart drops it.
     pub star_downloads_for_requester: bool,
 
+    /// Instant Spotify-style hearts (default: false).
+    /// Environment variable: INSTANT_HEARTS
+    /// Persists starred external songs in `held-stars.json` (survives restarts and download
+    /// failures as stream-only favorites), includes Octo's own apps (`c=Octo`) unless
+    /// `octoNoFavorite=1` is passed, keeps strict click-time ordering in starred lists, and
+    /// advertises `octoInstantHearts` v1 in `getOpenSubsonicExtensions`.
+    pub instant_hearts: bool,
+
+    /// Automatically queue background downloads for external songs added to playlists (default:
+    /// false).
+    /// Environment variable: DOWNLOAD_ON_PLAYLIST_ADD
+    /// When enabled, adding an outside song to a playlist via `HeldPlaylists` silently starts a
+    /// background download without starring it; once landed, `HeldPlaylists` binds it in place.
+    pub download_on_playlist_add: bool,
+
     /// Never download a song already in the library (default: true). A heart, an album walk or a
     /// play of a song you have keeps your copy; a lossy copy is queued for a higher quality one
     /// when a lossless source is in the chain and Better quality may run. The same song means the
@@ -529,6 +544,8 @@ impl Default for SubsonicSettings {
             download_album_on_song_star: false,
             record_requested_by: true,
             star_downloads_for_requester: false,
+            instant_hearts: false,
+            download_on_playlist_add: false,
             skip_owned_songs: true,
             wait_for_lossless_on_play: false,
             lossless_wait_timeout_seconds: 0,

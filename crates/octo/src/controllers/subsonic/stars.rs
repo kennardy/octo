@@ -23,8 +23,9 @@ use serde_json::Value;
 use tracing::{debug, info};
 
 use super::caller_checks::{
-    MAX_REQUEST_BODY, SignIn, SubsonicCall, favorite_credential, file, is_successful_subsonic_response,
-    is_true, listener_name, refuse_unless_signed_in, requester_for, signed_in_user,
+    MAX_REQUEST_BODY, SignIn, SubsonicCall, favorite_credential, file, instant_heart_credential,
+    is_successful_subsonic_response, is_true, listener_name, no_favorite_requested, refuse_unless_signed_in,
+    requester_for, signed_in_user,
 };
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
@@ -34,6 +35,7 @@ use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::{Taken, track_base_key};
 use crate::services::common::heart_remove::{Hearts, TakeBackWho, take_back_hearts};
 use crate::services::common::heart_take_back::HeartRun;
+use crate::services::common::held_stars::HeldStarEntry;
 use crate::services::common::listening_plays::ListeningPlays;
 use crate::services::common::star_on_arrival::WaitingStar;
 use crate::services::common::{AcquisitionTarget, StarOnArrival};
@@ -45,6 +47,7 @@ use crate::services::last_fm::last_fm_radio_track_resolver::ScrobbleDetails;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::{IgnoredRating, RatingActionRequest, RatingIgnored};
 use crate::services::listening::{self, AlbumLookup, Play as ListeningPlay};
+use crate::services::playlists::held_store::SongSnapshot;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::RelayError;
 use octo_core::family::abilities::RequestQuality;
@@ -156,10 +159,14 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
             .into_response());
     }
 
-    let sources = state.settings.current().heart_steps_in_use();
-    // A saved link needs no download source.
+    let current_settings = state.settings.current();
+    let instant_hearts = current_settings.subsonic.instant_hearts;
+    let no_favorite = no_favorite_requested(&call);
+    let sources = current_settings.heart_steps_in_use();
+    // A saved link needs no download source; instant hearts stay StreamOnly when no song source is enabled.
     let saves = matches!(heart, HeartOutcome::Save { .. });
-    let song_hearts = saves || sources.iter().any(|step| step.song_enabled == Some(true));
+    let has_song_source = sources.iter().any(|step| step.song_enabled == Some(true));
+    let song_hearts = saves || (instant_hearts && !no_favorite) || has_song_source;
 
     // The REGISTRY decides whether an id is an album, because ParseSongId reports every
     // registry id as a "song" and would otherwise send an entire album down the single-track
@@ -218,7 +225,11 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     // An outside song whose library copy Octo knows (its download landed, or a heart already
     // made the copy a favorite) is a heart on a song you have: Navidrome favorites the copy now
     // and nothing is fetched again.
-    let holder = match (&heart, who.as_deref(), favorite_credential(&call)) {
+    let holder = match (
+        &heart,
+        who.as_deref(),
+        instant_heart_credential(&call, instant_hearts),
+    ) {
         (HeartOutcome::Download(AcquisitionTarget::Shared), Some(who), Some(credential)) => {
             Some(StarOnArrival::holder_name(&credential, Some(who)))
         }
@@ -242,11 +253,17 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         albums: &albums,
         songs: &songs,
         arrived,
+        instant_hearts,
+        no_favorite,
+        has_song_source,
     };
     if split && library.is_empty() {
         // Navidrome has never seen these ids, so relaying the star would just error.
         outside.queue(&state, &call).await;
         note_listening_hearts(&state, &call, &hearted_ids).await;
+        if let Some(username) = who.as_deref() {
+            state.generated_playlists.forget_marks(username);
+        }
         return Ok(builder.create_response(&format, "starred").into_response());
     }
 
@@ -278,6 +295,9 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
                     for (song, copy) in &owned {
                         info!("{song} is in the library as {copy}; favorited that copy for {holder}");
                         state.star_on_arrival.remember_landed(song, copy, holder);
+                        if instant_hearts && !no_favorite {
+                            state.held_stars.mark_synced_copy(holder, song, copy);
+                        }
                         if let (Some(who), (_, Some(provider), Some(external_id))) =
                             (who.as_deref(), state.local_library.parse_song_id(song))
                         {
@@ -327,6 +347,9 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
 /// of theirs made the favorite, else the one its download placed while the downloads log keeps
 /// that row.
 fn library_copy_of(state: &AppState, id: &str, holder: &str) -> Option<String> {
+    if let Some(copy) = state.held_stars.library_copy_of(holder, id) {
+        return Some(copy);
+    }
     if let Some(copy) = state.star_on_arrival.landed_copy(id, holder) {
         return Some(copy);
     }
@@ -339,7 +362,7 @@ fn library_copy_of(state: &AppState, id: &str, holder: &str) -> Option<String> {
 /// The name the caller's hearts are filed under, when some outside song's library copy is a
 /// favorite through a heart; None otherwise, or when the caller cannot be named.
 async fn landed_holder(state: &AppState, call: &SubsonicCall) -> Option<String> {
-    if !state.star_on_arrival.has_landed() {
+    if !state.star_on_arrival.has_landed() && !state.held_stars.has_any() {
         return None;
     }
     let credential = SubsonicCredential::from(&call.parameters)?;
@@ -357,6 +380,9 @@ struct OutsideHearts<'a> {
     songs: &'a [String],
     /// The star's arrival number.
     arrived: u64,
+    instant_hearts: bool,
+    no_favorite: bool,
+    has_song_source: bool,
 }
 
 impl OutsideHearts<'_> {
@@ -370,8 +396,18 @@ impl OutsideHearts<'_> {
         }
         let mut ready = Vec::new();
         for song in self.songs {
-            if let Some(heart) =
-                star_outside_song(state, call, self.heart, self.who, song, self.arrived).await
+            if let Some(heart) = star_outside_song(
+                state,
+                call,
+                self.heart,
+                self.who,
+                song,
+                self.arrived,
+                self.instant_hearts,
+                self.no_favorite,
+                self.has_song_source,
+            )
+            .await
             {
                 ready.push(heart);
             }
@@ -532,6 +568,7 @@ async fn star_outside_album(
 /// A heart on an outside song: a saved link for a member, else a permanent download and,
 /// outside Octo's own apps, a favorite once it lands. Answers the download, held and tracked,
 /// for the caller to queue; `None` for a saved link or a heart nobody was named for.
+#[allow(clippy::too_many_arguments)]
 async fn star_outside_song(
     state: &AppState,
     call: &SubsonicCall,
@@ -539,6 +576,9 @@ async fn star_outside_song(
     who: Option<&str>,
     item_id: &str,
     arrived: u64,
+    instant_hearts: bool,
+    no_favorite: bool,
+    has_song_source: bool,
 ) -> Option<SongHeart> {
     let (_, provider, external_id) = state.local_library.parse_song_id(item_id);
     let provider = provider.unwrap_or_default();
@@ -577,7 +617,32 @@ async fn star_outside_song(
         .external_id_registry
         .resolve_song(&external_id, true)
         .map(|r| r.snapshot());
-    let credential = favorite_credential(call);
+    let persist_instant_heart = instant_hearts && !no_favorite;
+    let credential = instant_heart_credential(call, persist_instant_heart);
+    let instant_holder = if persist_instant_heart {
+        let holder_name = credential
+            .as_ref()
+            .map(|c| StarOnArrival::holder_name(c, Some(who)))
+            .unwrap_or_else(|| who.to_string());
+        let snapshot = build_song_snapshot(state, item_id, &provider, &external_id, routing.as_ref()).await;
+        state.held_stars.star(
+            &holder_name,
+            item_id,
+            &provider,
+            &external_id,
+            routing.clone(),
+            snapshot,
+            credential.as_ref(),
+            !has_song_source,
+        );
+        if !has_song_source {
+            return None;
+        }
+        Some(holder_name)
+    } else {
+        None
+    };
+
     let coordinator = &state.heart_acquisition_coordinator;
     #[cfg(test)]
     crate::services::common::heart_take_back::HeartBook::pause(
@@ -589,7 +654,8 @@ async fn star_outside_song(
     let section = coordinator.star_section(&provider, &external_id, who, arrived, || {
         // Held before the download is queued, so one that finishes at once still finds it. The
         // starred id is kept with it, so the caller's starred lists show the song meanwhile.
-        if let Some(credential) = &credential {
+        // When `HeldStars` owns this instant heart, skip duplicate `StarOnArrival` holding.
+        if !persist_instant_heart && let Some(credential) = &credential {
             state
                 .star_on_arrival
                 .hold_starred_song(&provider, &external_id, item_id, credential, Some(who));
@@ -618,6 +684,9 @@ async fn star_outside_song(
     )
     .await;
     let Some(run) = section else {
+        if let Some(holder_name) = &instant_holder {
+            state.held_stars.unstar(holder_name, item_id);
+        }
         info!("{who}'s heart on {item_id} arrived before an unstar that took it back; nothing is queued");
         return None;
     };
@@ -628,6 +697,49 @@ async fn star_outside_song(
         target,
         run: parking_lot::Mutex::new(run),
     })
+}
+
+async fn build_song_snapshot(
+    state: &AppState,
+    item_id: &str,
+    provider: &str,
+    external_id: &str,
+    routing: Option<&SoulseekRouting>,
+) -> SongSnapshot {
+    if let Some(song) = state.music_metadata.get_song(provider, external_id).await {
+        return SongSnapshot {
+            title: song.title,
+            artist: song.artist,
+            artist_id: song.artist_id,
+            album: song.album,
+            album_id: song.album_id,
+            seconds: song.catalog_seconds.or(song.duration).filter(|d| *d > 0),
+            track: song.track,
+            disc: song.disc_number,
+            year: song.year,
+            genre: song.genre,
+            isrcs: song.isrcs,
+            explicit_status: None,
+            cover_art: Some(item_id.to_string()),
+        };
+    }
+    SongSnapshot {
+        title: routing.and_then(|r| r.title.clone()).unwrap_or_default(),
+        artist: routing.and_then(|r| r.artist.clone()).unwrap_or_default(),
+        album: routing.and_then(|r| r.album.clone()).unwrap_or_default(),
+        seconds: routing
+            .and_then(|r| r.catalog_seconds.or(r.stream_seconds).or(r.duration))
+            .filter(|d| *d > 0),
+        track: routing.and_then(|r| r.track),
+        disc: routing.and_then(|r| r.disc_number),
+        isrcs: routing
+            .and_then(|r| r.isrc.clone())
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect(),
+        cover_art: Some(item_id.to_string()),
+        ..Default::default()
+    }
 }
 
 /// The album that follows a hearted outside song, when DownloadAlbumOnSongStar is on, the song
@@ -793,10 +905,12 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     let mut outside: Vec<(&str, String)> = Vec::new();
     let mut taken_back: Vec<String> = Vec::new();
     for (key, id) in sent_outside {
-        let copy = landed
-            .as_deref()
-            .filter(|_| key == "id")
-            .and_then(|holder| state.star_on_arrival.landed_copy(&id, holder));
+        let copy = landed.as_deref().filter(|_| key == "id").and_then(|holder| {
+            state
+                .held_stars
+                .library_copy_of(holder, &id)
+                .or_else(|| state.star_on_arrival.landed_copy(&id, holder))
+        });
         match copy {
             Some(copy) => {
                 library.push(("id", copy));
@@ -912,9 +1026,28 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         .collect();
     // What a family member's un-heart forgets: every outside id the request carried.
     let saved: Vec<String> = outside.iter().map(|(_, id)| id.clone()).collect();
+    // Outside songs currently persisted in `HeldStars` for this caller.
+    let held_star_ids: Vec<String> = if let Some(holder) = landed.as_deref() {
+        outside
+            .iter()
+            .filter(|(key, id)| {
+                *key == "id"
+                    && state
+                        .local_library
+                        .parse_song_id(id)
+                        .1
+                        .zip(state.local_library.parse_song_id(id).2)
+                        .is_some_and(|(p, e)| state.held_stars.holds_song(holder, &p, &e))
+            })
+            .map(|(_, id)| id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Whether today's blocks would ask Navidrome and name the caller anyway.
     let today_asks = !in_holds.is_empty()
         || !held.is_empty()
+        || !held_star_ids.is_empty()
         || !album_holds.is_empty()
         || !followed.is_empty()
         || !albums.is_empty();
@@ -931,6 +1064,8 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     let wanted = !take_back_off && !name.is_empty() && coordinator.take_back_wanted(&songs, &name, &arrival);
     let acts = wanted || today_asks;
     let mut taken = Taken::default();
+    let mut held_star_removed = false;
+    let mut unstar_user: Option<String> = None;
     if acts || (member.is_some() && !saved.is_empty()) {
         // Nothing below reaches Navidrome, so the sign-in is checked once, before a heart is
         // dropped, and only when something would act.
@@ -989,11 +1124,22 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
                     &arrival,
                 )
                 .await;
+                if let Some(holder_name) = holder.as_deref().or(landed.as_deref()) {
+                    for id in &held_star_ids {
+                        if state.held_stars.unstar(holder_name, id).is_some() {
+                            held_star_removed = true;
+                        }
+                    }
+                }
+                if unstar_user.is_none() {
+                    unstar_user = signed_in.clone().or_else(|| (!who.is_empty()).then_some(who));
+                }
             }
         }
     }
 
     if !mapped
+        && !held_star_removed
         && taken.acted.is_empty()
         && taken.skipped.is_empty()
         && (outside.is_empty() || (member.is_none() && library.is_empty() && held.is_empty()))
@@ -1006,6 +1152,9 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
                 {
                     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
                     state.star_on_arrival.forget_landed(&ids, holder);
+                    for id in &ids {
+                        state.held_stars.unstar(holder, id);
+                    }
                 }
                 crate::http::catch_all::catch_all(State(state), Request::from_parts(parts, Body::from(body)))
                     .await
@@ -1015,6 +1164,9 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     }
 
     if library.is_empty() {
+        if let Some(username) = unstar_user.as_deref() {
+            state.generated_playlists.forget_marks(username);
+        }
         return state
             .subsonic_response_builder
             .create_response(&format, "unstar")
@@ -1078,6 +1230,9 @@ async fn relay_unstar(
             if accepted && let Some((holder, ids)) = forget {
                 let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
                 state.star_on_arrival.forget_landed(&ids, holder);
+                for id in &ids {
+                    state.held_stars.unstar(holder, id);
+                }
             }
             if library.is_some()
                 && accepted
@@ -1103,7 +1258,7 @@ async fn relay_unstar(
 /// own favorite takes over. Only the caller's own waiting hearts are added; with none, the answer
 /// is Navidrome's as it came.
 pub async fn get_starred(State(state): State<AppState>, req: Request) -> axum::response::Response {
-    if !state.star_on_arrival.holds_any_song() {
+    if !state.star_on_arrival.holds_any_song() && !state.held_stars.has_any() {
         return crate::http::catch_all::catch_all(State(state), req).await;
     }
     let (parts, body) = req.into_parts();
@@ -1122,7 +1277,8 @@ pub async fn get_starred(State(state): State<AppState>, req: Request) -> axum::r
     with_waiting_hearts(&state, &call, container, answer).await
 }
 
-/// The answer with the caller's waiting hearts added, when it is a plain 200 Navidrome accepted.
+/// The answer with the caller's waiting hearts and persisted instant hearts added (plus strict
+/// click-time `starred` timestamp overlay & sorting), when it is a plain 200 Navidrome accepted.
 async fn with_waiting_hearts(
     state: &AppState,
     call: &SubsonicCall,
@@ -1138,23 +1294,37 @@ async fn with_waiting_hearts(
     let Ok(who) = signed_in_user(state, call).await else {
         return answer;
     };
-    let waiting = state
-        .star_on_arrival
-        .waiting_songs(&StarOnArrival::holder_name(&credential, Some(&who)));
-    if waiting.is_empty() {
+    let holder_name = StarOnArrival::holder_name(&credential, Some(&who));
+    let waiting = state.star_on_arrival.waiting_songs(&holder_name);
+    let held_user = state.held_stars.for_user(&holder_name);
+    if waiting.is_empty() && held_user.pending_outside.is_empty() && held_user.library_timestamps.is_empty() {
         return answer;
     }
     let (mut parts, body) = answer.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, STARRED_ANSWER_LIMIT).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
-    let songs = waiting_hearts(state, &waiting).await;
+    let held_songs = held_star_songs(state, &held_user.pending_outside).await;
+    let held_ids: std::collections::HashSet<&str> =
+        held_songs.iter().map(|(s, _, _)| s.id.as_str()).collect();
+    let extra_waiting: Vec<WaitingStar> = waiting
+        .into_iter()
+        .filter(|w| !held_ids.contains(w.song_id.as_str()))
+        .collect();
+    let mut songs: Vec<(Song, DateTime<Utc>, Option<String>)> = held_songs;
+    for (song, at) in waiting_hearts(state, &extra_waiting).await {
+        songs.push((song, at, None));
+    }
     // The outside rows of a starred answer are a list its songs are played from.
-    state.next_up_lists.register(
-        &who,
-        crate::services::soulseek::next_up_lists::ListKind::Starred,
-        songs.iter().map(|(song, _)| song.id.clone()).collect(),
-    );
+    if !songs.is_empty() {
+        state.next_up_lists.register(
+            &who,
+            crate::services::soulseek::next_up_lists::ListKind::Starred,
+            songs.iter().map(|(song, _, _)| song.id.clone()).collect(),
+        );
+    }
+    let strict_sort = !held_user.pending_outside.is_empty() || !held_user.library_timestamps.is_empty();
+    let library_timestamps = &held_user.library_timestamps;
     let builder = &state.subsonic_response_builder;
     let edited = edit(
         &bytes,
@@ -1172,19 +1342,51 @@ async fn with_waiting_hearts(
             let Some(list) = list.as_array_mut() else {
                 return false;
             };
-            let known: Vec<String> = list
-                .iter()
-                .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
-                .collect();
-            for (song, starred) in &songs {
-                if known.contains(&song.id) {
+            let mut navidrome_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(list.len());
+            let mut changed = false;
+            for row in list.iter_mut() {
+                if let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_string) {
+                    navidrome_ids.insert(id.clone());
+                    if let Some(click_at) = library_timestamps.get(&id)
+                        && let Some(obj) = row.as_object_mut()
+                    {
+                        let formatted = starred_time(click_at);
+                        if obj.get("starred").and_then(Value::as_str) != Some(formatted.as_str()) {
+                            obj.insert("starred".into(), formatted.into());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            state
+                .held_stars
+                .reconcile_with_navidrome(&holder_name, &navidrome_ids);
+            for (song, starred, landed_lib) in &songs {
+                if navidrome_ids.contains(&song.id)
+                    || landed_lib
+                        .as_deref()
+                        .is_some_and(|lib| navidrome_ids.contains(lib))
+                {
                     continue;
                 }
                 let mut fields = builder.convert_song_to_json(song);
                 fields.insert("starred".into(), starred_time(starred).into());
+                navidrome_ids.insert(song.id.clone());
                 list.push(Value::Object(fields));
+                changed = true;
             }
-            true
+            if strict_sort && list.len() > 1 {
+                let mut indexed: Vec<(usize, Value)> = list.drain(..).enumerate().collect();
+                indexed.sort_by(|(ia, a), (ib, b)| {
+                    parse_starred_attr(b.get("starred").and_then(Value::as_str))
+                        .cmp(&parse_starred_attr(a.get("starred").and_then(Value::as_str)))
+                        .then_with(|| ia.cmp(ib))
+                });
+                list.extend(indexed.into_iter().map(|(_, v)| v));
+                changed = true;
+            }
+            changed
         },
         |root| {
             if root.attribute("status") != Some("ok") {
@@ -1197,19 +1399,74 @@ async fn with_waiting_hearts(
             let Some(holder) = root.elements_mut().find(|e| e.name == container) else {
                 return false;
             };
-            let known: Vec<String> = holder
-                .elements()
-                .filter_map(|e| e.attribute("id").map(str::to_string))
-                .collect();
-            for (song, starred) in &songs {
-                if known.contains(&song.id) {
+            let mut navidrome_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut changed = false;
+            for elem in holder.elements_mut() {
+                if elem.name != "song" {
+                    continue;
+                }
+                if let Some(id) = elem.attribute("id").map(str::to_string) {
+                    navidrome_ids.insert(id.clone());
+                    if let Some(click_at) = library_timestamps.get(&id) {
+                        let formatted = starred_time(click_at);
+                        if elem.attribute("starred") != Some(formatted.as_str()) {
+                            elem.set_attr("starred", formatted);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            state
+                .held_stars
+                .reconcile_with_navidrome(&holder_name, &navidrome_ids);
+            for (song, starred, landed_lib) in &songs {
+                if navidrome_ids.contains(&song.id)
+                    || landed_lib
+                        .as_deref()
+                        .is_some_and(|lib| navidrome_ids.contains(lib))
+                {
                     continue;
                 }
                 let mut element = builder.convert_song_to_xml(song, ns.as_deref());
                 element.set_attr("starred", starred_time(starred));
+                navidrome_ids.insert(song.id.clone());
                 holder.push(element);
+                changed = true;
             }
-            true
+            if strict_sort {
+                let song_count = holder.elements().filter(|e| e.name == "song").count();
+                if song_count > 1 {
+                    let all = std::mem::take(&mut holder.content);
+                    let mut others = Vec::new();
+                    let mut song_nodes: Vec<(usize, octo_subsonic::xml::XNode)> = Vec::new();
+                    for node in all {
+                        match node {
+                            octo_subsonic::xml::XNode::Element(ref e) if e.name == "song" => {
+                                let idx = song_nodes.len();
+                                song_nodes.push((idx, node));
+                            }
+                            other => others.push(other),
+                        }
+                    }
+                    song_nodes.sort_by(|(ia, a), (ib, b)| {
+                        let sa = match a {
+                            octo_subsonic::xml::XNode::Element(e) => e.attribute("starred"),
+                            _ => None,
+                        };
+                        let sb = match b {
+                            octo_subsonic::xml::XNode::Element(e) => e.attribute("starred"),
+                            _ => None,
+                        };
+                        parse_starred_attr(sb)
+                            .cmp(&parse_starred_attr(sa))
+                            .then_with(|| ia.cmp(ib))
+                    });
+                    holder.content = others;
+                    holder.content.extend(song_nodes.into_iter().map(|(_, n)| n));
+                    changed = true;
+                }
+            }
+            changed
         },
     );
     let bytes = match edited {
@@ -1219,6 +1476,62 @@ async fn with_waiting_hearts(
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::TRANSFER_ENCODING);
     axum::response::Response::from_parts(parts, Body::from(bytes))
+}
+
+fn parse_starred_attr(value: Option<&str>) -> Option<DateTime<Utc>> {
+    value
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+async fn held_star_songs(
+    state: &AppState,
+    entries: &[HeldStarEntry],
+) -> Vec<(Song, DateTime<Utc>, Option<String>)> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut songs = Vec::with_capacity(entries.len());
+    let mut meta = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let known = state
+            .music_metadata
+            .get_song(&entry.provider, &entry.external_id)
+            .await;
+        let song = match known {
+            Some(mut song) => {
+                song.id = entry.outside_id.clone();
+                song
+            }
+            None => Song {
+                id: entry.outside_id.clone(),
+                title: entry.snapshot.title.clone(),
+                artist: entry.snapshot.artist.clone(),
+                artist_id: entry.snapshot.artist_id.clone(),
+                album: entry.snapshot.album.clone(),
+                album_id: entry.snapshot.album_id.clone(),
+                duration: entry.snapshot.seconds.filter(|d| *d > 0),
+                catalog_seconds: entry.snapshot.seconds.filter(|d| *d > 0),
+                track: entry.snapshot.track,
+                disc_number: entry.snapshot.disc,
+                year: entry.snapshot.year,
+                genre: entry.snapshot.genre.clone(),
+                isrcs: entry.snapshot.isrcs.clone(),
+                is_local: false,
+                external_provider: Some(entry.provider.clone()),
+                external_id: Some(entry.external_id.clone()),
+                ..Default::default()
+            },
+        };
+        songs.push(song);
+        meta.push((entry.starred_at, entry.state.library_id().map(str::to_string)));
+    }
+    state.music_metadata.refresh_outside_songs(&mut songs);
+    songs
+        .into_iter()
+        .zip(meta)
+        .map(|(song, (at, lib))| (song, at, lib))
+        .collect()
 }
 
 /// The largest starred answer read to add the waiting hearts to.

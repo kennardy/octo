@@ -18,6 +18,7 @@ pub mod folder_token;
 pub mod heart_acquisition_coordinator;
 pub mod heart_remove;
 pub mod heart_take_back;
+pub mod held_stars;
 pub mod lastfm_country_names;
 pub mod listening_plays;
 pub mod recent_placements;
@@ -51,6 +52,7 @@ pub use heart_acquisition_coordinator::{
     FamilyHooks, GateStart, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeartGates, HolderGate,
     TrackOutcome,
 };
+pub use held_stars::{HeldStarEntry, HeldStarState, HeldStars, RemovedHeldStar, UserHeldStars};
 pub use song_finder::{SongFinder, SongFinderServices};
 pub use soulseek_hold_resumer::SoulseekHoldResumer;
 pub use soulseek_hold_store::{HeldAcquisition, HeldKind, Holder, SoulseekHoldStore};

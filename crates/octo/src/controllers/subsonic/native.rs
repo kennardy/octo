@@ -1569,9 +1569,16 @@ async fn native_add(
         }),
     };
     match state.held_playlists.update(change).await {
-        Ok(UpdateOutcome::Held { skipped, .. }) => Ok(Some(native_json(
-            &json!({ "added": added.saturating_sub(skipped.len()) }),
-        ))),
+        Ok(UpdateOutcome::Held {
+            skipped,
+            added_outside,
+            ..
+        }) => {
+            super::held::queue_playlist_downloads(state, &viewer.user, &added_outside);
+            Ok(Some(native_json(
+                &json!({ "added": added.saturating_sub(skipped.len()) }),
+            )))
+        }
         Ok(UpdateOutcome::Plain(Some(answer)) | UpdateOutcome::Relayed(answer)) => {
             let mut response = file_reply(
                 &Bytes::from(answer.body),

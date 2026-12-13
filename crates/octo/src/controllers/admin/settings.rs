@@ -185,6 +185,11 @@ pub fn render(
                 "StarDownloadsForRequester",
                 Node::Bool(subsonic.star_downloads_for_requester),
             ),
+            ("InstantHearts", Node::Bool(subsonic.instant_hearts)),
+            (
+                "DownloadOnPlaylistAdd",
+                Node::Bool(subsonic.download_on_playlist_add),
+            ),
             ("SkipOwnedSongs", Node::Bool(subsonic.skip_owned_songs)),
             (
                 "WaitForLosslessOnPlay",

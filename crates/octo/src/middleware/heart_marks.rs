@@ -41,7 +41,9 @@ const UNMARKED: &[&str] = &[
 ];
 
 pub async fn heart_marks(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if request.method() == Method::HEAD || !marked_endpoint(&request) || !state.star_on_arrival.marks_anyone()
+    if request.method() == Method::HEAD
+        || !marked_endpoint(&request)
+        || (!state.star_on_arrival.marks_anyone() && !state.held_stars.has_any())
     {
         return next.run(request).await;
     }
@@ -61,10 +63,25 @@ pub async fn heart_marks(State(state): State<AppState>, request: Request, next: 
     let Ok(who) = signed_in_user(&state, &call).await else {
         return response;
     };
-    let marks = state
-        .star_on_arrival
-        .marks(&StarOnArrival::holder_name(&credential, Some(&who)));
-    if marks.is_empty() {
+    let holder = StarOnArrival::holder_name(&credential, Some(&who));
+    let mut marks = state.star_on_arrival.marks(&holder);
+    let held_user = state.held_stars.for_user(&holder);
+    let overrides = held_user.library_timestamps;
+    for (id, at) in held_user.outside_timestamps {
+        if let Some(existing) = marks.iter_mut().find(|(existing_id, _)| *existing_id == id) {
+            existing.1 = at;
+        } else {
+            marks.push((id, at));
+        }
+    }
+    for (id, at) in &overrides {
+        if let Some(existing) = marks.iter_mut().find(|(existing_id, _)| existing_id == id) {
+            existing.1 = *at;
+        } else {
+            marks.push((id.clone(), *at));
+        }
+    }
+    if marks.is_empty() && overrides.is_empty() {
         return response;
     }
     let accepted = state
@@ -80,7 +97,7 @@ pub async fn heart_marks(State(state): State<AppState>, request: Request, next: 
         Read::Whole(bytes) => bytes,
         Read::Unread(body) => return Response::from_parts(parts, body),
     };
-    let Some(marked) = mark(&bytes, &marks) else {
+    let Some(marked) = mark_with_overrides(&bytes, &marks, &overrides) else {
         return Response::from_parts(parts, Body::from(bytes));
     };
     parts
@@ -104,11 +121,26 @@ fn marked_endpoint(request: &Request) -> bool {
 /// The answer with each listed song in `marks` given its `starred` time, or `None` when nothing
 /// changed or the answer is not a Subsonic answer.
 pub fn mark(body: &[u8], marks: &[(String, DateTime<Utc>)]) -> Option<Vec<u8>> {
+    mark_with_overrides(body, marks, &std::collections::HashMap::new())
+}
+
+/// Like [`mark`], and also overwrites an existing `starred` timestamp when a song's `id` is in
+/// `overrides` (used for strict click-time ordering of landed instant hearts).
+pub fn mark_with_overrides(
+    body: &[u8],
+    marks: &[(String, DateTime<Utc>)],
+    overrides: &std::collections::HashMap<String, DateTime<Utc>>,
+) -> Option<Vec<u8>> {
     let starred_of = |id: &str| {
         marks
             .iter()
             .find(|(marked, _)| marked == id)
             .map(|(_, at)| at.to_rfc3339_opts(SecondsFormat::Millis, true))
+    };
+    let override_of = |id: &str| {
+        overrides
+            .get(id)
+            .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true))
     };
     let edited = edit(
         body,
@@ -118,11 +150,11 @@ pub fn mark(body: &[u8], marks: &[(String, DateTime<Utc>)]) -> Option<Vec<u8>> {
             }
             let mut changed = false;
             for value in response.values_mut() {
-                changed |= mark_json(value, &starred_of);
+                changed |= mark_json(value, &starred_of, &override_of);
             }
             changed
         },
-        |root| root.attribute("status") == Some("ok") && mark_xml(root, &starred_of),
+        |root| root.attribute("status") == Some("ok") && mark_xml(root, &starred_of, &override_of),
     );
     match edited {
         Edit::Changed(bytes) => Some(bytes),
@@ -130,15 +162,19 @@ pub fn mark(body: &[u8], marks: &[(String, DateTime<Utc>)]) -> Option<Vec<u8>> {
     }
 }
 
-fn mark_json(value: &mut Value, starred_of: &impl Fn(&str) -> Option<String>) -> bool {
+fn mark_json(
+    value: &mut Value,
+    starred_of: &impl Fn(&str) -> Option<String>,
+    override_of: &impl Fn(&str) -> Option<String>,
+) -> bool {
     match value {
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |changed, item| mark_json(item, starred_of) | changed),
+        Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
+            mark_json(item, starred_of, override_of) | changed
+        }),
         Value::Object(fields) => {
-            let mut changed = mark_fields(fields, starred_of);
+            let mut changed = mark_fields(fields, starred_of, override_of);
             for child in fields.values_mut() {
-                changed |= mark_json(child, starred_of);
+                changed |= mark_json(child, starred_of, override_of);
             }
             changed
         }
@@ -146,28 +182,57 @@ fn mark_json(value: &mut Value, starred_of: &impl Fn(&str) -> Option<String>) ->
     }
 }
 
-fn mark_fields(fields: &mut Map<String, Value>, starred_of: &impl Fn(&str) -> Option<String>) -> bool {
-    if fields.contains_key("starred") || fields.get("isDir").and_then(Value::as_bool) == Some(true) {
+fn mark_fields(
+    fields: &mut Map<String, Value>,
+    starred_of: &impl Fn(&str) -> Option<String>,
+    override_of: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    if fields.get("isDir").and_then(Value::as_bool) == Some(true) {
         return false;
     }
-    let Some(starred) = fields.get("id").and_then(Value::as_str).and_then(starred_of) else {
+    let Some(id) = fields.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    if fields.contains_key("starred") {
+        let Some(over) = override_of(id) else {
+            return false;
+        };
+        if fields.get("starred").and_then(Value::as_str) == Some(over.as_str()) {
+            return false;
+        }
+        fields.insert("starred".into(), Value::String(over));
+        return true;
+    }
+    let Some(starred) = starred_of(id) else {
         return false;
     };
     fields.insert("starred".into(), Value::String(starred));
     true
 }
 
-fn mark_xml(element: &mut XElement, starred_of: &impl Fn(&str) -> Option<String>) -> bool {
+fn mark_xml(
+    element: &mut XElement,
+    starred_of: &impl Fn(&str) -> Option<String>,
+    override_of: &impl Fn(&str) -> Option<String>,
+) -> bool {
     let mut changed = false;
-    if element.attribute("starred").is_none()
-        && element.attribute("isDir") != Some("true")
-        && let Some(starred) = element.attribute("id").and_then(starred_of)
+    if element.attribute("isDir") != Some("true")
+        && let Some(id) = element.attribute("id")
     {
-        element.set_attr("starred", starred);
-        changed = true;
+        if let Some(existing) = element.attribute("starred") {
+            if let Some(over) = override_of(id)
+                && existing != over
+            {
+                element.set_attr("starred", over);
+                changed = true;
+            }
+        } else if let Some(starred) = starred_of(id) {
+            element.set_attr("starred", starred);
+            changed = true;
+        }
     }
     for child in element.elements_mut() {
-        changed |= mark_xml(child, starred_of);
+        changed |= mark_xml(child, starred_of, override_of);
     }
     changed
 }

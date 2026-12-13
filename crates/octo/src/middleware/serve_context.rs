@@ -12,18 +12,21 @@ use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::http::StatusCode;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
 use octo_core::family::endpoints::rest_endpoint_name;
 use octo_core::soulseek::row_facts::ServeShape;
+use octo_subsonic::SubsonicCredential;
 use octo_subsonic::subsonic_request_parser::{Parameters, RequestParts, read_request};
 
 use super::client_address::ClientAddress;
 use super::family_gate::{GateReading, body_limit, gate_path};
 use crate::app::AppState;
 use crate::controllers::subsonic::action_helpers::native_username;
+use crate::services::common::StarOnArrival;
 use crate::services::family::{FamilyCaller, family_caller};
 use crate::services::prefetch::convert_rules::GateClient;
 use crate::services::prefetch::held_files::{HeldFiles, ServeInputs};
@@ -223,8 +226,33 @@ pub async fn serve_context(State(state): State<AppState>, request: Request, next
         family,
         held: state.held_files(),
     };
+    let is_rest = parts.uri.path().starts_with("/rest/");
     let request = Request::from_parts(parts, body);
     let mut response = SERVE.scope(context.clone(), next.run(request)).await;
+    // Zero-latency lazy sync for landed instant hearts awaiting Navidrome `rest/star` after a
+    // server restart: triggered in the background on the user's next authenticated `/rest/*` call.
+    if is_rest
+        && response.status() == StatusCode::OK
+        && state.held_stars.has_pending_sync()
+        && let Some(credential) = SubsonicCredential::from(&parameters)
+    {
+        let holder = StarOnArrival::holder_name(&credential, context.user());
+        if state.held_stars.has_pending_sync_for(&holder) {
+            let state_bg = state.clone();
+            let cred_bg = credential.without_password();
+            tokio::spawn(async move {
+                use crate::services::subsonic::CredentialVerdict;
+                if state_bg
+                    .credential_check
+                    .check(Some(&cred_bg), &state_bg.subsonic_proxy)
+                    .await
+                    .is_ok_and(|verdict| verdict == CredentialVerdict::Accepted)
+                {
+                    state_bg.held_stars.trigger_lazy_sync(&holder, cred_bg);
+                }
+            });
+        }
+    }
     // The family gate's answer rules run on this answer after this layer, and the rows they
     // write are decided for the same caller: the answer carries its context out to them.
     response.extensions_mut().insert(context);

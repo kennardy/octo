@@ -526,6 +526,7 @@ pub enum UpdateOutcome {
     Held {
         view: Option<HeldView>,
         skipped: Vec<String>,
+        added_outside: Vec<HeldEntry>,
     },
     /// A plain playlist: the caller's request was relayed under the lock.
     Plain(Option<RelayAnswer>),
@@ -539,6 +540,7 @@ pub enum ReplaceOutcome {
     Held {
         view: Option<HeldView>,
         skipped: Vec<String>,
+        added_outside: Vec<HeldEntry>,
     },
     Plain(Option<RelayAnswer>),
 }
@@ -549,6 +551,7 @@ pub enum CreateOutcome {
     Held {
         view: Option<HeldView>,
         skipped: Vec<String>,
+        added_outside: Vec<HeldEntry>,
     },
     /// Navidrome refused or did not answer the create: its answer, passed back.
     Relayed(Option<RelayAnswer>),
@@ -888,6 +891,7 @@ struct Replacement {
     entries: Vec<HeldEntry>,
     removed: Vec<HeldEntry>,
     skipped: Vec<String>,
+    added_outside: Vec<HeldEntry>,
 }
 
 /// A replace: each sent id takes the first unused served entry answering to it, else
@@ -1022,10 +1026,16 @@ fn replace_entries(
         .filter(|at| !used[*at])
         .map(|at| entries[at].clone())
         .collect();
+    let added_outside: Vec<HeldEntry> = out
+        .iter()
+        .filter(|(origin, entry)| origin.is_none() && streams(entry))
+        .map(|(_, entry)| entry.clone())
+        .collect();
     Replacement {
         entries: out.into_iter().map(|(_, entry)| entry).collect(),
         removed,
         skipped,
+        added_outside,
     }
 }
 
@@ -2089,6 +2099,7 @@ impl HeldPlaylists {
             gone.extend(places_of_songs(&playlist.entries, &served, &request.remove_songs));
             remove_at(&mut playlist.entries, &gone);
         }
+        let added_outside: Vec<HeldEntry> = adds.iter().filter(|e| streams(e)).cloned().collect();
         let mut next = playlist.entries.clone();
         next.extend(adds);
         let preapplied = self.rise(&playlist.owner, &next, &playlist.entries)?;
@@ -2120,6 +2131,7 @@ impl HeldPlaylists {
         Ok(UpdateOutcome::Held {
             view: self.view_of(&id),
             skipped,
+            added_outside,
         })
     }
 
@@ -2237,6 +2249,7 @@ impl HeldPlaylists {
         Ok(ReplaceOutcome::Held {
             view: self.view_of(&id),
             skipped: replacement.skipped,
+            added_outside: replacement.added_outside,
         })
     }
 
@@ -2295,19 +2308,24 @@ impl HeldPlaylists {
                 self.forget_intent(n);
                 Ok(CreateOutcome::Relayed(answer))
             }
-            Ok(new_id) => match self
-                .hold_new(&new_id, &request.owner, request.entries, &preapplied)
-                .await
-            {
-                Ok(view) => {
-                    self.forget_intent(n);
-                    Ok(CreateOutcome::Held {
-                        view,
-                        skipped: request.skipped,
-                    })
+            Ok(new_id) => {
+                let added_outside: Vec<HeldEntry> =
+                    request.entries.iter().filter(|e| streams(e)).cloned().collect();
+                match self
+                    .hold_new(&new_id, &request.owner, request.entries, &preapplied)
+                    .await
+                {
+                    Ok(view) => {
+                        self.forget_intent(n);
+                        Ok(CreateOutcome::Held {
+                            view,
+                            skipped: request.skipped,
+                            added_outside,
+                        })
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
-            },
+            }
         };
         self.live_creates.lock().remove(&n);
         outcome

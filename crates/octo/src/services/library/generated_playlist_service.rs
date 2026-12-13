@@ -284,6 +284,11 @@ pub struct GeneratedPlaylistService {
     /// Last.fm, for the artists like each artist mix's own. None: artist mixes are the artist's
     /// own songs.
     last_fm: Option<Arc<LastFmService>>,
+    /// Persisted instant hearts (and response builder) merged into Liked Songs and `marks`.
+    held_stars: OnceLock<(
+        Arc<crate::services::common::HeldStars>,
+        Arc<SubsonicResponseBuilder>,
+    )>,
 }
 
 /// The services New Releases is made with: the catalog walk, and the outside song's JSON.
@@ -329,6 +334,7 @@ impl GeneratedPlaylistService {
             listener_songs: Mutex::new(HashMap::new()),
             family: None,
             last_fm: None,
+            held_stars: OnceLock::new(),
         };
         service.load();
         service.load_draws();
@@ -345,6 +351,16 @@ impl GeneratedPlaylistService {
     pub fn with_for_you(mut self, for_you: ForYouServices) -> Self {
         self.for_you = Some(for_you);
         self
+    }
+
+    /// Attaches persisted instant hearts so `Liked Songs` and `marks` reflect pending outside
+    /// hearts and strict click-time timestamps.
+    pub fn use_held_stars(
+        &self,
+        held_stars: Arc<crate::services::common::HeldStars>,
+        responses: Arc<SubsonicResponseBuilder>,
+    ) {
+        let _ = self.held_stars.set((held_stars, responses));
     }
 
     /// The service with what the country mixes need.
@@ -1833,7 +1849,7 @@ impl GeneratedPlaylistService {
         let songs = self
             .fetch_songs(auth, "rest/getStarred2", "starred2", &[])
             .await?;
-        let marks: MarksById = songs
+        let mut marks: MarksById = songs
             .iter()
             .filter_map(|song| {
                 let id = song.get("id").and_then(Node::as_str)?;
@@ -1846,6 +1862,16 @@ impl GeneratedPlaylistService {
                 ))
             })
             .collect();
+        if let Some((held_stars, _)) = self.held_stars.get()
+            && held_stars.has_any()
+        {
+            let held_user = held_stars.for_user(username);
+            for (lib_id, click_at) in held_user.library_timestamps {
+                if let Some(mark) = marks.get_mut(&lib_id) {
+                    mark.starred = Some(crate::services::common::HeldStars::format_starred(click_at));
+                }
+            }
+        }
         let marks = Arc::new(marks);
         let songs = Arc::new(songs);
         self.marks
@@ -1882,10 +1908,74 @@ impl GeneratedPlaylistService {
             None => self.last_liked.lock().get(&user).cloned()?,
         };
         let mut songs: Vec<Node> = songs.as_ref().clone();
+        if let Some((held_stars, responses)) = self.held_stars.get()
+            && held_stars.has_any()
+        {
+            let held_user = held_stars.for_user(username);
+            let mut present_ids: HashSet<String> = HashSet::with_capacity(songs.len());
+            for song in &mut songs {
+                if let Some(id) = song.get("id").and_then(Node::as_str).map(str::to_string) {
+                    if let Some(click_at) = held_user.library_timestamps.get(&id)
+                        && let Node::Object(map) = song
+                    {
+                        map.insert(
+                            "starred".to_string(),
+                            Node::String(crate::services::common::HeldStars::format_starred(*click_at)),
+                        );
+                    }
+                    present_ids.insert(id);
+                }
+            }
+            for entry in held_user.pending_outside {
+                if present_ids.contains(&entry.outside_id)
+                    || entry
+                        .state
+                        .library_id()
+                        .is_some_and(|lib_id| present_ids.contains(lib_id))
+                {
+                    continue;
+                }
+                let song = octo_core::models::domain::Song {
+                    id: entry.outside_id.clone(),
+                    title: entry.snapshot.title.clone(),
+                    artist: entry.snapshot.artist.clone(),
+                    artist_id: entry.snapshot.artist_id.clone(),
+                    album: entry.snapshot.album.clone(),
+                    album_id: entry.snapshot.album_id.clone(),
+                    duration: entry.snapshot.seconds.filter(|d| *d > 0),
+                    catalog_seconds: entry.snapshot.seconds.filter(|d| *d > 0),
+                    track: entry.snapshot.track,
+                    disc_number: entry.snapshot.disc,
+                    year: entry.snapshot.year,
+                    genre: entry.snapshot.genre.clone(),
+                    isrcs: entry.snapshot.isrcs.clone(),
+                    is_local: false,
+                    external_provider: Some(entry.provider.clone()),
+                    external_id: Some(entry.external_id.clone()),
+                    ..Default::default()
+                };
+                let mut fields = responses.convert_song_to_json(&song);
+                fields.insert(
+                    "starred".into(),
+                    serde_json::Value::String(crate::services::common::HeldStars::format_starred(
+                        entry.starred_at,
+                    )),
+                );
+                present_ids.insert(entry.outside_id);
+                songs.push(Node::from_value(&serde_json::Value::Object(fields)));
+            }
+        }
         let text = |song: &Node, key: &str| song.get(key).and_then(Node::as_str).unwrap_or("").to_string();
+        let parsed_starred = |song: &Node| {
+            song.get("starred")
+                .and_then(Node::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+        };
         songs.sort_by(|a, b| {
-            text(b, "starred")
-                .cmp(&text(a, "starred"))
+            parsed_starred(b)
+                .cmp(&parsed_starred(a))
+                .then_with(|| text(b, "starred").cmp(&text(a, "starred")))
                 .then_with(|| text(a, "id").cmp(&text(b, "id")))
         });
         songs.truncate(settings.effective_liked_songs_max() as usize);

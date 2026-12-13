@@ -151,6 +151,9 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
     // choosing.
     reply =
         octo_subsonic::subsonic_response_builder::with_stream_versions_extensions(reply, &format, may_pick);
+    if settings.subsonic.instant_hearts {
+        reply = octo_subsonic::subsonic_response_builder::with_instant_hearts_extension(reply, &format);
+    }
     if capped && let Some(body) = audio_gate::without_extension(&reply.body, format == "json", "transcoding")
     {
         reply.body = body;

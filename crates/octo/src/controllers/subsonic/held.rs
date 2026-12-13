@@ -749,13 +749,20 @@ async fn update(state: &AppState, call: &SubsonicCall, id: &str) -> Response {
         view: CallerList::of(state, call, id),
     };
     match state.held_playlists.update(request).await {
-        Ok(UpdateOutcome::Held { skipped, .. }) => with_skipped(
-            state
-                .subsonic_response_builder
-                .create_response(format, "updatePlaylist"),
-            format,
-            &skipped,
-        ),
+        Ok(UpdateOutcome::Held {
+            skipped,
+            added_outside,
+            ..
+        }) => {
+            queue_playlist_downloads(state, &view.username, &added_outside);
+            with_skipped(
+                state
+                    .subsonic_response_builder
+                    .create_response(format, "updatePlaylist"),
+                format,
+                &skipped,
+            )
+        }
         Ok(UpdateOutcome::Plain(answer)) => relayed(state, call, answer),
         Ok(UpdateOutcome::Relayed(answer)) => relayed(state, call, Some(answer)),
         Err(failure) => held_error(state, format, failure),
@@ -823,7 +830,14 @@ async fn replace(state: &AppState, call: &SubsonicCall, id: &str) -> Response {
         plain: plain_relay(call),
     };
     match state.held_playlists.replace(request).await {
-        Ok(ReplaceOutcome::Held { skipped, .. }) => answer_playlist(state, call, id, &skipped).await,
+        Ok(ReplaceOutcome::Held {
+            skipped,
+            added_outside,
+            ..
+        }) => {
+            queue_playlist_downloads(state, &view.username, &added_outside);
+            answer_playlist(state, call, id, &skipped).await
+        }
         Ok(ReplaceOutcome::Plain(answer)) => relayed(state, call, answer),
         Err(failure) => held_error(state, format, failure),
     }
@@ -923,7 +937,12 @@ async fn create(state: &AppState, call: &SubsonicCall) -> Response {
         relay: relay_create(call, name, library, Arc::clone(&made)),
     };
     match state.held_playlists.create_with_outside(request).await {
-        Ok(CreateOutcome::Held { skipped, .. }) => {
+        Ok(CreateOutcome::Held {
+            skipped,
+            added_outside,
+            ..
+        }) => {
+            queue_playlist_downloads(state, &owner, &added_outside);
             let new_id = made.lock().clone();
             match new_id {
                 Some(new_id) => answer_playlist(state, call, &new_id, &skipped).await,
@@ -933,6 +952,76 @@ async fn create(state: &AppState, call: &SubsonicCall) -> Response {
         Ok(CreateOutcome::Relayed(Some(answer))) => passed_error(state, format, &answer.body),
         Ok(CreateOutcome::Relayed(None)) => error(state, format, 0, UPDATE_FAILED),
         Err(failure) => held_error(state, format, failure),
+    }
+}
+
+/// Quietly queues background downloads (without starring) for newly added outside playlist entries
+/// when `Subsonic:DownloadOnPlaylistAdd` is enabled, respecting `Family` write-gate,
+/// `SkipOwnedSongs`, and enabled song-heart download sources.
+pub(crate) fn queue_playlist_downloads(state: &AppState, who: &str, added: &[HeldEntry]) {
+    if added.is_empty() {
+        return;
+    }
+    let settings = state.settings.current();
+    if !settings.subsonic.download_on_playlist_add {
+        return;
+    }
+    let sources = settings.heart_steps_in_use();
+    if !sources.iter().any(|step| step.song_enabled == Some(true)) {
+        return;
+    }
+    let Some(target) = state.family_write_gate.play_target(Some(who)) else {
+        return;
+    };
+    let requested_by = super::caller_checks::requester_for(Some(who));
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for entry in added {
+        if entry.library_id.is_some() {
+            continue;
+        }
+        let Some(outside_id) = entry.outside_id.as_deref() else {
+            continue;
+        };
+        let (provider, external_id) = match (entry.provider.as_deref(), entry.external_id.as_deref()) {
+            (Some(p), Some(e)) if !p.is_empty() && !e.is_empty() => (p.to_string(), e.to_string()),
+            _ => match state.local_library.parse_song_id(outside_id) {
+                (true, Some(p), Some(e)) => (p, e),
+                _ => continue,
+            },
+        };
+        if !seen.insert((provider.clone(), external_id.clone())) {
+            continue;
+        }
+        let artist = entry
+            .song
+            .as_ref()
+            .map(|s| s.artist.as_str())
+            .filter(|s| !s.is_empty());
+        let title = entry
+            .song
+            .as_ref()
+            .map(|s| s.title.as_str())
+            .filter(|s| !s.is_empty());
+        let album = entry
+            .song
+            .as_ref()
+            .map(|s| s.album.as_str())
+            .filter(|s| !s.is_empty());
+        state.acquisition_tracker.begin(
+            &provider,
+            &external_id,
+            Some(outside_id),
+            Some(who),
+            artist,
+            title,
+            album,
+        );
+        state.heart_acquisition_coordinator.queue_track_for(
+            &provider,
+            &external_id,
+            requested_by.as_deref(),
+            target.clone(),
+        );
     }
 }
 

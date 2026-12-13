@@ -251,6 +251,8 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "LibraryActions:YoutubeCheckPerHour",
     "LibraryActions:ReviewSweepAutoReplacePreview",
     "Notifications:NotifyMornyeCheck",
+    "Subsonic:InstantHearts",
+    "Subsonic:DownloadOnPlaylistAdd",
 ];
 
 /// What a set secret reads as on the config-sources page: always the same eight bullets, so the

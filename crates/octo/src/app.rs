@@ -42,9 +42,9 @@ use crate::services::admin::{
 use crate::services::common::{
     AcquisitionActivity, AcquisitionTracker, AcquisitionWorker, CacheCleanupService, CatalogBlanks,
     DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks, DownloadServices,
-    ExternalSearchService, FamilyHooks, HeartAcquisitionCoordinator, HeartCoordinatorExtras, MeterPreview,
-    SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome, StarOnArrival,
-    TrackAcquisitionQueue, TrackerServices, member_visibility,
+    ExternalSearchService, FamilyHooks, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeldStars,
+    MeterPreview, SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome,
+    StarOnArrival, TrackAcquisitionQueue, TrackerServices, member_visibility,
 };
 use crate::services::cover_art::{
     AlbumCoverFinder, CoverArtAggregator, CoverArtArchiveLookup, CoverUpgradeJournal, CoverUpgradeServices,
@@ -475,6 +475,7 @@ pub struct AppInner {
     /// `StarOnArrival`, built with the state so it is listening when the first download
     /// finishes.
     pub star_on_arrival: Arc<StarOnArrival>,
+    pub held_stars: Arc<HeldStars>,
     /// `UpgradeQueue`: songs asked to be found in higher quality, `upgrades.json`.
     pub upgrade_queue: Arc<UpgradeQueue>,
     /// `UpgradeSources`: where Better quality looks, over the Soulseek link.
@@ -2848,10 +2849,21 @@ fn start_held(
     imports: &Imports,
     library_health: &Arc<LibraryHealthService>,
     dir: Option<PathBuf>,
+    held_stars_path: Option<PathBuf>,
     workers: Option<&WorkerSupervisor>,
-) -> Arc<HeldPlaylists> {
+) -> (Arc<HeldPlaylists>, Arc<HeldStars>) {
     let registry = Arc::clone(&stores.external_id_registry);
     let seed_index = Arc::new(SeedIndex::new());
+    let held_stars = HeldStars::new(
+        held_stars_path,
+        acquisition.acquisition_tracker.clone(),
+        Some(StarNavidrome {
+            proxy: navidrome.subsonic_proxy.clone(),
+            identity: navidrome.navidrome_identity.clone(),
+            resolver: navidrome.navidrome_song_path_resolver.clone(),
+        }),
+        Clock::system(),
+    );
     let caps = Arc::new(PlaylistCaps::with_limits(
         PlaylistCaps::PERSON,
         PlaylistCaps::SERVER,
@@ -2887,6 +2899,7 @@ fn start_held(
         *counts.entry(owner).or_default() += n;
     }
     caps.reset(counts);
+    held_stars.attach_kept(Arc::clone(&registry), Arc::clone(&seed_index));
     registry.finish_start();
     registry.set_recovery_sources(vec![seed_index.recovery()]);
     held.listen(&acquisition.acquisition_tracker);
@@ -2898,7 +2911,7 @@ fn start_held(
         let worker = Arc::clone(&held);
         workers.register("HeldPlaylists", move |stopping| Arc::clone(&worker).run(stopping));
     }
-    held
+    (held, held_stars)
 }
 
 /// The Soulseek services, over the stores and clients they read.
@@ -3726,6 +3739,9 @@ impl AppInner {
             .use_member_credentials(Arc::clone(credentials));
         self.star_on_arrival
             .use_member_copies(self.family_pool_service.clone() as Arc<dyn MemberCopies>);
+        self.held_stars.use_member_credentials(Arc::clone(credentials));
+        self.held_stars
+            .use_member_copies(self.family_pool_service.clone() as Arc<dyn MemberCopies>);
         // A download lands the want of a person only in a library they see.
         self.acquisition_tracker.use_visibility(member_visibility(
             self.family_pool_service.clone() as Arc<dyn MemberCopies>
@@ -4464,7 +4480,7 @@ impl AppState {
             Some(clients.music_brainz.clone()),
         );
         imports.register_workers(&workers);
-        let held_playlists = start_held(
+        let (held_playlists, held_stars) = start_held(
             &stores,
             &navidrome,
             &acquisition,
@@ -4472,7 +4488,12 @@ impl AppState {
             &imports,
             &library_health,
             Some(config_dir.join("octo-playlists")),
+            Some(config_dir.join("held-stars.json")),
             Some(workers.as_ref()),
+        );
+        radio.generated_playlists.use_held_stars(
+            Arc::clone(&held_stars),
+            Arc::clone(&stores.subsonic_response_builder),
         );
         let family_requests = FamilyRequests::build(
             &settings,
@@ -4622,6 +4643,7 @@ impl AppState {
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,
             star_on_arrival: acquisition.star_on_arrival,
+            held_stars,
             upgrade_queue: acquisition.upgrade_queue,
             upgrade_sources: acquisition.upgrade_sources,
             library_ownership: acquisition.library_ownership,
@@ -5050,7 +5072,7 @@ impl AppState {
             soulseek.link.clone(),
             None,
         );
-        let held_playlists = start_held(
+        let (held_playlists, held_stars) = start_held(
             &stores,
             &navidrome,
             &acquisition,
@@ -5059,6 +5081,11 @@ impl AppState {
             &library_health,
             None,
             None,
+            None,
+        );
+        radio.generated_playlists.use_held_stars(
+            Arc::clone(&held_stars),
+            Arc::clone(&stores.subsonic_response_builder),
         );
         let family_requests = FamilyRequests::build(
             &settings,
@@ -5201,6 +5228,7 @@ impl AppState {
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,
             star_on_arrival: acquisition.star_on_arrival,
+            held_stars,
             upgrade_queue: acquisition.upgrade_queue,
             upgrade_sources: acquisition.upgrade_sources,
             library_ownership: acquisition.library_ownership,
