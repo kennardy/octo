@@ -395,7 +395,7 @@ impl TrickleWorker {
                     );
                     // An import whose identity MusicBrainz could not answer comes back as
                     // TrickleCheckLater, and is put back for its next turn.
-                    hearts
+                    if let Err(err) = hearts
                         .acquire_track_for(
                             provider,
                             &external_id,
@@ -404,7 +404,13 @@ impl TrickleWorker {
                             &target,
                             AcquisitionOrigin::Import,
                         )
-                        .await?;
+                        .await
+                    {
+                        if err.downcast_ref::<TrickleCheckLater>().is_some() {
+                            tracker.leave_row(provider, &external_id, &job.owner);
+                        }
+                        return Err(err);
+                    }
                     Ok(key)
                 })
             }),
@@ -705,6 +711,7 @@ impl TrickleWorker {
             let key = (seams.start)(job.clone()).await?;
             // The chain is over: a song in the library, a failure, or a hand-off to Lidarr still
             // running. The tracker's row says which; a hand-off is settled when it ends.
+            self.queue.end_attempt(&job.owner, &job.key);
             *self.current.lock() = None;
             self.settle(&job.owner, &job.key, (seams.row)(&job.owner, &key));
             Ok(())
@@ -717,6 +724,7 @@ impl TrickleWorker {
                 *self.current.lock() = None;
                 return;
             }
+            self.queue.end_attempt(&job.owner, &job.key);
             if let Some(held) = e.downcast_ref::<TrickleHeld>() {
                 info!(
                     "Trickle for '{} - {}' ({}) skipped: {held}",

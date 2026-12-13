@@ -1203,3 +1203,68 @@ fn every_state_has_words_and_an_unknown_one_reads_as_work() {
     );
     assert_eq!(label("somethingNew", false), "Working on it");
 }
+
+#[tokio::test]
+async fn a_job_deferred_during_start_returns_to_queued_and_clears_tracker_row() {
+    let rig = rig();
+    let tracker = Arc::new(
+        crate::services::common::acquisition_tracker::AcquisitionTracker::new(None, Clock::system()),
+    );
+    let start_tracker = tracker.clone();
+    let row_tracker = tracker.clone();
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let fail_flag = fail_once.clone();
+    let start_queue = rig.queue.clone();
+    rig.worker.configure(move |seams| {
+        seams.start = Arc::new(move |job| {
+            let (tracker, fail_flag, queue) = (start_tracker.clone(), fail_flag.clone(), start_queue.clone());
+            Box::pin(async move {
+                let key = format!("soulseek:{}", job.key);
+                queue.update(&job.owner, &job.key, |j| j.acquisition_key = Some(key.clone()));
+                tracker.begin(
+                    "soulseek",
+                    &job.key,
+                    None,
+                    Some(&job.owner),
+                    Some(&job.artist),
+                    Some(&job.title),
+                    job.album.as_deref(),
+                );
+                if fail_flag.swap(false, Ordering::SeqCst) {
+                    tracker.leave_row("soulseek", &job.key, &job.owner);
+                    return Err(TrickleCheckLater {
+                        detail: WAITING_FOR_ANSWER.to_string(),
+                        turn_back: true,
+                    }
+                    .into());
+                }
+                tracker.complete("soulseek", &job.key, Some("lib-1"));
+                Ok(key)
+            })
+        });
+        seams.row = Arc::new(move |owner, key| {
+            row_tracker.for_user(owner).into_iter().find(|row| {
+                crate::services::common::acquisition_tracker::key_of(&row.provider, &row.external_id) == key
+            })
+        });
+    });
+    rig.add(&["a"]);
+
+    // First turn defers during start (after begin_attempt): job returns to queued, tracker row removed.
+    assert!(rig.tick().await);
+    let a = rig.queue.get("alice", "a").expect("a");
+    assert_eq!(a.state, import_track_states::QUEUED);
+    assert_eq!(a.attempts, 0);
+    assert_eq!(a.acquisition_key, None);
+    assert_eq!(a.detail.as_deref(), Some(WAITING_FOR_ANSWER));
+    assert!(
+        tracker.for_user("alice").is_empty(),
+        "deferred start leaves no orphaned queued tracker row"
+    );
+
+    // Next turn succeeds and finishes the job.
+    assert!(rig.tick().await);
+    let a = rig.queue.get("alice", "a").expect("a");
+    assert_eq!(a.state, import_track_states::DONE);
+    assert_eq!(a.attempts, 1);
+}

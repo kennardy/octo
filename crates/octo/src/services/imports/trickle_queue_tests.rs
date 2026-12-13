@@ -390,3 +390,38 @@ fn a_song_whose_check_failed_is_left_alone_by_cancel_and_skip() {
         import_track_states::NOT_FOUND
     );
 }
+
+#[test]
+fn a_song_put_back_after_begin_attempt_requeues_without_burning_attempts() {
+    let (now, clock) = moving_clock();
+    let queue = TrickleQueue::default();
+    queue.set_clock(clock);
+    queue.add("alice", &[song("a"), song("b")]);
+    assert_eq!(queue.take_next().expect("a").key, "a");
+    assert!(queue.begin_attempt("alice", "a"));
+    queue.update("alice", "a", |job| {
+        job.acquisition_key = Some("soulseek:orphan-key".to_string());
+    });
+    let before = queue.last_start_utc();
+    *now.lock() += TimeDelta::seconds(1);
+    queue.put_back("alice", "a", "Waiting for MusicBrainz to answer", true);
+    let a = queue.get("alice", "a").expect("a");
+    assert_eq!(a.state, import_track_states::QUEUED);
+    assert_eq!(a.attempts, 0, "a deferred start does not burn an attempt");
+    assert_eq!(a.acquisition_key, None, "stale acquisition key is cleared");
+    assert_eq!(a.detail.as_deref(), Some("Waiting for MusicBrainz to answer"));
+    assert_ne!(queue.last_start_utc(), before, "its turn was given back");
+    assert_eq!(
+        queue.take_next().expect("next").key,
+        "b",
+        "deferred song waits behind other queued songs"
+    );
+
+    // Once end_attempt completes a real start, put_back does nothing.
+    assert!(queue.begin_attempt("alice", "b"));
+    queue.end_attempt("alice", "b");
+    queue.put_back("alice", "b", "Too late", true);
+    let b = queue.get("alice", "b").expect("b");
+    assert_eq!(b.state, import_track_states::DOWNLOADING);
+    assert_eq!(b.attempts, 1);
+}

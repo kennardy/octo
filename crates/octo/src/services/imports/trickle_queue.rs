@@ -80,6 +80,10 @@ struct State {
     /// The song `take_next` handed out that has not begun its attempt yet: it is still being
     /// checked, so taking back its list, or skipping it, takes it back too.
     checking: Option<String>,
+    /// The song whose attempt just started via `begin_attempt` and has not finished its start
+    /// call yet: if the heart chain defers it (`TrickleCheckLater`), `put_back` returns it to
+    /// `queued` and rolls back the counted attempt.
+    attempting: Option<String>,
 }
 
 /// The queue itself.
@@ -108,6 +112,7 @@ impl TrickleQueue {
             last_start: None,
             start_before: None,
             checking: None,
+            attempting: None,
         };
         if let Some(path) = path.as_deref().filter(|p| p.exists()) {
             let file = load(path);
@@ -276,6 +281,7 @@ impl TrickleQueue {
         state.start_before = state.last_start;
         state.last_start = Some(now);
         state.checking = Some(key);
+        state.attempting = None;
         self.write(&state);
         Some(next)
     }
@@ -300,8 +306,19 @@ impl TrickleQueue {
         job.attempts += 1;
         job.detail = None;
         job.updated_utc = now;
+        state.attempting = Some(id);
         self.write(&state);
         true
+    }
+
+    /// The song whose attempt just started finished its start hand-off (landed, failed, or
+    /// handed off to Lidarr): it can no longer be put back as an unstarted turn.
+    pub fn end_attempt(&self, owner: &str, key: &str) {
+        let mut state = self.state.lock();
+        if state.attempting.as_deref() == Some(key_of(owner, key).as_str()) {
+            state.attempting = None;
+            state.start_before = None;
+        }
     }
 
     /// The song just taken needs no attempt (the library has it): it is no longer being checked,
@@ -331,23 +348,36 @@ impl TrickleQueue {
         self.write(&state);
     }
 
-    /// Gives back the song `take_next` just handed out, while it is still being checked: queued
-    /// again behind the owner's other songs, with these words. With `turn_back` the trickle's
-    /// pacing is as it was before, so the next song may start at once (only songs like this one
-    /// wait); without it the turn stays used (every song would wait the same way). Any other
-    /// song is left as it is. For a song that waits on something outside Octo.
+    /// Gives back the song `take_next` just handed out, while it is still being checked or
+    /// before its download chain started a source: queued again behind the owner's other songs,
+    /// with these words. If `begin_attempt` already counted the turn, that attempt and its
+    /// unstarted `acquisition_key` are rolled back. With `turn_back` the trickle's pacing is as
+    /// it was before, so the next song may start at once (only songs like this one wait); without
+    /// it the turn stays used (every song would wait the same way). Any other song is left as it
+    /// is. For a song that waits on something outside Octo.
     pub fn put_back(&self, owner: &str, key: &str, detail: &str, turn_back: bool) {
         let now = self.now();
         let mut state = self.state.lock();
         let id = key_of(owner, key);
-        if state.checking.as_deref() != Some(id.as_str()) {
+        let is_checking = state.checking.as_deref() == Some(id.as_str());
+        let is_attempting = state.attempting.as_deref() == Some(id.as_str());
+        if !is_checking && !is_attempting {
             return;
         }
         state.checking = None;
+        state.attempting = None;
         let restored = state.start_before.take();
-        let Some(job) = state.jobs.get_mut(&id) else {
+        let Some(job) = state
+            .jobs
+            .get_mut(&id)
+            .filter(|job| job.state == import_track_states::DOWNLOADING)
+        else {
             return;
         };
+        if is_attempting {
+            job.attempts = (job.attempts - 1).max(0);
+            job.acquisition_key = None;
+        }
         job.state = import_track_states::QUEUED.to_string();
         job.detail = Some(detail.to_string());
         job.queued_utc = now;
