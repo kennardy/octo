@@ -136,3 +136,20 @@ def test_non_ytdlp_binary_raises_worker_unavailable(tmp_path):
             pool.run(["--print", "%(id)s", "x"], str(fake), timeout=5)
     finally:
         pool.close()
+
+
+def test_with_system_config_prepends_existing_conf_unless_overridden(tmp_path):
+    conf = tmp_path / "yt-dlp.conf"
+    conf.write_text("--cookies /etc/yt-dlp/cookies.txt\n", encoding="utf-8")
+    assert worker_pool._with_system_config(["-f", "140", "url"], str(conf)) == [
+        "--config-locations",
+        str(conf),
+        "-f",
+        "140",
+        "url",
+    ]
+    assert worker_pool._with_system_config(["--ignore-config", "url"], str(conf)) == [
+        "--ignore-config",
+        "url",
+    ]
+    assert worker_pool._with_system_config(["url"], str(tmp_path / "missing.conf")) == ["url"]

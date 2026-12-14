@@ -291,6 +291,9 @@ class WorkerPool:
 
 # ---- Worker subprocess entry point ---------------------------------------------------------
 
+_SYSTEM_CONF = "/etc/yt-dlp.conf"
+
+
 def _file_sig(path: Optional[str]) -> Optional[tuple[float, int]]:
     if not path:
         return None
@@ -299,6 +302,22 @@ def _file_sig(path: Optional[str]) -> Optional[tuple[float, int]]:
         return (st.st_mtime, st.st_size)
     except OSError:
         return None
+
+
+def _with_system_config(args: list[str], conf_path: str = _SYSTEM_CONF) -> list[str]:
+    """Ensure yt_dlp.parse_options(args) honors /etc/yt-dlp.conf like the CLI does.
+
+    When parse_options() receives an explicit argv list, yt-dlp skips reading system/user config
+    files unless --config-locations is passed explicitly.
+    """
+    if not conf_path or not os.path.isfile(conf_path):
+        return args
+    if any(
+        a in ("--ignore-config", "--no-config", "--config-locations", "--config-location")
+        for a in args
+    ):
+        return args
+    return ["--config-locations", conf_path, *args]
 
 
 def _run_worker_loop(source_path: str) -> int:
@@ -360,11 +379,11 @@ def _run_worker_loop(source_path: str) -> int:
             sys.stdout, sys.stderr = out_buf, err_buf
             rc = 0
             try:
-                _, _, urls, ydl_opts = yt_dlp.parse_options(args)
+                _, _, urls, ydl_opts = yt_dlp.parse_options(_with_system_config(args))
                 # Keep config + cookie mtimes in the profile key so editing /etc/yt-dlp.conf or
                 # cookies.txt immediately refreshes the YoutubeDL instance.
                 cookie_sig = _file_sig(ydl_opts.get("cookiefile"))
-                conf_sig = _file_sig("/etc/yt-dlp.conf")
+                conf_sig = _file_sig(_SYSTEM_CONF)
                 profile_key = json.dumps(
                     [ydl_opts, cookie_sig, conf_sig],
                     sort_keys=True,
