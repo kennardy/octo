@@ -83,7 +83,7 @@ fn tagged(path: &Path, title: &str, track: u32, tags: &Tags) {
             set_or_clear_text(&mut file, field, value);
         }
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn preset(structure: FolderStructure) -> SubsonicSettings {
@@ -858,6 +858,85 @@ async fn a_held_file_placed_later_is_noted() {
     assert_eq!(slashed(&noted[0].path), slashed(&placed));
 }
 
+/// Track `track` of Cannons' "Everything Glows", as a Lidarr follow held it: tagged with
+/// `release_id`, the release id identify left it, and filed by the Organized layout.
+fn held_track(rig: &Rig, track: u32, title: &str, release_id: Option<&str>) -> HeldPlacement {
+    let wanted = Song {
+        track: Some(track as _),
+        ..song("Cannons", "Everything Glows", title, Some(2026))
+    };
+    let held_path = rig.at(&format!(
+        ".octo-incoming/held/lidarr-follow-test_{track}/{title}.mp3"
+    ));
+    tagged(
+        &held_path,
+        title,
+        track,
+        &Tags {
+            artist: "Cannons",
+            album: "Everything Glows",
+            album_artist: Some("Cannons"),
+            year: 2026,
+            release_type: Some("album"),
+            release_id,
+            ..Tags::default()
+        },
+    );
+    HeldPlacement {
+        song: format!("test:{track}"),
+        held_path: held_path.to_string_lossy().into_owned(),
+        values: Some(BaseDownloadService::layout_values(
+            &wanted,
+            &asked(&wanted),
+            false,
+        )),
+        ..Default::default()
+    }
+}
+
+/// Places the held file and reads the release id it carries where it landed.
+async fn placed_release_id(rig: &Rig, held: &HeldPlacement) -> Option<String> {
+    let HeldEnd::Placed(placed) = rig.harness.service.place_held_file(held).await else {
+        panic!("the held file was not placed");
+    };
+    AlbumSiblingFile::read(&placed).album_id().map(str::to_string)
+}
+
+/// An album's held files go into its folder one after another when the follow ends. The last
+/// one was tagged while the files beside it were held too, so it found no album to join and
+/// carries no release id. Placed beside the album's files, it takes theirs, and the library
+/// server shows one album rather than two.
+#[tokio::test]
+async fn a_held_file_placed_beside_its_albums_files_takes_their_release_id() {
+    let rig = Rig::new(settings_of(preset(FolderStructure::Organized)));
+    let first = held_track(&rig, 1, "All I Need", Some(BLUE));
+    let last = held_track(&rig, 11, "Take Me to Tokyo", None);
+
+    assert_eq!(placed_release_id(&rig, &first).await.as_deref(), Some(BLUE));
+    assert_eq!(placed_release_id(&rig, &last).await.as_deref(), Some(BLUE));
+}
+
+/// A held file that carries a release id its album folder's files lack gives it up, as a
+/// download joining that folder would: the album keeps one grouping.
+#[tokio::test]
+async fn a_held_file_placed_beside_files_with_no_release_id_gives_up_its_own() {
+    let rig = Rig::new(settings_of(preset(FolderStructure::Organized)));
+    let first = held_track(&rig, 1, "All I Need", None);
+    let last = held_track(&rig, 11, "Take Me to Tokyo", Some(BLUE));
+
+    assert_eq!(placed_release_id(&rig, &first).await, None);
+    assert_eq!(placed_release_id(&rig, &last).await, None);
+}
+
+/// A held file that makes its album's folder has nothing to join and keeps what it carries.
+#[tokio::test]
+async fn a_held_file_that_makes_its_album_folder_keeps_its_release_id() {
+    let rig = Rig::new(settings_of(preset(FolderStructure::Organized)));
+    let only = held_track(&rig, 1, "All I Need", Some(BLUE));
+
+    assert_eq!(placed_release_id(&rig, &only).await.as_deref(), Some(BLUE));
+}
+
 /// A replacement that moves in is noted where it landed.
 #[tokio::test]
 async fn a_replacement_is_noted_where_it_landed() {
@@ -1585,6 +1664,108 @@ async fn the_names_are_a_fixed_point_with_the_library_albums_year_and_artist() {
         );
         assert_eq!(placed.failed, None);
     }
+}
+
+#[tokio::test]
+async fn slow_point_two_rerun_repins_album_facts_to_arrived_sibling() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::locks::LocksRef;
+    use crate::services::gate::outer_loop::Exit;
+    use crate::services::gate::test_kit::TestGate;
+
+    let rig = Rig::new(AppSettings {
+        subsonic: preset(FolderStructure::Organized),
+        ..Default::default()
+    });
+    let music_root = rig.dir.path().to_path_buf();
+    let pool = tempfile::tempdir().expect("pool temp");
+    let tg = TestGate::new(&music_root, pool.path());
+    let mut unlocked = tg.mint_unlocked();
+
+    let stale_passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+
+    let mut wanted = song("The Beatles", "Sgt Pepper's", "Getting Better", Some(1967));
+    wanted.album_artist = Some("The Beatles".into());
+    wanted.music_brainz_release_group_id = Some("0000a001-0000-4000-8000-0000000000dd".into());
+    let requested = asked(&wanted);
+    let landed = rig.landed();
+
+    // First attempt sees a stale pass (simulating a close before placement ran).
+    tg.checker.set_wait(Target::MusicRoot, "transient drop", false);
+    let _ = tg
+        .gate
+        .check_now(&mut unlocked, Target::MusicRoot, &GateCancel::none())
+        .await;
+    let first = rig
+        .harness
+        .service
+        .place_or_hold_with_pass(
+            LocksRef::from_unlocked(&unlocked),
+            &stale_passes,
+            &wanted,
+            &requested,
+            &landed,
+            None,
+            None,
+            &[],
+        )
+        .await;
+    assert!(matches!(first, Err(Exit::Stale(Target::MusicRoot))));
+
+    // While waiting for the root to reopen, a sibling track of the same album lands with year 1968.
+    tagged(
+        &rig.at("The Beatles/Sgt Pepper's/01 - Lovely Rita.mp3"),
+        "Lovely Rita",
+        1,
+        &Tags {
+            artist: "The Beatles",
+            album_artist: Some("The Beatles"),
+            album: "Sgt Pepper's",
+            year: 1968,
+            release_group: Some("0000a001-0000-4000-8000-0000000000dd"),
+            ..Tags::default()
+        },
+    );
+
+    // Reopen and rerun point 2 with a fresh pass: placement re-pins album facts from the arrived sibling.
+    tg.checker.set_pass(Target::MusicRoot);
+    let fresh_passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+    let placed = rig
+        .harness
+        .service
+        .place_or_hold_with_pass(
+            LocksRef::from_unlocked(&unlocked),
+            &fresh_passes,
+            &wanted,
+            &requested,
+            &landed,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("second attempt placed");
+    assert_eq!(placed.failed, None);
+    let pinned = placed
+        .pinned
+        .expect("re-run pinned album facts from the sibling that arrived during the wait");
+    let pinned_tags = read_layout_tags(Path::new(&pinned.path)).expect("pinned tags");
+    assert_eq!(pinned_tags.year, Some(1968));
 }
 
 /// A song's values from the tags of its file, as the File layout task reads them.

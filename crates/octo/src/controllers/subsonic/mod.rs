@@ -1,15 +1,19 @@
 //! The Subsonic API Octo answers itself, split by area. Every action is registered at
 //! `rest/{name}` and `rest/{name}.view` for GET and POST; any other method, and every path no
 //! action claims, reaches the catch-all (`http::catch_all`).
+pub mod accounts;
 pub mod action_helpers;
 pub mod animated_art;
 pub mod info;
 pub mod internet_radio;
+pub mod library_album_info;
 pub mod native;
 pub mod ping;
 pub mod places;
 pub mod playlists;
+pub mod scrobble_links;
 pub mod search;
+pub mod shares;
 pub mod similar_songs;
 pub mod stations;
 pub mod stream_versions;
@@ -20,8 +24,10 @@ pub mod transitions;
 pub(crate) mod route_tests;
 
 pub(crate) mod album_ownership;
+mod attention;
 pub mod browsing;
 pub(crate) mod caller_checks;
+pub(crate) mod dashboard_address;
 pub mod downloads;
 pub mod extensions;
 pub mod family;
@@ -29,14 +35,19 @@ pub mod folders;
 pub mod held;
 pub mod imports;
 pub mod lyrics;
+pub mod manage;
 pub mod media;
 pub mod media_convert;
+pub mod song_fix;
 pub mod stars;
+pub mod wanted;
 
 pub(crate) mod playlist_names;
 
 #[cfg(test)]
 mod test_app;
+#[cfg(test)]
+mod wanted_tests;
 
 #[cfg(test)]
 mod closed_catalog_tests;
@@ -55,11 +66,15 @@ mod import_streaming_tests;
 #[cfg(test)]
 mod keep_anyway_tests;
 #[cfg(test)]
+mod library_album_info_tests;
+#[cfg(test)]
 mod library_edit_tests;
 #[cfg(test)]
 mod list_groups_tests;
 #[cfg(test)]
 mod lyrics_endpoint_tests;
+#[cfg(test)]
+mod manage_wiring_tests;
 #[cfg(test)]
 mod marked_lists_tests;
 #[cfg(test)]
@@ -69,6 +84,10 @@ mod media_tests;
 #[cfg(test)]
 mod merged_browsing_tests;
 #[cfg(test)]
+mod outside_music_tests;
+#[cfg(test)]
+mod outside_off_tests;
+#[cfg(test)]
 pub(crate) mod places_tests;
 #[cfg(test)]
 mod prefetch_stream_tests;
@@ -77,11 +96,18 @@ mod radio_ban_tests;
 #[cfg(test)]
 mod rating_tests;
 #[cfg(test)]
+mod scrobble_links_tests;
+#[cfg(test)]
 mod scrobble_tests;
 #[cfg(test)]
 mod search_album_ownership_tests;
 #[cfg(test)]
 mod search_race_tests;
+#[cfg(test)]
+mod share_edit_tests;
+#[cfg(test)]
+#[path = "song_fix_tests.rs"]
+mod song_fix_controller;
 #[cfg(test)]
 mod stream_length_tests;
 #[cfg(test)]
@@ -171,6 +197,9 @@ pub fn routes() -> RouteSet {
             get(info::get_artist_info).post(info::get_artist_info),
         )
         .merge(browsing::routes())
+        .merge(library_album_info::routes())
+        .merge(accounts::routes())
+        .merge(dashboard_address::routes())
         .merge(media::routes())
         .merge(stars::routes())
         .merge(extensions::routes())
@@ -184,5 +213,11 @@ pub fn routes() -> RouteSet {
         .merge(places::routes())
         .merge(animated_art::routes())
         .merge(folders::routes())
+        .merge(attention::routes())
         .merge(stream_versions::routes())
+        .merge(song_fix::routes())
+        .merge(wanted::routes())
+        .merge(shares::routes())
+        .merge(manage::routes())
+        .merge(scrobble_links::routes())
 }

@@ -16,13 +16,18 @@ use crate::services::common::test_fakes::until;
 use crate::services::fingerprint::preview_check::{Comparison, PreviewFacts};
 use crate::services::library::library_action_journal::LibraryActionJournal;
 use crate::services::library::library_action_test_support::{
-    Extras, RecordingLibrary, executor, slash_root, store,
+    Extras, RecordingLibrary, admit_staged, executor, slash_root, store,
 };
+use crate::services::library::library_api::NavidromeLibraryApi;
 use crate::services::library::library_edit_service::LibraryEditServices;
 use crate::services::library::library_tag_edits::TagEditJournal;
-use crate::services::library::{LibraryActionQuarantine, LibraryEditService, LibraryRescan, NoticeState};
+use crate::services::library::{
+    LibraryActionQuarantine, LibraryEditService, LibraryRescan, NavidromePlaylistApi,
+    NavidromeSongPathResolver, NoticeState,
+};
 use crate::services::local::LocalSongMapping;
 use crate::services::subsonic::NavidromeIdentityService;
+use crate::services::test_audio::make_audio;
 
 const FILE_NAME: &str = "Massive Attack - Teardrop.mp3";
 
@@ -38,7 +43,7 @@ fn teardrop_mp3(path: &Path, frames: usize) {
     file.set_album(Some("Mezzanine"));
     file.set_performers(&["Massive Attack".to_string()]);
     file.set_album_artists(&["Massive Attack".to_string()]);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// AcoustID has never heard the file, and its YouTube preview, a YouTube Music row from the
@@ -215,20 +220,20 @@ async fn the_sweep_replaces_a_song_its_preview_says_is_another_and_put_back_rest
     });
     let http = crate::services::http_client_factory::default_client();
     let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
-    let resolver = Arc::new(NavidromeSongPathResolver::new(
+    let resolver = NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
         identity.clone(),
         library.clone(),
         http.clone(),
         settings.clone(),
-    ));
+    )));
     let replacer = ExecutorSweepReplacer::new(
         resolver.clone(),
         actions,
-        Arc::new(NavidromePlaylistApi::new(
+        NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(
             http.clone(),
             identity.clone(),
             settings.clone(),
-        )),
+        ))),
         None,
         Arc::new(NavidromeOtherListeners::new(
             Arc::new(NavidromeAdmin::new(identity, http, settings.clone())),
@@ -289,7 +294,7 @@ async fn the_sweep_replaces_a_song_its_preview_says_is_another_and_put_back_rest
     assert_ne!(right_bytes, original_bytes);
     let staged = slash_root(&staged);
     let handoff = download.replacement.clone().expect("a handoff");
-    assert_eq!((handoff.before_reveal)(staged.clone()).await, None);
+    assert_eq!(admit_staged(&handoff, &staged).await, None);
     let target = handoff.target_for(".mp3").expect("a free name");
     std::fs::rename(&staged, &target).expect("moved in");
     handoff.set_revealed_path(target.clone());
@@ -521,12 +526,12 @@ async fn replaced_then_put_back(
     });
     let http = crate::services::http_client_factory::default_client();
     let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
-    let resolver = Arc::new(NavidromeSongPathResolver::new(
+    let resolver = NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
         identity,
         library.clone(),
         http,
         settings.clone(),
-    ));
+    )));
     assert!(resolver.resolve("nd-1").await.is_some());
 
     let mut request = LibraryActionRequest::app(action, "nd-1", "admin");
@@ -551,7 +556,7 @@ async fn replaced_then_put_back(
     teardrop_mp3(&staged, 30);
     let staged = slash_root(&staged);
     let handoff = download.replacement.clone().expect("a handoff");
-    assert_eq!((handoff.before_reveal)(staged.clone()).await, None);
+    assert_eq!(admit_staged(&handoff, &staged).await, None);
     let target = handoff.target_for(".mp3").expect("a free name");
     std::fs::rename(&staged, &target).expect("moved in");
     handoff.set_revealed_path(target.clone());
@@ -964,6 +969,9 @@ fn clear(id: &str, title: &str, artist: &str) -> String {
     answer_naming(&[(id, title, artist, 60, "GBAAA0000001")])
 }
 
+/// An MP3 at 128 kb/s, as ffmpeg's arguments ask for it.
+const MP3_128: &[&str] = &["-c:a", "libmp3lame", "-b:a", "128k"];
+
 /// Teardrop's Wrong song and Wrong version, its own sound read by an AcoustID that answers
 /// `answer`, its journal kept, and its file the silent frames of [`teardrop_mp3`] or, with
 /// `audio`, that ffmpeg `lavfi` source as an MP3 (None where ffmpeg cannot make it).
@@ -990,13 +998,7 @@ async fn wrong_rig(answer: &str, audio: Option<&str>) -> Option<WrongRig> {
     match audio {
         None => teardrop_mp3(&song, 20),
         Some(source) => {
-            let made = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
-                .args(["-c:a", "libmp3lame", "-b:a", "128k"])
-                .arg(&song)
-                .status()
-                .is_ok_and(|status| status.success());
-            if !made {
+            if !make_audio(source, MP3_128, &song) {
                 return None;
             }
             let mut file = TagFile::open(&song).expect("an MP3");
@@ -1004,7 +1006,7 @@ async fn wrong_rig(answer: &str, audio: Option<&str>) -> Option<WrongRig> {
             file.set_album(Some("Mezzanine"));
             file.set_performers(&["Massive Attack".to_string()]);
             file.set_album_artists(&["Massive Attack".to_string()]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
     }
     let original_bytes = std::fs::read(&song).expect("the original");
@@ -1148,7 +1150,7 @@ impl WrongRig {
     ) -> Option<String> {
         let staged = slash_root(&staged);
         let handoff = download.replacement.clone().expect("a handoff");
-        let refused = (handoff.before_reveal)(staged.clone()).await;
+        let refused = admit_staged(&handoff, &staged).await;
         self.queue.release(download);
         match &refused {
             Some(problem) => {
@@ -1450,7 +1452,6 @@ async fn a_pick_for_a_marked_song_replaces_it_unless_it_is_the_rejected_master()
     const SWEEP: &str =
         "aevalsrc=0.4*sin(2*PI*(220+40*t)*t)|0.4*sin(2*PI*(330+25*t)*t):sample_rate=44100:duration=40";
     let Some(rig) = wrong_rig(&clustered(), Some(NOISE)).await else {
-        eprintln!("skipped: ffmpeg could not make the audio");
         return;
     };
     let picked = || LibraryActionRequest {
@@ -1479,13 +1480,10 @@ async fn a_pick_for_a_marked_song_replaces_it_unless_it_is_the_rejected_master()
     // Another version.
     let (applied, download) = rig.until_download(picked()).await.expect("a download");
     let other = rig.incoming().join("other.mp3");
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", SWEEP])
-        .args(["-c:a", "libmp3lame", "-b:a", "128k"])
-        .arg(&other)
-        .status()
-        .is_ok_and(|status| status.success());
-    assert!(made, "ffmpeg made the other version");
+    assert!(
+        make_audio(SWEEP, MP3_128, &other),
+        "ffmpeg made the other version"
+    );
     let other_bytes = std::fs::read(&other).expect("the other version");
     assert_eq!(rig.reveal(&download, other).await, None);
     assert_eq!(ended(applied).await.state, LibraryActionState::Applied);
@@ -1603,4 +1601,261 @@ fn same_file(a: &str, b: &str) -> bool {
             .map_or(path.clone(), |at| path[at..].to_string())
     };
     tail(a) == tail(b)
+}
+
+#[tokio::test]
+async fn review_sweep_keeps_song_unchecked_and_asks_no_question_on_folder_unavailable() {
+    struct ClosingReplacer {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SweepReplacer for ClosingReplacer {
+        fn slskd_in_use(&self, _: &octo_core::settings::SoulseekSettings) -> bool {
+            true
+        }
+
+        async fn song_id(&self, _: &str, _: &str, _: &str) -> Option<String> {
+            Some("nd-sweep".into())
+        }
+
+        async fn marked(&self, _: &str) -> Option<bool> {
+            Some(false)
+        }
+
+        async fn replace(&self, _: LibraryActionRequest) -> anyhow::Result<LibraryActionOutcome> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(LibraryActionOutcome {
+                    state: LibraryActionState::FolderUnavailable,
+                    detail: Some("The music folder is not answering.".into()),
+                    code: Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE.into()),
+                    ..LibraryActionOutcome::default()
+                })
+            } else {
+                Ok(LibraryActionOutcome {
+                    state: LibraryActionState::Applied,
+                    detail: Some("Replaced.".into()),
+                    ..LibraryActionOutcome::default()
+                })
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(&root).expect("music dir");
+    teardrop_mp3(&root.join(FILE_NAME), 20);
+
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: false,
+            keep_replaced_originals: true,
+            review_enabled: true,
+            review_sweep_per_hour: 60,
+            review_sweep_auto_replace: true,
+            review_sweep_auto_replace_preview: true,
+            allowed_users: vec!["admin".into()],
+            actions: vec![LibraryActionDefinition {
+                action: LibraryAction::WrongSong,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        soulseek: SoulseekSettings {
+            enabled: true,
+            base_url: Some("http://slskd.test".into()),
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            admin_username: Some("admin".into()),
+            download_source: octo_core::settings::DownloadSource::SoulseekThenYouTube,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let review_store = Arc::new(ReviewSweepStore::new(None));
+    let notices = Arc::new(NoticeQueue::new());
+    let replacer = Arc::new(ClosingReplacer {
+        calls: AtomicUsize::new(0),
+    });
+    let swept_root = slash_root(&root);
+    let worker = LibraryReviewSweepWorker::new(
+        LibraryReviewSweepParts {
+            store: review_store.clone(),
+            notices: notices.clone(),
+            verifier: Arc::new(HeardAsAnother::default()),
+            activity: Arc::new(Idle),
+            library: Arc::new(RecordingLibrary::default()),
+            settings,
+            music_root: Box::new(move || swept_root.clone()),
+        },
+        Clock::system(),
+    )
+    .with_replacer(replacer.clone());
+
+    // First tick hits FolderUnavailable: song stays unchecked, 0 questions opened, 0 failed count.
+    worker.tick().await;
+    assert_eq!(replacer.calls.load(Ordering::SeqCst), 1);
+    assert!(notices.for_user("admin", NoticeKind::Review).is_empty());
+    assert!(review_store.read(|s| s.checked.is_empty()));
+    assert_eq!(review_store.read(|s| s.today(Utc::now()).failed), 0);
+    assert_eq!(worker.status().state, "Waiting");
+
+    // Second tick retries the exact same song once the folder answers and replaces it.
+    worker.tick().await;
+    assert_eq!(replacer.calls.load(Ordering::SeqCst), 2);
+    assert!(review_store.read(|s| s.checked.contains_key(FILE_NAME)));
+    assert_eq!(review_store.read(|s| s.replaced), 1);
+}
+
+#[tokio::test]
+async fn review_sweep_awaits_mappings_loaded_before_enumerating() {
+    use octo_gate_ticket::{RootSend, RootSignal, root_channel};
+
+    use crate::services::local::{LoadState, LocalSongMapping};
+
+    struct GatedMappings {
+        loaded_rx: RootSignal<LoadState>,
+        mappings: Mutex<Vec<LocalSongMapping>>,
+    }
+
+    #[async_trait]
+    impl ILocalLibraryService for GatedMappings {
+        fn loaded_signal(&self) -> RootSignal<LoadState> {
+            self.loaded_rx.clone()
+        }
+
+        async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        async fn register_downloaded_song(
+            &self,
+            _: &octo_core::models::domain::Song,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn get_local_id_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        fn parse_song_id(&self, _: &str) -> crate::services::local::ParsedSongId {
+            (false, None, None)
+        }
+
+        fn parse_external_id(&self, _: &str) -> crate::services::local::ParsedExternalId {
+            (false, None, None, None)
+        }
+
+        fn kept_version(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Option<crate::services::local::KeptFile> {
+            None
+        }
+
+        async fn get_mappings(&self) -> Vec<LocalSongMapping> {
+            self.mappings.lock().clone()
+        }
+
+        async fn find_mapping_by_tags(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Option<LocalSongMapping> {
+            None
+        }
+
+        async fn forget_mapping(&self, _: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
+            Ok(Vec::new())
+        }
+
+        async fn trigger_library_scan(&self, _: bool) -> bool {
+            false
+        }
+
+        async fn get_scan_status(&self) -> Option<octo_core::models::subsonic::ScanStatus> {
+            None
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(&root).expect("music dir");
+    let song_path = root.join(FILE_NAME);
+    teardrop_mp3(&song_path, 20);
+
+    let (loaded_tx, loaded_rx): (RootSend<LoadState>, RootSignal<LoadState>) =
+        root_channel(LoadState::Loading);
+    let library = Arc::new(GatedMappings {
+        loaded_rx,
+        mappings: Mutex::new(Vec::new()),
+    });
+
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            review_enabled: true,
+            review_sweep_per_hour: 60,
+            review_sweep_octo_downloads: true,
+            allowed_users: vec!["admin".into()],
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            admin_username: Some("admin".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let verifier = Arc::new(HeardAsAnother::default());
+    let swept_root = slash_root(&root);
+    let worker = Arc::new(LibraryReviewSweepWorker::new(
+        LibraryReviewSweepParts {
+            store: Arc::new(ReviewSweepStore::new(None)),
+            notices: Arc::new(NoticeQueue::new()),
+            verifier: verifier.clone(),
+            activity: Arc::new(Idle),
+            library: library.clone(),
+            settings,
+            music_root: Box::new(move || swept_root.clone()),
+        },
+        Clock::system(),
+    ));
+
+    let running = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move { worker.tick().await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(
+        verifier.verified.load(Ordering::SeqCst),
+        0,
+        "sweep must wait for mappings load before deciding which files are kept as heard"
+    );
+
+    // Publish a kept-as-heard mapping for the file, then finish loading.
+    library.mappings.lock().push(LocalSongMapping {
+        external_provider: "soulseek".into(),
+        external_id: "kept-1".into(),
+        local_path: slash_root(&song_path),
+        proof_mark: Some("as heard (video)".into()),
+        ..Default::default()
+    });
+    loaded_tx.send(LoadState::Loaded);
+
+    running.await.expect("tick finished");
+    assert_eq!(
+        verifier.verified.load(Ordering::SeqCst),
+        0,
+        "file kept as heard must be skipped once mappings finish loading"
+    );
 }

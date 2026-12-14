@@ -11,7 +11,6 @@ use octo_core::common::{LayoutValues, dotnet};
 use octo_core::models::domain::Song;
 use octo_core::tagging::AlbumTagContext;
 use octo_media::audio::Loudness;
-use octo_media::tags::KeptIdentityTags;
 use tracing::debug;
 
 use super::placement::{fact_file_of, same_file};
@@ -22,10 +21,12 @@ use crate::services::common::album_identity::{
     without_featured,
 };
 use crate::services::common::recent_placements::{Placed, PlacedScope};
+use crate::services::gate::library_read::read_kept_identity;
 use crate::services::library::album_ownership::{LibraryAlbum, LibraryAlbumIndex};
 use crate::services::library::edit_written::EditWritten;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_snapshot::LibrarySnapshot;
-use crate::services::library::navidrome_song_path_resolver::{NavidromeSongPathResolver, get_full_path};
+use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 
 /// The most library albums of one name that have their files read for one download.
@@ -48,7 +49,7 @@ impl BaseDownloadService {
         &self,
         snapshot: Arc<LibrarySnapshot>,
         edit_written: Arc<EditWritten>,
-        resolver: Arc<NavidromeSongPathResolver>,
+        resolver: Arc<dyn LibraryApi>,
     ) {
         let file_of_row: FileOfRow = Arc::new(move |row| {
             resolver
@@ -218,7 +219,7 @@ impl BaseDownloadService {
             if !identity.stable_match(wanted) || wanted.verdict(&identity) == Verdict::Different {
                 continue;
             }
-            let album_id = KeptIdentityTags::read(Path::new(&entry.path), None)
+            let album_id = read_kept_identity(Path::new(&entry.path), None)
                 .and_then(|kept| kept.album_id)
                 .map(|id| id.trim().to_lowercase())
                 .filter(|id| !id.is_empty())

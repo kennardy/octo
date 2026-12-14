@@ -417,3 +417,95 @@ async fn an_mp3_of_the_heard_master_passes_and_the_same_with_a_muted_moment_fail
         HeardMaster::Differs
     );
 }
+
+#[tokio::test]
+async fn check_once_with_pass_propagates_stale_pass_for_rooted_heard_file() {
+    use crate::services::gate::{Target, TargetSet, TestGate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    let pool = dir.path().join("pool");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&music).unwrap();
+    std::fs::create_dir_all(&pool).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let rig = rig(&scratch, "http://127.0.0.1:1");
+    let check = check_on(&rig);
+    let heard = music.join("original.flac");
+    let candidate = scratch.join("candidate.flac");
+    std::fs::write(&heard, b"x").unwrap();
+    std::fs::write(&candidate, b"x").unwrap();
+
+    let gate = TestGate::new(&music, &pool);
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(
+            &mut unlocked,
+            TargetSet::music_root(),
+            &crate::services::gate::GateCancel::none(),
+        )
+        .await
+    {
+        crate::services::gate::PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+
+    assert_eq!(
+        check
+            .check_once_with_pass(&pass, HeardAudio::File(heard.clone()), &candidate)
+            .await
+            .expect("fresh pass runs"),
+        HeardMaster::Differs
+    );
+
+    gate.gate.bump_epoch_for_tests(Target::MusicRoot);
+    let err = check
+        .check_once_with_pass(&pass, HeardAudio::File(heard), &candidate)
+        .await
+        .expect_err("stale pass must not answer HeardGone");
+    assert!(err.is_stale(), "{err:?}");
+}
+
+#[test]
+fn a_panic_during_decode_still_stops_and_reaps_the_decoder() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Tracked {
+        stopped: Arc<AtomicBool>,
+        waited: Arc<AtomicBool>,
+    }
+
+    impl Decoder for Tracked {
+        fn open(&self, _: &Path) -> std::io::Result<DecodeRun> {
+            let stopped = Arc::clone(&self.stopped);
+            let waited = Arc::clone(&self.waited);
+            // One stereo f32le frame (8 bytes) so `decode_into` invokes `push`.
+            let frame = [0u8; 8];
+            Ok(DecodeRun {
+                output: Box::new(std::io::Cursor::new(frame)),
+                stop: Box::new(move || stopped.store(true, Ordering::SeqCst)),
+                wait: Box::new(move || {
+                    waited.store(true, Ordering::SeqCst);
+                    true
+                }),
+            })
+        }
+    }
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let waited = Arc::new(AtomicBool::new(false));
+    let decoder = Tracked {
+        stopped: Arc::clone(&stopped),
+        waited: Arc::clone(&waited),
+    };
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_into(&decoder, Path::new("ignored.wav"), Duration::from_secs(5), |_| {
+            panic!("boom inside decode_into");
+        })
+    }));
+    assert!(panicked.is_err());
+    assert!(stopped.load(Ordering::SeqCst), "Decode::drop must stop child");
+    assert!(waited.load(Ordering::SeqCst), "Decode::drop must reap child");
+}

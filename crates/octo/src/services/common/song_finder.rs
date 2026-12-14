@@ -22,22 +22,31 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use std::path::Path;
+
 use super::acquisition_tracker::{AcquisitionState, AcquisitionTracker, acquisition_kinds, key_of};
 use super::download_picks::{DownloadPicks, LIDARR_SOURCE, PickedCopy, SOULSEEK_SOURCE};
+use super::gate_parked_store::{ParkedRequestRecord, RequestWait, StoredAcquisitionTarget};
 use super::heart_acquisition_coordinator::{GateStart, HeartGates};
 use super::replace_anyway::{self, OtherTake, PickCompare, ReplaceCheck};
 use super::soulseek_hold_store::Holder;
-use super::track_acquisition_queue::{AcquisitionHeld, TrackAcquisitionQueue};
+use super::track_acquisition_queue::{AcquisitionHeld, CompletionLevel, TrackAcquisitionQueue};
 use crate::controllers::admin::run_caller::DashboardAdmin;
 use crate::services::common::AcquisitionTarget;
 use crate::services::family::{LibraryWriteGate, WriteDecision};
+use crate::services::gate::{
+    self, Exit, GateCancel, GateParts, Locks, RootSpawner, TargetSet, UNROOTED, Unlocked, gated_fs,
+    is_gate_cancelled,
+};
+use crate::services::library::UpgradeSources;
 use crate::services::library::library_action_executor::LibraryActionExecutor;
 use crate::services::library::library_action_journal::LibraryActionJournal;
 use crate::services::library::library_action_policy::LibraryActionPolicy;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQueue};
-use crate::services::library::{NavidromeSongPathResolver, UpgradeSources};
 use crate::services::lidarr::{LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
 use crate::services::local::ILocalLibraryService;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use crate::services::soulseek::soulseek_candidates::{self, Judged};
 use crate::services::soulseek::soulseek_download_service::SoulseekDownloadService;
@@ -318,7 +327,7 @@ pub struct SongFinderServices {
     pub picks: Option<Arc<DownloadPicks>>,
     pub local_library: Option<Arc<dyn ILocalLibraryService>>,
     pub id_registry: Option<Arc<ExternalIdRegistry>>,
-    pub resolver: Option<Arc<NavidromeSongPathResolver>>,
+    pub resolver: Option<Arc<dyn LibraryApi>>,
     pub soulseek: Option<Arc<SoulseekDownloadService>>,
     pub soulseek_link: Option<Arc<dyn ISoulseekLink>>,
     pub lidarr_fetcher: Option<Arc<LidarrTrackFetcher>>,
@@ -355,6 +364,13 @@ impl SongFinderServices {
         self.journal.as_ref().is_some_and(|journal| {
             journal.wrong_version_asked(library_id, LibraryActionExecutor::WRONG_VERSION_FIND_SONGS)
         })
+    }
+
+    fn outside_refusal(&self) -> Option<String> {
+        let settings = self.settings.as_ref()?;
+        outside_saves(&settings.current())
+            .err()
+            .map(|refused| refused.words().to_string())
     }
 
     /// Why this person may not have a library song replaced right now, or None.
@@ -596,11 +612,13 @@ impl SongFinder {
         };
         // A library song's look leads only to replacing its file, which only the people on the
         // library actions allowed list may do: they hear why before a search is spent on it.
-        let refused = if target.library_id.is_some() {
-            self.services.upgrade_refusal(user, policy)
-        } else {
-            None
-        };
+        let refused = self.services.outside_refusal().or_else(|| {
+            target
+                .library_id
+                .is_some()
+                .then(|| self.services.upgrade_refusal(user, policy))
+                .flatten()
+        });
         let allowed = if refused.is_none() {
             let sources_for = self.seams.lock().sources_for.clone();
             sources_for(&target)
@@ -910,6 +928,9 @@ impl SongFinder {
         policy: &LibraryActionPolicy,
         via: Option<&DashboardAdmin>,
     ) -> PickOutcome {
+        if let Some(words) = self.services.outside_refusal() {
+            return PickOutcome::skipped(words);
+        }
         // Only someone whose music may be added now gets a copy: the routes ask for the song
         // instead for a member who must ask first, and nothing goes to the shared library for
         // one who reaches this anyway.
@@ -1621,6 +1642,28 @@ async fn fetch(
         .get()
         .and_then(|gate| gate.decide(Some(user)).target())
         .unwrap_or(AcquisitionTarget::Shared);
+    let target_set = match &destination {
+        AcquisitionTarget::Shared => TargetSet::music_root(),
+        AcquisitionTarget::Member(_) => TargetSet::both(),
+    };
+    let parked_store = acquisitions.parked_store();
+    if let Some(store) = &parked_store {
+        store.arm_request(ParkedRequestRecord {
+            provider: provider.to_string(),
+            external_id: external_id.clone(),
+            person: user.trim().to_string(),
+            origin: AcquisitionOrigin::SongFinderPick,
+            target: StoredAcquisitionTarget::from(&destination),
+            flac_only: false,
+            targets: Some(target_set.iter().collect()),
+            kept_arrival: 0,
+            held_since_utc: Utc::now(),
+            lidarr_checked: true,
+            wait: RequestWait::Request,
+            picked_copy: Some((*copy.pick).clone()),
+            gates: gates.clone(),
+        });
+    }
     let download = acquisitions.enqueue_as(
         Some(AcquisitionOrigin::SongFinderPick),
         gates,
@@ -1641,29 +1684,130 @@ async fn fetch(
         false,
         None,
     );
+    let song_queue_key = super::acquisition_key(provider, &external_id, false);
+    let flush_parked_on_start = if (matches!(download.level(), CompletionLevel::Parked { .. })
+        || acquisitions.is_key_parked(&song_queue_key))
+        && let Some(store) = &parked_store
+    {
+        store.commit_armed_for_request(provider, &external_id, &[user.trim().to_string()], target_set, 0) > 0
+    } else {
+        false
+    };
     let (picks, pick, waited_id) = (picks.clone(), copy.pick.clone(), external_id.clone());
     let picker = user.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = download.wait().await {
-            // A pick is never held: a file its check could not judge now is thrown away, and its
-            // row ends with the words the check gave.
-            let reason = match e.downcast_ref::<AcquisitionHeld>() {
-                Some(held) => {
-                    for file in &held.files {
-                        let _ = std::fs::remove_file(file);
-                    }
-                    held.line.clone()
-                }
-                None => e.root_cause().to_string(),
-            };
-            if let Some(tracker) = &tracker {
-                // The pick is the picker's own act: nobody else's want of the song ends with it.
-                tracker.fail_wants(provider, &waited_id, &[picker], Some(&reason));
+    if let Some(parts) = acquisitions.gate_parts() {
+        let parts_for_task = parts.clone();
+        let store_for_task = parked_store.clone();
+        parts.spawner.spawn_top(move |mut unlocked| async move {
+            if flush_parked_on_start && let Some(store) = &store_for_task {
+                store.flush_now().await;
             }
-        }
-        // However it ended, the pick was for this download and no later one.
-        picks.forget(&waited_id, &pick);
-    });
+            let shutdown = parts_for_task.gate.app_token();
+            let outcome_sig = download.outcome_signal();
+            let outcome = {
+                let (_u, beside) = unlocked.beside();
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => None,
+                    res = outcome_sig.wait_for_beside(&beside, Option::is_some) => match res {
+                        Ok(Some(outcome)) => Some(outcome),
+                        Ok(None) | Err(_) => {
+                            Some(Err(Arc::new(anyhow::anyhow!("the acquisition was abandoned"))))
+                        }
+                    },
+                }
+            };
+            let Some(outcome) = outcome else {
+                // Shutdown leaves any persisted parked pick intact for the next startup.
+                if let Some(store) = &store_for_task {
+                    store.disarm_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick);
+                }
+                return;
+            };
+            if let Err(e) = outcome {
+                if is_gate_cancelled(&e) {
+                    if let Some(store) = &store_for_task {
+                        store.disarm_request(
+                            provider,
+                            &waited_id,
+                            &picker,
+                            AcquisitionOrigin::SongFinderPick,
+                        );
+                    }
+                    return;
+                }
+                // A pick is never held: a file its check could not judge now is thrown away, and
+                // its row ends with the words the check gave.
+                let reason = match e.downcast_ref::<AcquisitionHeld>() {
+                    Some(held) => {
+                        for file in &held.files {
+                            remove_pick_file(Some(&parts_for_task), &mut unlocked, Path::new(file)).await;
+                        }
+                        held.line.clone()
+                    }
+                    None => e.root_cause().to_string(),
+                };
+                if let Some(tracker) = &tracker {
+                    // The pick is the picker's own act: nobody else's want of the song ends with it.
+                    tracker.fail_wants(provider, &waited_id, std::slice::from_ref(&picker), Some(&reason));
+                }
+            }
+            if let Some(store) = &store_for_task {
+                store.disarm_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick);
+                if let Some(generation) =
+                    store.remove_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick)
+                {
+                    store.flush_through(generation).await;
+                }
+            }
+            // However it ended, the pick was for this download and no later one.
+            picks.forget(&waited_id, &pick);
+        });
+    } else {
+        let store_for_task = parked_store.clone();
+        let spawner = RootSpawner::new(Locks::new(), tokio_util::sync::CancellationToken::new());
+        spawner.spawn_top(move |mut unlocked| async move {
+            if flush_parked_on_start && let Some(store) = &store_for_task {
+                store.flush_now().await;
+            }
+            if let Err(e) = download.wait_unlocked(&mut unlocked).await {
+                if is_gate_cancelled(&e) {
+                    if let Some(store) = &store_for_task {
+                        store.disarm_request(
+                            provider,
+                            &waited_id,
+                            &picker,
+                            AcquisitionOrigin::SongFinderPick,
+                        );
+                    }
+                    return;
+                }
+                let reason = match e.downcast_ref::<AcquisitionHeld>() {
+                    Some(held) => {
+                        for file in &held.files {
+                            let path = Path::new(file);
+                            let _allow = UNROOTED.allow(path);
+                            let _ = gate::unrooted(path, |p| std::fs::remove_file(p)).await;
+                        }
+                        held.line.clone()
+                    }
+                    None => e.root_cause().to_string(),
+                };
+                if let Some(tracker) = &tracker {
+                    tracker.fail_wants(provider, &waited_id, std::slice::from_ref(&picker), Some(&reason));
+                }
+            }
+            if let Some(store) = &store_for_task {
+                store.disarm_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick);
+                if let Some(generation) =
+                    store.remove_request(provider, &waited_id, &picker, AcquisitionOrigin::SongFinderPick)
+                {
+                    store.flush_through(generation).await;
+                }
+            }
+            picks.forget(&waited_id, &pick);
+        });
+    }
     PickOutcome {
         key: Some(key),
         ..PickOutcome::new(
@@ -1671,6 +1815,38 @@ async fn fetch(
             format!("Getting {}.", copy.pick.describe()),
         )
     }
+}
+
+/// Removes a discarded Find songs held file, routing gated-root paths through `gated_fs` under an
+/// outer loop and external paths through `gate::unrooted`.
+async fn remove_pick_file(parts: Option<&GateParts>, unlocked: &mut Unlocked, path: &Path) {
+    if let Some(parts) = parts
+        && let Some(target) = parts.gate.root_of(path)
+    {
+        let owned = path.to_path_buf();
+        let _ = parts
+            .gate
+            .outer_loop(
+                unlocked,
+                TargetSet::single(target),
+                &GateCancel::none(),
+                &mut (),
+                |_locks, passes, ()| {
+                    let owned = owned.clone();
+                    Box::pin(async move {
+                        match gated_fs::remove_file(passes, &owned) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.is_not_found() => Ok(()),
+                            Err(err) => Err(Exit::from(err)),
+                        }
+                    })
+                },
+            )
+            .await;
+        return;
+    }
+    let _allow = UNROOTED.allow(path);
+    let _ = gate::unrooted(path, |p| std::fs::remove_file(p)).await;
 }
 
 async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken) -> Option<FindTarget> {
@@ -1698,7 +1874,7 @@ async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken
         Some(registry) => registry.resolve_song(&raw, false).map(|shared| shared.snapshot()),
         None => SoulseekMetadataService::try_decode_external_id(Some(&raw)),
     };
-    let resolver = services.resolver.as_ref();
+    let resolver = services.resolver.as_deref();
     if let Some(routing) = routing.filter(|r| r.kind == RoutingKind::Song && r.has_artist_title()) {
         let artist = routing.artist.clone().unwrap_or_default();
         let title = routing.title.clone().unwrap_or_default();
@@ -1726,11 +1902,7 @@ async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken
     library_song(resolver?, &raw, ct).await
 }
 
-async fn library_song(
-    resolver: &NavidromeSongPathResolver,
-    id: &str,
-    _ct: &CancellationToken,
-) -> Option<FindTarget> {
+async fn library_song(resolver: &dyn LibraryApi, id: &str, _ct: &CancellationToken) -> Option<FindTarget> {
     let song = resolver.resolve(id).await?;
     let (quality, _) = AudioSummary::describe(Some(&song.absolute_path));
     Some(FindTarget {

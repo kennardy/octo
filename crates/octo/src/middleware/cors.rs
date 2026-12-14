@@ -12,7 +12,7 @@
 //!   `Access-Control-Allow-Methods` echoing the requested method, and
 //!   `Access-Control-Allow-Origin: *`.
 //! - Any other request with `Origin` gets `Access-Control-Allow-Origin: *` and
-//!   `Access-Control-Expose-Headers: X-Content-Duration,X-Total-Count,X-Nd-Authorization`,
+//!   `Access-Control-Expose-Headers: X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization`,
 //!   on every status, errors included. No `Vary`.
 //!
 //! On `/api/admin*` the admin guard, which runs outside this layer, answers the preflight first
@@ -24,21 +24,43 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
-/// The exposed headers, comma-joined without spaces.
-pub const EXPOSED_HEADERS: &str = "X-Content-Duration,X-Total-Count,X-Nd-Authorization";
+use super::has_segment_prefix;
 
-/// Whether a path is `/api/family` or below it (ignoring case, at a segment boundary): the
-/// Family page's own API, which no other website may read or call.
+/// The exposed headers on standard Subsonic API routes, comma-joined without spaces.
+pub const EXPOSED_HEADERS: &str =
+    "X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization";
+
+/// Extended exposed headers on media, cover art, transcode, and share routes so browser web
+/// players can read range, ETag, and stream telemetry headers cross-origin.
+pub const MEDIA_EXPOSED_HEADERS: &str = "X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization,Accept-Ranges,Content-Range,Content-Length,ETag,X-Octo-Stream-Mode,X-Octo-Transcode-Format,X-Octo-Transcode-Bitrate,X-Octo-Video";
+
+/// Whether a path serves media, cover art, or public shares where shared caches must vary by
+/// `Origin` to prevent CORS cache poisoning when `<audio crossorigin="anonymous">` reuses a URL.
+pub fn is_media_or_cover_path(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    let lower = p.to_ascii_lowercase();
+    let base = lower.strip_suffix(".view").unwrap_or(&lower);
+    matches!(
+        base,
+        "/rest/stream" | "/rest/download" | "/rest/getcoverart" | "/rest/gettranscodestream"
+    ) || lower.starts_with("/share/")
+}
+
+/// Whether a path is `/api/family` or below it (ignoring case and repeated slashes, at a segment
+/// boundary): the Family page's own API, which no other website may read or call.
 pub fn is_family_api_path(path: &str) -> bool {
-    let prefix = "/api/family";
-    path.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_segment_prefix(path, &["api", "family"])
 }
 
 pub async fn cors(req: Request, next: Next) -> Response {
+    let media_route = is_media_or_cover_path(req.uri().path());
     if !req.headers().contains_key(header::ORIGIN) {
-        return next.run(req).await;
+        let mut res = next.run(req).await;
+        if media_route {
+            res.headers_mut()
+                .append(header::VARY, HeaderValue::from_static("Origin"));
+        }
+        return res;
     }
     if is_family_api_path(req.uri().path()) {
         // No CORS here at all: a preflight is answered without approval, which the browser
@@ -62,8 +84,15 @@ pub async fn cors(req: Request, next: Next) -> Response {
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(EXPOSED_HEADERS),
+        HeaderValue::from_static(if media_route {
+            MEDIA_EXPOSED_HEADERS
+        } else {
+            EXPOSED_HEADERS
+        }),
     );
+    if media_route {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
     res
 }
 
@@ -89,4 +118,31 @@ fn preflight(requested_method: HeaderValue, req: &Request) -> Response {
     headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, requested_method);
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_or_cover_path_detection_matches_stream_cover_download_and_share() {
+        assert!(is_media_or_cover_path("/rest/stream"));
+        assert!(is_media_or_cover_path("/rest/stream.view"));
+        assert!(is_media_or_cover_path("/rest/getCoverArt.view"));
+        assert!(is_media_or_cover_path("/rest/download"));
+        assert!(is_media_or_cover_path("/rest/getTranscodeStream"));
+        assert!(is_media_or_cover_path("/share/abc123/stream/s1"));
+        assert!(!is_media_or_cover_path("/rest/testPing"));
+        assert!(!is_media_or_cover_path("/rest/getAlbumList2"));
+    }
+
+    #[test]
+    fn family_api_paths_match_ignoring_case_and_repeated_slashes() {
+        assert!(is_family_api_path("/api/family"));
+        assert!(is_family_api_path("/API/Family/settings"));
+        assert!(is_family_api_path("/api//family/settings"));
+        assert!(is_family_api_path("///api///family"));
+        assert!(!is_family_api_path("/api/familyx"));
+        assert!(!is_family_api_path("/api/admin"));
+    }
 }

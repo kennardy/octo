@@ -24,9 +24,9 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use super::navidrome_playlist_api::NavidromePlaylistApi;
 use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::framework::http::parse_json;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::subsonic::WalkMemory;
 
 /// What the dashboard says when Navidrome answered an error.
@@ -88,6 +88,37 @@ impl SongSort {
         match self {
             SongSort::Id => "id",
             SongSort::RecentlyAdded => "recently_added",
+        }
+    }
+}
+
+/// Navidrome's native lists Octo walks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeList {
+    /// `/api/song`.
+    Songs,
+    /// `/api/missing`: the songs Navidrome keeps as missing.
+    Missing,
+    /// `/api/album`.
+    Albums,
+}
+
+impl NativeList {
+    pub fn path(self) -> &'static str {
+        match self {
+            NativeList::Songs => "/api/song",
+            NativeList::Missing => "/api/missing",
+            NativeList::Albums => "/api/album",
+        }
+    }
+
+    /// The key a walk of this list remembers its sort under; the song list keeps the key it
+    /// always had.
+    pub fn memory_key(self, base: &str) -> String {
+        match self {
+            NativeList::Songs => base.to_string(),
+            NativeList::Missing => format!("{base}#missing"),
+            NativeList::Albums => format!("{base}#albums"),
         }
     }
 }
@@ -572,7 +603,7 @@ pub type ReadAll =
     Arc<dyn Fn(PageSink) -> BoxFuture<'static, Result<WalkEnd, (WalkFailure, bool)>> + Send + Sync>;
 
 /// The walk of Navidrome's own song list, as the admin.
-pub fn read_all_over(navidrome: Arc<NavidromePlaylistApi>) -> ReadAll {
+pub fn read_all_over(navidrome: Arc<dyn LibraryApi>) -> ReadAll {
     Arc::new(move |sink| {
         let navidrome = Arc::clone(&navidrome);
         Box::pin(async move { navidrome.walk_songs(sink).await })

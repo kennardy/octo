@@ -19,15 +19,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, LazyLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use indexmap::IndexMap;
+use octo_gate_ticket::root_channel;
 use parking_lot::{Condvar, Mutex};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::services::common::soulseek_hold_store::HELD_FOLDER_NAME;
+use crate::services::gate::gated_fs::{self, GatedFsError, PassSet};
+use crate::services::gate::locks::Unlocked;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
 
 /// The folder under the incoming folder that holds each Lidarr album's held tracks (the Lidarr hold folder
@@ -344,7 +348,7 @@ fn judge_root_now(
     // fresh folder) may settle the absent marker between `first` and `second`. Re-stat the files
     // strictly inside two agreeing `Token` reads so a mount swap still fails while a concurrent
     // mint succeeds cleanly.
-    if *first == MarkerRead::Absent && matches!(second, MarkerRead::Token(_)) {
+    if agreed.is_none() && *first == MarkerRead::Absent && matches!(second, MarkerRead::Token(_)) {
         seen = files.iter().map(|(path, _)| std::fs::metadata(path)).collect();
         let third = read_marker_now(root);
         if third == second {
@@ -420,27 +424,55 @@ pub struct FolderProof {
     times: Mutex<ProofTimes>,
     /// The marker reads out now, by root.
     looks: Arc<Mutex<HashMap<PathBuf, Look>>>,
+    /// In-flight file-judgment helper threads by root, each with a monotonic id and start time.
+    judges: Arc<Mutex<HashMap<PathBuf, Vec<(u64, Instant)>>>>,
+    next_judge_id: AtomicU64,
     waiters: Mutex<Vec<Waiter>>,
     /// Whether the wait loop runs.
     looping: Mutex<bool>,
+    /// Cancelled on drop so a sleeping wait loop exits promptly.
+    stop: CancellationToken,
     #[cfg(test)]
     pub(crate) before_read: Mutex<Option<BeforeRead>>,
+    #[cfg(test)]
+    pub(crate) before_judge: Mutex<Option<BeforeRead>>,
     /// How many asks joined a marker read already out, in tests.
     #[cfg(test)]
     pub(crate) joins: AtomicU64,
+    #[cfg(test)]
+    pub(crate) loop_done: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for FolderProof {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 impl FolderProof {
     pub fn new(times: ProofTimes) -> Arc<Self> {
+        #[cfg(test)]
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test-only proof that the wait loop ended, never a root's result"
+        )]
+        let (loop_done, _) = tokio::sync::watch::channel(false);
         Arc::new(FolderProof {
             times: Mutex::new(times),
             looks: Arc::default(),
+            judges: Arc::default(),
+            next_judge_id: AtomicU64::new(1),
             waiters: Mutex::new(Vec::new()),
             looping: Mutex::new(false),
+            stop: CancellationToken::new(),
             #[cfg(test)]
             before_read: Mutex::new(None),
             #[cfg(test)]
+            before_judge: Mutex::new(None),
+            #[cfg(test)]
             joins: AtomicU64::new(0),
+            #[cfg(test)]
+            loop_done: Arc::new(loop_done),
         })
     }
 
@@ -524,14 +556,26 @@ impl FolderProof {
         self.marker(root).0
     }
 
-    /// Runs `work` on a helper thread and waits at most `check_within` for it; None when it took longer.
-    fn within<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        look_within(self.times().check_within, work)
-    }
-
     /// Judges each of `files` (a path with its token, None for a file not stamped yet), in order. Files of one root
     /// are looked at together. Blocks the calling thread for at most twice `check_within` per root.
     pub fn judge(&self, files: &[(String, Option<String>)]) -> Vec<Judged> {
+        struct JudgeGuard {
+            judges: Arc<Mutex<HashMap<PathBuf, Vec<(u64, Instant)>>>>,
+            root: PathBuf,
+            id: u64,
+        }
+        impl Drop for JudgeGuard {
+            fn drop(&mut self) {
+                let mut map = self.judges.lock();
+                if let Some(list) = map.get_mut(&self.root) {
+                    list.retain(|(id, _)| *id != self.id);
+                    if list.is_empty() {
+                        map.remove(&self.root);
+                    }
+                }
+            }
+        }
+
         let mut out = vec![Judged::CANNOT_TELL; files.len()];
         let mut by_root: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
         for (i, (path, _)) in files.iter().enumerate() {
@@ -544,10 +588,41 @@ impl FolderProof {
             if stuck {
                 continue;
             }
+            let wait = self.times().check_within;
+            let judge_id = {
+                let mut judges = self.judges.lock();
+                if judges
+                    .get(&root)
+                    .is_some_and(|list| list.iter().any(|(_, started)| started.elapsed() >= wait))
+                {
+                    warn!(
+                        "A previous look at held files in {} is still stuck past {} ms; they cannot be told now",
+                        root.display(),
+                        wait.as_millis()
+                    );
+                    continue;
+                }
+                let id = self.next_judge_id.fetch_add(1, Ordering::Relaxed);
+                judges.entry(root.clone()).or_default().push((id, Instant::now()));
+                id
+            };
+            let guard = JudgeGuard {
+                judges: self.judges.clone(),
+                root: root.clone(),
+                id: judge_id,
+            };
             let group: Vec<(String, Option<String>)> = indexes.iter().map(|&i| files[i].clone()).collect();
             let looked = root.clone();
-            let wait = self.times().check_within;
-            match self.within(move || judge_root_now(&looked, &first, &group, wait)) {
+            #[cfg(test)]
+            let before_judge = self.before_judge.lock().clone();
+            match look_within(wait, move || {
+                let _guard = guard;
+                #[cfg(test)]
+                if let Some(before) = before_judge {
+                    before(&looked);
+                }
+                judge_root_now(&looked, &first, &group, wait)
+            }) {
                 Some(judged) => {
                     for (i, judged) in indexes.into_iter().zip(judged) {
                         out[i] = judged;
@@ -556,7 +631,7 @@ impl FolderProof {
                 None => warn!(
                     "Looking at held files in {} took longer than {} ms; they cannot be told now",
                     root.display(),
-                    self.times().check_within.as_millis()
+                    wait.as_millis()
                 ),
             }
         }
@@ -608,6 +683,11 @@ impl FolderProof {
         self.park_waiter(key, files, wake, false);
     }
 
+    /// Removes any parked waiter under `key`.
+    pub fn unpark(&self, key: &str) {
+        self.waiters.lock().retain(|waiter| waiter.key != key);
+    }
+
     fn park_waiter(
         self: &Arc<Self>,
         key: &str,
@@ -615,6 +695,10 @@ impl FolderProof {
         wake: Wake,
         known: bool,
     ) {
+        if files.is_empty() {
+            self.unpark(key);
+            return;
+        }
         {
             let mut waiters = self.waiters.lock();
             match waiters.iter_mut().find(|waiter| waiter.key == key) {
@@ -633,8 +717,21 @@ impl FolderProof {
         }
         *looping = true;
         drop(looping);
-        let me = self.clone();
-        tokio::spawn(async move { me.wait_loop().await });
+        let weak = Arc::downgrade(self);
+        let stop = self.stop.clone();
+        #[cfg(test)]
+        let loop_done = self.loop_done.clone();
+        #[cfg(test)]
+        let _ = loop_done.send(false);
+        tokio::spawn(async move {
+            Self::wait_loop(
+                weak,
+                stop,
+                #[cfg(test)]
+                loop_done,
+            )
+            .await;
+        });
     }
 
     /// The keys parked now.
@@ -646,9 +743,20 @@ impl FolderProof {
             .collect()
     }
 
-    /// Waits until every one of `paths` (held by code that keeps no tokens) can be told, judged as
-    /// [`Self::judge_known`] judges them. Answers at once when they can be told now.
-    pub async fn wait_told(self: &Arc<Self>, paths: Vec<String>) {
+    /// Waits holding no gated lock until every one of `paths` (held by code that keeps no tokens)
+    /// can be told, judged as [`Self::judge_known`] judges them. Answers at once when they can be
+    /// told now.
+    pub async fn wait_told_unlocked(self: &Arc<Self>, unlocked: &mut Unlocked, paths: Vec<String>) {
+        struct UnparkGuard {
+            proof: Arc<FolderProof>,
+            key: String,
+        }
+        impl Drop for UnparkGuard {
+            fn drop(&mut self) {
+                self.proof.unpark(&self.key);
+            }
+        }
+
         if self
             .judge_known_async(paths.clone())
             .await
@@ -657,24 +765,31 @@ impl FolderProof {
         {
             return;
         }
-        let (send, told) = tokio::sync::oneshot::channel::<()>();
-        let send = Arc::new(Mutex::new(Some(send)));
+        let (tx, rx) = root_channel(false);
         let files: Vec<(String, Option<String>)> = paths.iter().map(|path| (path.clone(), None)).collect();
         // A fresh key per wait, so two waits on the same files never share or steal a wake.
         let key = format!("told:{}", new_token());
+        let _unpark = UnparkGuard {
+            proof: self.clone(),
+            key: key.clone(),
+        };
         self.park_waiter(
             &key,
             files,
             Arc::new(move || {
-                // A receiver dropped (the waiting task ended) only ends this waiter.
-                if let Some(send) = send.lock().take() {
-                    let _ = send.send(());
-                }
+                tx.send_if_modified(|done| {
+                    if *done {
+                        false
+                    } else {
+                        *done = true;
+                        true
+                    }
+                });
                 true
             }),
             true,
         );
-        let _ = told.await;
+        let _ = rx.wait_for(unlocked, |done| *done).await;
     }
 
     /// Looks at every parked judgment once now, waking each that can be told. Call from inside the async runtime.
@@ -724,18 +839,43 @@ impl FolderProof {
         self.waiters.lock().len()
     }
 
-    /// Looks again every `retry_every` while any judgment is parked; ends when none is left.
-    async fn wait_loop(self: Arc<Self>) {
+    /// Looks again every `retry_every` while any judgment is parked; ends when none is left or the proof is dropped.
+    async fn wait_loop(
+        weak: Weak<Self>,
+        stop: CancellationToken,
+        #[cfg(test)] loop_done: Arc<tokio::sync::watch::Sender<bool>>,
+    ) {
+        #[cfg(test)]
+        struct DoneGuard(Arc<tokio::sync::watch::Sender<bool>>);
+        #[cfg(test)]
+        impl Drop for DoneGuard {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        #[cfg(test)]
+        let _done = DoneGuard(loop_done);
+
         loop {
-            tokio::time::sleep(self.times().retry_every).await;
-            let left = self.round().await;
+            let retry_every = match weak.upgrade() {
+                Some(me) => me.times().retry_every,
+                None => return,
+            };
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(retry_every) => {}
+            }
+            let Some(me) = weak.upgrade() else {
+                return;
+            };
+            let left = me.round().await;
             if left > 0 {
                 warn!("{left} held downloads wait for their download folder to come back");
             }
-            let waiters = self.waiters.lock();
+            let waiters = me.waiters.lock();
             if waiters.is_empty() {
                 // Ended under the waiters' lock, so a park after this starts a new loop.
-                *self.looping.lock() = false;
+                *me.looping.lock() = false;
                 return;
             }
         }
@@ -752,9 +892,126 @@ pub fn shared() -> &'static Arc<FolderProof> {
 
 // ---- the path registry ----------------------------------------------------------------------------------------
 
+/// Maximum number of paths retained under [`SEEN_OWNER`].
+const MAX_SEEN_PATHS: usize = 2_048;
+
+#[derive(Default)]
+struct PathRegistry {
+    by_owner: BTreeMap<u64, HashMap<PathBuf, HashMap<String, HashSet<String>>>>,
+    seen_order: IndexMap<String, (PathBuf, String)>,
+}
+
+impl PathRegistry {
+    fn register<'a>(&mut self, owner: u64, files: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let mut by_root: HashMap<PathBuf, HashMap<String, HashSet<String>>> = HashMap::new();
+        for (path, token) in files {
+            if let Some(root) = hold_root_of(Path::new(path)) {
+                by_root
+                    .entry(root)
+                    .or_default()
+                    .entry(token.to_string())
+                    .or_default()
+                    .insert(path.to_string());
+            }
+        }
+        if by_root.is_empty() {
+            self.by_owner.remove(&owner);
+        } else {
+            self.by_owner.insert(owner, by_root);
+        }
+    }
+
+    fn remove_seen_entry(&mut self, root: &Path, token: &str, path: &str) {
+        let Some(seen) = self.by_owner.get_mut(&SEEN_OWNER) else {
+            return;
+        };
+        if let Some(tokens) = seen.get_mut(root) {
+            if let Some(paths) = tokens.get_mut(token) {
+                paths.remove(path);
+                if paths.is_empty() {
+                    tokens.remove(token);
+                }
+            }
+            if tokens.is_empty() {
+                seen.remove(root);
+            }
+        }
+        if seen.is_empty() {
+            self.by_owner.remove(&SEEN_OWNER);
+        }
+    }
+
+    fn add_seen(&mut self, stamped: Vec<(String, String)>, cap: usize) {
+        for (path, token) in stamped {
+            let Some(root) = hold_root_of(Path::new(&path)) else {
+                continue;
+            };
+            if let Some((old_root, old_token)) = self.seen_order.shift_remove(&path) {
+                self.remove_seen_entry(&old_root, &old_token, &path);
+            }
+            self.by_owner
+                .entry(SEEN_OWNER)
+                .or_default()
+                .entry(root.clone())
+                .or_default()
+                .entry(token.clone())
+                .or_default()
+                .insert(path.clone());
+            self.seen_order.insert(path, (root, token));
+            while self.seen_order.len() > cap {
+                if let Some((evicted_path, (evicted_root, evicted_token))) =
+                    self.seen_order.shift_remove_index(0)
+                {
+                    self.remove_seen_entry(&evicted_root, &evicted_token, &evicted_path);
+                }
+            }
+        }
+    }
+
+    fn registered_token(&self, path: &str) -> Option<String> {
+        let root = hold_root_of(Path::new(path))?;
+        let mut found: Option<String> = None;
+        for (owner, roots) in self.by_owner.iter().rev() {
+            let Some(tokens) = roots.get(&root) else {
+                continue;
+            };
+            if let Some((token, _)) = tokens.iter().find(|(_, paths)| paths.contains(path)) {
+                found = Some(token.clone());
+                if *owner != SEEN_OWNER {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    fn registered_in(&self, root: &Path) -> HashMap<String, HashSet<String>> {
+        let mut merged: HashMap<String, HashSet<String>> = HashMap::new();
+        for roots in self.by_owner.values() {
+            if let Some(tokens) = roots.get(root) {
+                for (token, paths) in tokens {
+                    merged
+                        .entry(token.clone())
+                        .or_default()
+                        .extend(paths.iter().cloned());
+                }
+            }
+        }
+        merged
+    }
+
+    fn owner_knows(&self, owner: u64, root: &Path, token: &str) -> bool {
+        owner != SEEN_OWNER
+            && self
+                .by_owner
+                .get(&owner)
+                .and_then(|roots| roots.get(root))
+                .is_some_and(|tokens| tokens.contains_key(token))
+    }
+}
+
 /// Every path each store's records stamped, by store, root and token.
-static REGISTRY: Mutex<BTreeMap<u64, HashMap<PathBuf, HashMap<String, HashSet<String>>>>> =
-    Mutex::new(BTreeMap::new());
+static REGISTRY: LazyLock<Mutex<PathRegistry>> = LazyLock::new(|| Mutex::new(PathRegistry::default()));
 
 /// The owner of the paths [`FolderProof::judge_known`] stamped: it lives as long as the process, and no sweep reads it.
 pub const SEEN_OWNER: u64 = 0;
@@ -769,83 +1026,148 @@ pub fn new_owner() -> u64 {
 
 /// Replaces every path `owner` registered with `files` (each a path with its token).
 pub fn register<'a>(owner: u64, files: impl IntoIterator<Item = (&'a str, &'a str)>) {
-    let mut by_root: HashMap<PathBuf, HashMap<String, HashSet<String>>> = HashMap::new();
-    for (path, token) in files {
-        if let Some(root) = hold_root_of(Path::new(path)) {
-            by_root
-                .entry(root)
-                .or_default()
-                .entry(token.to_string())
-                .or_default()
-                .insert(path.to_string());
-        }
-    }
-    let mut registry = REGISTRY.lock();
-    if by_root.is_empty() {
-        registry.remove(&owner);
-    } else {
-        registry.insert(owner, by_root);
-    }
+    REGISTRY.lock().register(owner, files);
 }
 
 /// Adds paths stamped by code that keeps no tokens under [`SEEN_OWNER`].
 fn add_seen(stamped: Vec<(String, String)>) {
-    let mut registry = REGISTRY.lock();
-    let seen = registry.entry(SEEN_OWNER).or_default();
-    for (path, token) in stamped {
-        if let Some(root) = hold_root_of(Path::new(&path)) {
-            seen.entry(root)
-                .or_default()
-                .entry(token)
-                .or_default()
-                .insert(path);
-        }
-    }
+    REGISTRY.lock().add_seen(stamped, MAX_SEEN_PATHS);
 }
 
 /// The token any owner registered for `path`, when one did (a store's own first, then the "seen" owner's).
 pub fn registered_token(path: &str) -> Option<String> {
-    let root = hold_root_of(Path::new(path))?;
-    let registry = REGISTRY.lock();
-    let mut found: Option<String> = None;
-    for (owner, roots) in registry.iter().rev() {
-        let Some(tokens) = roots.get(&root) else {
-            continue;
-        };
-        if let Some((token, _)) = tokens.iter().find(|(_, paths)| paths.contains(path)) {
-            found = Some(token.clone());
-            if *owner != SEEN_OWNER {
-                break;
-            }
-        }
-    }
-    found
+    REGISTRY.lock().registered_token(path)
 }
 
 /// Every token registered for `root` by any owner, with its paths.
 fn registered_in(root: &Path) -> HashMap<String, HashSet<String>> {
-    let mut merged: HashMap<String, HashSet<String>> = HashMap::new();
-    for roots in REGISTRY.lock().values() {
-        if let Some(tokens) = roots.get(root) {
-            for (token, paths) in tokens {
-                merged
-                    .entry(token.clone())
-                    .or_default()
-                    .extend(paths.iter().cloned());
-            }
-        }
-    }
-    merged
+    REGISTRY.lock().registered_in(root)
 }
 
 /// Whether `owner`'s own records carry `token` for `root`: what a sweep needs before it deletes there.
 pub fn owner_knows(owner: u64, root: &Path, token: &str) -> bool {
-    owner != SEEN_OWNER
-        && REGISTRY
-            .lock()
-            .get(&owner)
-            .and_then(|roots| roots.get(root))
-            .is_some_and(|tokens| tokens.contains_key(token))
+    REGISTRY.lock().owner_knows(owner, root, token)
+}
+
+/// Returns every registered hold folder located under `music_root` together with its registered
+/// marker tokens, sorted deterministically by folder path.
+pub fn registered_holds_under(music_root: &Path) -> Vec<(PathBuf, HashSet<String>)> {
+    let norm_root = crate::services::gate::gated_fs::normalize_lexical(music_root).path;
+    let mut by_root: BTreeMap<PathBuf, HashSet<String>> = BTreeMap::new();
+    for roots in REGISTRY.lock().by_owner.values() {
+        for (root, tokens) in roots {
+            let norm_hold = crate::services::gate::gated_fs::normalize_lexical(root).path;
+            if norm_hold.starts_with(&norm_root) {
+                by_root
+                    .entry(norm_hold)
+                    .or_default()
+                    .extend(tokens.keys().cloned());
+            }
+        }
+    }
+    by_root.into_iter().collect()
+}
+
+/// Writes `token` as `root`'s marker file through `gated_fs` under `passes`, flushing the temporary
+/// file before renaming it into place and cleaning up the temporary file on failure.
+pub fn place_marker_with_pass(passes: &PassSet, root: &Path, token: &str) -> Result<(), GatedFsError> {
+    let temp = root.join(format!("{MARKER_NAME}{MARKER_NEW_PREFIX}{}", new_token()));
+    let (mut file, temp_made) = gated_fs::create_new(passes, &temp)?;
+    let write_res = file
+        .write_all(marker_text(MARKER_HEAD, token).as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(io_err) = write_res {
+        let _ = gated_fs::undo_create(&temp_made);
+        return Err(GatedFsError::UnrootedIo {
+            op: "place_marker_write",
+            path: temp,
+            source: io_err,
+        });
+    }
+    if let Err(err) = gated_fs::rename(passes, &temp, root.join(MARKER_NAME)) {
+        if !matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+            && !err
+                .as_root_file()
+                .is_some_and(crate::services::gate::gated_fs::RootFileError::is_lost_disk)
+        {
+            let _ = gated_fs::undo_create(&temp_made);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Removes any half-written temporary marker files under `root` through `gated_fs` under `passes`.
+pub fn remove_unplaced_markers_with_pass(passes: &PassSet, root: &Path) -> Result<(), GatedFsError> {
+    let prefix = format!("{MARKER_NAME}{MARKER_NEW_PREFIX}");
+    let entries = match gated_fs::read_dir(passes, root) {
+        Ok(entries) => entries,
+        Err(err) if err.is_not_found() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if entry.name.to_string_lossy().starts_with(&prefix) {
+            let path = root.join(&entry.name);
+            match gated_fs::remove_file(passes, &path) {
+                Ok(()) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures `root` exists and holds a valid `.octo-folder` marker through `gated_fs` under `passes`,
+/// returning its token (restoring a registered token when its files are still present, or minting
+/// a new one when `root` is empty).
+pub fn settle_marker_with_pass(passes: &PassSet, root: &Path) -> Result<Option<String>, GatedFsError> {
+    let _ = gated_fs::create_dir_all(passes, root)?;
+    remove_unplaced_markers_with_pass(passes, root)?;
+    let marker = root.join(MARKER_NAME);
+    match gated_fs::read_to_string(passes, &marker) {
+        Ok(text) => {
+            if let Some(token) = token_in(&text) {
+                return Ok(Some(token));
+            }
+        }
+        Err(err) if err.is_not_found() => {}
+        Err(err) => return Err(err),
+    }
+
+    let registered = registered_in(root);
+    let mut matched: Option<String> = None;
+    for (token, paths) in &registered {
+        let mut present = false;
+        for path in paths {
+            match gated_fs::stat(passes, path) {
+                Ok(st) if st.is_file() => {
+                    present = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if present {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some(token.clone());
+        }
+    }
+    if let Some(token) = matched {
+        place_marker_with_pass(passes, root, &token)?;
+        return Ok(Some(token));
+    }
+    if !registered.is_empty() {
+        return Ok(None);
+    }
+    let token = new_token();
+    place_marker_with_pass(passes, root, &token)?;
+    Ok(Some(token))
 }
 
 #[cfg(test)]

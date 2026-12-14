@@ -12,10 +12,12 @@
 //! from its few open endpoints. The endpoints that read files also need a Navidrome admin's own
 //! sign-in, never the recovery code ([`plumbing::BrowseUser`]).
 
+pub mod accounts;
 pub mod acoustid;
 pub mod activity;
 pub mod ambient;
 pub mod animated_art;
+pub mod backup;
 pub mod browse;
 pub mod charts;
 pub mod connection_checks;
@@ -29,10 +31,13 @@ pub mod imports;
 pub mod json_body;
 pub mod lastfm;
 pub mod layout;
+pub mod libraries;
 pub mod library_actions;
 pub mod listening;
 pub mod logs;
 pub mod lyrics_admin;
+pub mod migration;
+pub mod own_library;
 pub mod plumbing;
 pub mod prefetch;
 pub mod radio_admin;
@@ -42,6 +47,7 @@ pub mod run_caller;
 pub mod secrets;
 pub mod settings;
 pub mod settings_file;
+pub mod smart_playlists;
 pub mod song_versions;
 pub mod soulseek_sharing;
 pub mod spotiflac;
@@ -64,6 +70,10 @@ pub fn admin_controller_routes() -> RouteSet {
         .route(
             "/api/admin/listenbrainz/validate",
             get(lastfm::validate_listen_brainz_get).post(lastfm::validate_listen_brainz_post),
+        )
+        .route(
+            "/api/admin/listenbrainz/status",
+            get(lastfm::get_listen_brainz_status),
         )
         .route("/api/admin/lastfm/scrobble", get(lastfm::get_last_fm_scrobbling))
         // Listening.
@@ -102,6 +112,7 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/acoustid/link/clear", post(acoustid::clear))
         .route("/api/admin/discover-servers", get(system::discover_servers))
         .route("/api/admin/library-status", get(system::library_status))
+        .route("/api/admin/library-scan", get(system::library_scan))
         .route("/api/admin/browse/auth", post(browse::browse_auth))
         .route("/api/admin/auth/recovery", post(browse::recovery_sign_in))
         .route("/api/admin/browse", get(browse::browse))
@@ -165,6 +176,10 @@ pub fn admin_controller_routes() -> RouteSet {
             "/api/admin/clear-metadata-cache",
             post(system::clear_metadata_cache),
         )
+        .merge(backup::routes())
+        .merge(accounts::routes())
+        .merge(smart_playlists::routes())
+        .merge(migration::routes())
 }
 
 /// Every admin route.
@@ -198,6 +213,8 @@ pub fn library_and_job_routes() -> RouteSet {
         .merge(soulseek_sharing::routes())
         .merge(radio_admin::routes())
         .merge(prefetch::routes())
+        .merge(own_library::routes())
+        .merge(libraries::routes())
 }
 
 /// The activity view behind the progress toasts, and the Afterglow light.
@@ -258,6 +275,22 @@ mod mornye_row_tests;
 mod admin_downloads_tests;
 
 #[cfg(test)]
+#[path = "accounts_tests.rs"]
+mod accounts_tests;
+
+#[cfg(test)]
+#[path = "backup_tests.rs"]
+mod backup_tests;
+
+#[cfg(test)]
+#[path = "own_library_tests.rs"]
+mod own_library_tests;
+
+#[cfg(test)]
+#[path = "libraries_tests.rs"]
+mod libraries_tests;
+
+#[cfg(test)]
 #[path = "admin_covers_tests.rs"]
 mod admin_covers_tests;
 
@@ -268,6 +301,10 @@ mod download_checks_tests;
 #[cfg(test)]
 #[path = "held_downloads_tests.rs"]
 mod held_downloads_tests;
+
+#[cfg(test)]
+#[path = "outside_music_tests.rs"]
+mod outside_music_tests;
 
 #[cfg(test)]
 #[path = "settings_file_tests.rs"]

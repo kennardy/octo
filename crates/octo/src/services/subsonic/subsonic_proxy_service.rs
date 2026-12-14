@@ -9,13 +9,14 @@
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use indexmap::IndexMap;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use octo_subsonic::subsonic_request_parser::{
     self as parser, Parameters, RequestParts, StringValuesCollection, escape_data_string, join_values,
 };
@@ -24,7 +25,8 @@ use serde_json::json;
 use crate::http::error::{AppError, json_status, problem};
 use crate::middleware::family_gate::GateReading;
 use crate::services::http_client_factory::{
-    DEFAULT_TIMEOUT, connect_failure_message, default_client, streaming_client, timeout_message,
+    DEFAULT_TIMEOUT, connect_failure_message, default_client, reqwest_failure_message, streaming_client,
+    timeout_message,
 };
 use crate::services::i_download_service::DirectStreamInfo;
 
@@ -79,7 +81,7 @@ impl RelayError {
         } else if error.is_connect() {
             RelayError::Http(connect_failure_message(&error))
         } else {
-            RelayError::Http(error.to_string())
+            RelayError::Http(reqwest_failure_message(error))
         }
     }
 }
@@ -214,20 +216,14 @@ impl IncomingRequest {
         (captured && !self.body.is_empty()).then_some(&self.body)
     }
 
-    /// The client's form fields, or `None` when the request carries none: the form as read, or
-    /// when that fails the captured body read as a query string, as the request parser falls
-    /// back.
+    /// The client's form fields, or `None` when the request carries none: the form exactly as
+    /// the parameters read it, so a form that failed part way is an empty form here too.
     fn form(&self) -> Option<StringValuesCollection> {
         let content_type = self.content_type();
         if !parser::has_form_content_type(content_type) {
             return None;
         }
-        match parser::read_form(content_type.unwrap_or(""), &self.body) {
-            Ok(form) => Some(form),
-            Err(_) => self
-                .raw_body()
-                .map(|bytes| parser::parse_query_helpers(&String::from_utf8_lossy(bytes))),
-        }
+        Some(parser::form_parameters(content_type.unwrap_or(""), &self.body))
     }
 }
 
@@ -282,7 +278,7 @@ const FORWARD_REQUEST_HEADERS: [&str; 8] = [
 /// correct, which is why it read as a client bug.
 /// Content-Disposition carries a download's file name; without it rest/download saved the song
 /// with no name.
-const FORWARD_RESPONSE_HEADERS: [&str; 10] = [
+const FORWARD_RESPONSE_HEADERS: [&str; 13] = [
     "X-Nd-Authorization",
     "ETag",
     "Last-Modified",
@@ -293,14 +289,20 @@ const FORWARD_RESPONSE_HEADERS: [&str; 10] = [
     "X-Total-Count",
     "Access-Control-Expose-Headers",
     "Content-Disposition",
+    "X-Content-Duration",
+    "X-Octo-Duration-Ms",
+    "X-Octo-Seconds",
 ];
 
-const STREAMING_REQUIRED_HEADERS: [&str; 5] = [
+const STREAMING_REQUIRED_HEADERS: [&str; 8] = [
     "Accept-Ranges",
     "Content-Range",
     "Content-Length",
     "ETag",
     "Last-Modified",
+    "X-Content-Duration",
+    "X-Octo-Duration-Ms",
+    "X-Octo-Seconds",
 ];
 
 /// Tells Navidrome who a call is made for: `X-Forwarded-For` and `X-Real-IP` with the one
@@ -321,6 +323,86 @@ pub fn with_client_address(
         .header("X-Real-IP", client.as_str())
 }
 
+/// In-process OpenSubsonic upstream mounted in `ServerMode::Octo`.
+#[async_trait]
+pub trait LocalUpstream: Send + Sync {
+    async fn handle_rest(
+        &self,
+        endpoint: &str,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Result<RelayResponse, RelayError>;
+
+    async fn handle_dated_image(
+        &self,
+        endpoint: &str,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Result<Option<Bytes>, RelayError>;
+
+    async fn handle_raw(
+        &self,
+        endpoint: &str,
+        method: &Method,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        body: Option<&Bytes>,
+        client_ip: Option<IpAddr>,
+    ) -> Result<RawRelayResult, RelayError>;
+
+    async fn handle_stream(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+        is_head: bool,
+        is_download: bool,
+    ) -> Response;
+
+    async fn handle_transcode_stream(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Response;
+
+    async fn handle_cover_art(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Option<Response>;
+
+    async fn open_audio_stream(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Result<Option<DirectStreamInfo>, RelayError>;
+
+    async fn handle_events(
+        &self,
+        endpoint: &str,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Response;
+
+    /// Navidrome's native API (`auth/login`, `api/*`) answered by Octo's own server as a response
+    /// sent on as it is written; `None` for every other endpoint.
+    async fn handle_native(
+        self: Arc<Self>,
+        endpoint: &str,
+        method: &Method,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        body: Option<&Bytes>,
+        client_ip: Option<IpAddr>,
+    ) -> Option<Response>;
+}
+
 struct ProxyShared {
     client: reqwest::Client,
     stream_client: reqwest::Client,
@@ -328,6 +410,8 @@ struct ProxyShared {
     // the point of use. A captured copy would serve startup values until a restart while the
     // admin UI SHOWED the new value.
     settings: Arc<SettingsStore>,
+    /// In-process library server used when `Server:Mode` is `ServerMode::Octo`.
+    local_upstream: OnceLock<Arc<dyn LocalUpstream>>,
 }
 
 /// Handles proxying requests to the underlying Subsonic server.
@@ -355,10 +439,46 @@ impl SubsonicProxyService {
                 client,
                 stream_client,
                 settings,
+                local_upstream: OnceLock::new(),
             }),
             incoming: None,
             client: None,
         }
+    }
+
+    /// Mounts the in-process `LocalUpstream` used whenever `Server:Mode` is `ServerMode::Octo`.
+    pub fn set_local_upstream(&self, upstream: Arc<dyn LocalUpstream>) {
+        let _ = self.shared.local_upstream.set(upstream);
+    }
+
+    fn local_upstream(&self) -> Option<&Arc<dyn LocalUpstream>> {
+        if self.shared.settings.startup_mode().mode() != ServerMode::Octo {
+            return None;
+        }
+        self.shared.local_upstream.get()
+    }
+
+    fn incoming_headers(&self) -> HeaderMap {
+        self.incoming
+            .as_deref()
+            .map(|r| r.headers.clone())
+            .unwrap_or_default()
+    }
+
+    fn local_pairs<I, K, V>(&self, parameters: I) -> Vec<(String, String)>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let incoming = self.incoming.as_deref();
+        let form = incoming.and_then(IncomingRequest::form);
+        restore_repeated_parameters(
+            parameters,
+            incoming.map(IncomingRequest::query_collection),
+            form.as_ref(),
+            false,
+        )
     }
 
     /// The request-scoped proxy for one client request.
@@ -414,6 +534,12 @@ impl SubsonicProxyService {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        if let Some(local) = self.local_upstream() {
+            let params = self.local_pairs(parameters);
+            let headers = self.incoming_headers();
+            let client_ip = self.client();
+            return run_local_guarded(local.handle_rest(endpoint, &params, &headers, client_ip)).await;
+        }
         let base = self.configured_url()?;
         let query = self.build_query(parameters, false);
         let url = upstream_url(&base, endpoint, &query);
@@ -456,6 +582,12 @@ impl SubsonicProxyService {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        if let Some(local) = self.local_upstream() {
+            let params = self.local_pairs(parameters);
+            let headers = self.incoming_headers();
+            let client_ip = self.client();
+            return run_local_guarded(local.handle_dated_image(endpoint, &params, &headers, client_ip)).await;
+        }
         let base = self.configured_url()?;
         let query = self.build_query(parameters, false);
         let url = upstream_url(&base, endpoint, &query);
@@ -489,6 +621,18 @@ impl SubsonicProxyService {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        if let Some(local) = self.local_upstream() {
+            let incoming = self.incoming.as_deref();
+            let method = incoming.map_or(Method::GET, |r| r.method.clone());
+            let raw_body = incoming.and_then(IncomingRequest::raw_body);
+            let params = self.local_pairs(parameters);
+            let headers = self.incoming_headers();
+            let client_ip = self.client();
+            return run_local_guarded(
+                local.handle_raw(endpoint, &method, &params, &headers, raw_body, client_ip),
+            )
+            .await;
+        }
         let base = self.configured_url()?;
         let incoming = self.incoming.as_deref();
         let method = incoming.map_or(Method::GET, |r| r.method.clone());
@@ -668,6 +812,14 @@ impl SubsonicProxyService {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        if let Some(local) = self.local_upstream() {
+            let params = self.local_pairs(parameters);
+            let headers = self.incoming_headers();
+            let client_ip = self.client();
+            return local
+                .handle_stream(&params, &headers, client_ip, false, false)
+                .await;
+        }
         // Get HTTP context for request/response forwarding
         let Some(incoming) = self.incoming.as_deref() else {
             return json_status(
@@ -780,6 +932,71 @@ impl SubsonicProxyService {
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
     }
 
+    /// Streams a library `rest/download` directly from disk in `ServerMode::Octo`.
+    pub async fn relay_download<I, K, V>(&self, parameters: I) -> Option<Response>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let local = self.local_upstream()?;
+        let params = self.local_pairs(parameters);
+        let headers = self.incoming_headers();
+        let client_ip = self.client();
+        Some(
+            local
+                .handle_stream(&params, &headers, client_ip, false, true)
+                .await,
+        )
+    }
+
+    /// Streams an OpenSubsonic `rest/getTranscodeStream` in `ServerMode::Octo`.
+    pub async fn relay_transcode_stream<I, K, V>(&self, parameters: I) -> Option<Response>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let local = self.local_upstream()?;
+        let params = self.local_pairs(parameters);
+        let headers = self.incoming_headers();
+        let client_ip = self.client();
+        Some(local.handle_transcode_stream(&params, &headers, client_ip).await)
+    }
+
+    /// Serves `HEAD rest/stream` or `HEAD rest/download` directly from disk in `ServerMode::Octo`.
+    pub async fn relay_head<I, K, V>(&self, parameters: I, is_download: bool) -> Option<Response>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let local = self.local_upstream()?;
+        let params = self.local_pairs(parameters);
+        let headers = self.incoming_headers();
+        let client_ip = self.client();
+        Some(
+            local
+                .handle_stream(&params, &headers, client_ip, true, is_download)
+                .await,
+        )
+    }
+
+    /// Serves `rest/getCoverArt` directly from Octo's library with `Last-Modified` and `ETag`
+    /// headers in `ServerMode::Octo`. Returns `None` when not in Octo mode or no artwork exists.
+    pub async fn relay_cover_art<I, K, V>(&self, parameters: I) -> Option<Response>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let local = self.local_upstream()?;
+        let params = self.local_pairs(parameters);
+        let headers = self.incoming_headers();
+        let client_ip = self.client();
+        local.handle_cover_art(&params, &headers, client_ip).await
+    }
+
     /// Relays Navidrome's server-sent events (`api/events`), passing each event on as it
     /// arrives: the stream never ends, so a relay that reads the body first never answers.
     pub async fn relay_events<I, K, V>(&self, endpoint: &str, parameters: I) -> Response
@@ -788,6 +1005,12 @@ impl SubsonicProxyService {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        if let Some(local) = self.local_upstream() {
+            let params = self.local_pairs(parameters);
+            let headers = self.incoming_headers();
+            let client_ip = self.client();
+            return local.handle_events(endpoint, &params, &headers, client_ip).await;
+        }
         match self.open_events(endpoint, parameters).await {
             Ok(response) => response,
             Err(_) => StatusCode::BAD_GATEWAY.into_response(),
@@ -844,6 +1067,12 @@ impl SubsonicProxyService {
         &self,
         parameters: &IndexMap<String, String>,
     ) -> Result<Option<DirectStreamInfo>, RelayError> {
+        if let Some(local) = self.local_upstream() {
+            let params = self.local_pairs(parameters);
+            let headers = self.incoming_headers();
+            let client_ip = self.client();
+            return local.open_audio_stream(&params, &headers, client_ip).await;
+        }
         let Some(base) = self
             .url_setting()
             .filter(|u| !u.trim().is_empty() && is_absolute_uri(u))
@@ -895,6 +1124,17 @@ where
         .into_iter()
         .map(|(k, v)| (k.as_ref().to_string(), v.as_ref().to_string()))
         .collect()
+}
+
+async fn run_local_guarded<T, F>(fut: F) -> Result<T, RelayError>
+where
+    F: std::future::Future<Output = Result<T, RelayError>>,
+{
+    match tokio::time::timeout(DEFAULT_TIMEOUT, std::panic::AssertUnwindSafe(fut).catch_unwind()).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(RelayError::Http("Local library server panicked".to_string())),
+        Err(_) => Err(RelayError::Canceled(timeout_message(DEFAULT_TIMEOUT))),
+    }
 }
 
 /// True when the upstream Content-Length may be Navidrome's estimate of a transcode rather
@@ -1377,6 +1617,9 @@ fn file_result_precondition(headers: &HeaderMap) -> Precondition {
     }
     Precondition::Serve
 }
+
+#[path = "subsonic_native_relay.rs"]
+mod native_relay;
 
 #[cfg(test)]
 #[path = "subsonic_proxy_service_tests.rs"]

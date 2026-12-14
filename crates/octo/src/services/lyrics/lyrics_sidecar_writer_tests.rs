@@ -624,7 +624,13 @@ async fn a_job_dequeued_before_a_move_lands_at_the_new_path() {
     let writer = Arc::new(song.lrclib_writer(|| found("lrclib", Some("[00:01.00]line"), None)));
     let gate = LibraryWriteGate::new();
     writer.set_write_gate(gate.clone());
-    let tidy = gate.begin_job("The library tidy").await.expect("the gate");
+    let tidy = gate
+        .begin_job(
+            crate::services::gate::test_kit::leaked_unlocked(),
+            "The library tidy",
+        )
+        .await
+        .expect("the gate");
     let stopping = CancellationToken::new();
     let worker = tokio::spawn(writer.clone().run(stopping.clone()));
 
@@ -710,13 +716,25 @@ async fn a_retry_follows_a_move_then_its_undo() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(source.calls(), 1, "the first try found no service answering");
     {
-        let _tidy = gate.begin_job("The library tidy").await.expect("the gate");
+        let _tidy = gate
+            .begin_job(
+                crate::services::gate::test_kit::leaked_unlocked(),
+                "The library tidy",
+            )
+            .await
+            .expect("the gate");
         remap.record(&[move_folder(&song, "A", "B")]);
     }
     tokio::time::sleep(delay).await;
     assert_eq!(source.calls(), 2, "the second try found the song where it moved");
     {
-        let _tidy = gate.begin_job("The library tidy").await.expect("the gate");
+        let _tidy = gate
+            .begin_job(
+                crate::services::gate::test_kit::leaked_unlocked(),
+                "The library tidy",
+            )
+            .await
+            .expect("the gate");
         remap.record(&[move_folder(&song, "B", "C"), move_folder(&song, "C", "B")]);
     }
     tokio::time::sleep(delay).await;
@@ -753,7 +771,13 @@ async fn a_retry_the_full_queue_drops_is_counted_and_lets_go() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(busy.calls(), 1);
     // The tidy holds the gate, so the worker waits with the next job and the queue fills.
-    let tidy = gate.begin_job("The library tidy").await.expect("the gate");
+    let tidy = gate
+        .begin_job(
+            crate::services::gate::test_kit::leaked_unlocked(),
+            "The library tidy",
+        )
+        .await
+        .expect("the gate");
     assert!(writer.try_enqueue(job(&song.root.join("next.mp3"))));
     for _ in 0..50 {
         if writer.queued() == 0 {
@@ -813,4 +837,75 @@ fn is_octos_reads_the_first_line() {
     assert!(LyricsSidecarWriter::is_octos(&lrc));
     std::fs::write(&lrc, "[00:01.00]x").expect("written");
     assert!(!LyricsSidecarWriter::is_octos(&lrc));
+}
+
+#[tokio::test]
+async fn replace_with_pass_and_worker_gate_on_closed_music_root() {
+    use crate::services::gate::{
+        GateCancel, ManualProbeSleeper, PointOneOutcome, Target, TargetSet, TestGate,
+    };
+
+    let song = Song::new();
+    let pool = song._dir.path().join("pool");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let audio = song.mp3("Artist - Song.mp3", None);
+
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let gate = TestGate::with_settings(
+        &song.root,
+        &pool,
+        octo_core::settings::AppSettings::default(),
+        Some(Arc::clone(&sleeper)),
+    );
+    let write_gate = LibraryWriteGate::new();
+    write_gate.set_gate_parts(gate.parts());
+
+    let writer = Arc::new(song.lrclib_writer(|| found("lrclib", Some("[00:01.00]line"), None)));
+    writer.set_write_gate(write_gate);
+
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+    let chosen = LyricsResult::new("KuGou", Some("[00:02.00]chosen".into()), None, false);
+    assert!(
+        writer
+            .replace_with_pass(&pass, &audio, &chosen, &none())
+            .await
+            .expect("replaced")
+    );
+    assert_eq!(
+        read(&beside(&audio, "lrc")),
+        format!("{MARK}\n[00:02.00]chosen\n")
+    );
+
+    gate.gate.bump_epoch_for_tests(Target::MusicRoot);
+    let err = writer
+        .replace_with_pass(&pass, &audio, &chosen, &none())
+        .await
+        .expect_err("stale pass refused");
+    assert!(err.is_stale(), "{err:?}");
+
+    // Queued worker parks while MusicRoot is closed and finishes once it reopens.
+    let audio2 = song.mp3("Artist - Parked.mp3", None);
+    gate.checker
+        .set_wait(Target::MusicRoot, "music folder closed", false);
+    let stopping = CancellationToken::new();
+    let worker = tokio::spawn(writer.clone().run(stopping.clone()));
+    assert!(writer.try_enqueue(job(&audio2)));
+
+    let _ = sleeper.wait_next_sleep().await;
+    assert!(!beside(&audio2, "lrc").exists());
+
+    gate.checker.set_pass(Target::MusicRoot);
+    assert!(sleeper.release_one());
+    assert!(appears(&beside(&audio2, "lrc")).await);
+
+    stopping.cancel();
+    worker.await.expect("joined").expect("stopped cleanly");
 }

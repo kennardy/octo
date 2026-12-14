@@ -24,6 +24,7 @@ use octo_subsonic::subsonic_request_parser::{Parameters, RequestParts, read_requ
 
 use super::client_address::ClientAddress;
 use super::family_gate::{GateReading, body_limit, gate_path};
+use super::has_path_prefix;
 use crate::app::AppState;
 use crate::controllers::subsonic::action_helpers::native_username;
 use crate::services::common::StarOnArrival;
@@ -42,11 +43,16 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("scrobble", "answers with no rows"),
     ("importFile", "takes an upload"),
     ("importText", "takes an upload"),
+    ("setCover", "takes a picture upload"),
+    ("setArtistImage", "takes a picture upload"),
+    ("getArtistImage", "answers with a picture"),
+    ("getCoverCandidate", "answers with a picture"),
 ];
 
 /// Paths with no song rows, or a sign-in of their own.
 const LEFT_OUT: &[&str] = &[
     "/admin",
+    "/dashboard",
     "/api/admin",
     "/family",
     "/api/family",
@@ -186,11 +192,10 @@ pub fn covered(path: &str) -> bool {
     })
 }
 
-/// Whether `path` is `prefix` or below it, ignoring case, at a segment boundary.
+/// Whether `path` is `prefix` or below it, ignoring case and repeated slashes, at a segment
+/// boundary.
 fn under(path: &str, prefix: &str) -> bool {
-    path.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_path_prefix(path, prefix)
 }
 
 /// Middleware: the request's serve context, inside the family gate. The parameters are the
@@ -226,12 +231,15 @@ pub async fn serve_context(State(state): State<AppState>, request: Request, next
         family,
         held: state.held_files(),
     };
-    let is_rest = parts.uri.path().starts_with("/rest/");
+    let client = ClientAddress::of(&parts.extensions);
+    // Read as the family gate reads it, so `/rest/%70ing` and `/rest/x/../ping` count too.
+    let rest = rest_endpoint_name(&gate_path(parts.uri.path())).is_some();
     let request = Request::from_parts(parts, body);
     let mut response = SERVE.scope(context.clone(), next.run(request)).await;
+    let caller = context.user.get().cloned();
     // Zero-latency lazy sync for landed instant hearts awaiting Navidrome `rest/star` after a
     // server restart: triggered in the background on the user's next authenticated `/rest/*` call.
-    if is_rest
+    if rest
         && response.status() == StatusCode::OK
         && state.held_stars.has_pending_sync()
         && let Some(credential) = SubsonicCredential::from(&parameters)
@@ -258,6 +266,14 @@ pub async fn serve_context(State(state): State<AppState>, request: Request, next
     response.extensions_mut().insert(context);
     // The lists' `changed` this answer served is on disk before the answer goes out.
     state.list_changed.flush();
+    // Wanted's held "here" questions for this caller settle in the background with this call's
+    // sign-in (one map lookup when there are none).
+    if rest
+        && response.status().is_success()
+        && let Some(caller) = caller
+    {
+        crate::services::manage::wanted_live::settle_after_call(&state, &caller, &parameters, client);
+    }
     response
 }
 

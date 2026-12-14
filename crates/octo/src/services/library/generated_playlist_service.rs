@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use indexmap::IndexMap;
+use octo_core::common::dotnet_random::DotnetRandom;
 use octo_core::common::{SingleFlight, dotnet};
 use octo_core::json::dom::Node;
 use octo_core::last_fm::last_fm_radio_recommendation_service::ARTIST_RADIO_NEIGHBOURS;
@@ -56,6 +57,10 @@ use super::for_you_lists::{CatalogSeed, Entry, NewReleasesBuilder, mint};
 use crate::services::family::{FamilyStore, kid_filter};
 use crate::services::framework::{DotnetDictionary, MemoryCache};
 use crate::services::last_fm::{LastFmService, OperationCanceled};
+use crate::services::radio::library_radio::{
+    IndexRow, LibraryAsk, LibraryIndex, LibraryRadio, MIX_SLOT_WAIT,
+};
+use crate::services::radio::open_music_graph_store::GraphView;
 use crate::services::state_file;
 use crate::services::subsonic::SubsonicProxyService;
 
@@ -77,6 +82,8 @@ const RATED_KEPT: usize = 1000;
 const DRAWS_AT_ONCE: usize = 3;
 /// The kept draws' file, beside the mixes' own.
 const DRAWS_FILE: &str = "mix-draws.json";
+/// Maximum number of listeners whose last Liked Songs snapshot is cached in memory.
+const MAX_LAST_LIKED_USERS: usize = 256;
 
 /// A library song's marks as its listener left them: when it was hearted, and its rating.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,6 +166,11 @@ pub struct Liked {
 /// In tests: where every draw waits once it holds its permit and before it reads Navidrome, how
 /// many draws are past their permit, and the most there were at once.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) struct DrawGate {
     open: tokio::sync::Semaphore,
     arrived: tokio::sync::Notify,
@@ -168,6 +180,11 @@ pub(crate) struct DrawGate {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 impl DrawGate {
     fn new() -> Self {
         DrawGate {
@@ -259,7 +276,7 @@ pub struct GeneratedPlaylistService {
     /// Told each time the kept draws were written.
     draws_saved: OnceLock<DrawsSaved>,
     /// The last read of each listener's hearted songs that succeeded, for Liked Songs.
-    last_liked: Mutex<HashMap<String, Arc<Vec<Node>>>>,
+    last_liked: Mutex<IndexMap<String, Arc<Vec<Node>>>>,
     #[cfg(test)]
     draw_gate: OnceLock<Arc<DrawGate>>,
     /// Each listener's hearts, read from Navidrome at most once a minute.
@@ -281,14 +298,17 @@ pub struct GeneratedPlaylistService {
     listener_songs: Mutex<HashMap<String, Arc<HashSet<String>>>>,
     /// The family, whose kid profiles get clean lists.
     family: Option<Arc<FamilyStore>>,
-    /// Last.fm, for the artists like each artist mix's own. None: artist mixes are the artist's
-    /// own songs.
+    /// Last.fm, for the artists like each artist mix's own.
     last_fm: Option<Arc<LastFmService>>,
     /// Persisted instant hearts (and response builder) merged into Liked Songs and `marks`.
     held_stars: OnceLock<(
         Arc<crate::services::common::HeldStars>,
         Arc<SubsonicResponseBuilder>,
     )>,
+    /// Octo's own radio, which draws each artist mix from the listener's library and names the
+    /// artists like each artist when Last.fm does not. With neither, an artist mix is the
+    /// artist's own songs.
+    library_radio: Option<Arc<LibraryRadio>>,
 }
 
 /// The services New Releases is made with: the catalog walk, and the outside song's JSON.
@@ -322,7 +342,7 @@ impl GeneratedPlaylistService {
             walked: Mutex::new(HashMap::new()),
             late_draw: OnceLock::new(),
             draws_saved: OnceLock::new(),
-            last_liked: Mutex::new(HashMap::new()),
+            last_liked: Mutex::new(IndexMap::new()),
             #[cfg(test)]
             draw_gate: OnceLock::new(),
             marks: MemoryCache::new(256),
@@ -335,6 +355,7 @@ impl GeneratedPlaylistService {
             family: None,
             last_fm: None,
             held_stars: OnceLock::new(),
+            library_radio: None,
         };
         service.load();
         service.load_draws();
@@ -344,6 +365,12 @@ impl GeneratedPlaylistService {
     /// The service with Last.fm, which names the artists like each artist mix's own.
     pub fn with_last_fm(mut self, last_fm: Arc<LastFmService>) -> Self {
         self.last_fm = Some(last_fm);
+        self
+    }
+
+    /// The service with Octo's own radio, which draws the artist mixes.
+    pub fn with_library_radio(mut self, library_radio: Arc<LibraryRadio>) -> Self {
+        self.library_radio = Some(library_radio);
         self
     }
 
@@ -798,6 +825,10 @@ impl GeneratedPlaylistService {
         let countries_on = country_mixes_on(&settings) && self.countries.is_some();
         let years_on = year_mixes_on(&settings);
         let artists_on = artist_mixes_on(&settings);
+        let library_version = self
+            .library_radio
+            .as_ref()
+            .map_or(0, |radio| radio.library_version());
         let library = if settings.any_for_you() || countries_on || years_on || artists_on {
             self.walk_library(auth, cancellation_token).await?
         } else {
@@ -850,9 +881,17 @@ impl GeneratedPlaylistService {
             library => (library, None),
         };
         let artist_mixes = if artists_on {
+            let own_radio = match library.as_deref() {
+                Some(songs) => {
+                    self.own_radio_index(username, songs, auth, library_version, cancellation_token)
+                        .await
+                }
+                None => None,
+            };
             self.build_artist_mixes(
                 username,
                 library.as_deref().zip(artist_index.as_ref()),
+                own_radio,
                 &settings,
                 before.as_ref(),
                 cancellation_token,
@@ -935,12 +974,18 @@ impl GeneratedPlaylistService {
 
     /// The listener's artist mixes for this period, from their walk and its
     /// [`for_you_lists::ArtistIndex`] (None when the walk failed, which keeps the artist mixes
-    /// they had): their most played artists by [`kept_artist_mixes`], each drawn again from
-    /// their own songs and the songs of the artists Last.fm calls like them.
+    /// they had): their most played artists by [`kept_artist_mixes`], each drawn again by Octo's
+    /// own radio over their library (`own_radio`: the artist every fifth song, among the artists
+    /// like them), topped up when short by [`for_you_lists::top_up_artist_mix`] (the artist never
+    /// past a third, never twice in a row) and, when that is still a handful, filled to
+    /// [`for_you_lists::TOP_UP_FEWEST`] with the artist's own songs, none of them rated one star;
+    /// or, when the smart radio links nothing in the library to the artist, from the artist's own
+    /// songs and the songs of the artists like them.
     async fn build_artist_mixes(
         &self,
         username: &str,
         walk: Option<(&[Node], &for_you_lists::ArtistIndex)>,
+        own_radio: Option<(GraphView, Arc<LibraryIndex>)>,
         settings: &GeneratedPlaylistSettings,
         before: Option<&UserMixes>,
         cancellation_token: &CancellationToken,
@@ -960,6 +1005,13 @@ impl GeneratedPlaylistService {
             .collect();
         let now = Utc::now();
         let period = period_index(now, settings.effective_refresh_hours());
+        let track_count = usize::try_from(settings.effective_track_count()).unwrap_or(0);
+        let by_id: HashMap<&str, &Node> = library
+            .iter()
+            .filter_map(|song| str_of(song, "id").map(|id| (id, song)))
+            .collect();
+        let no_exclusions = HashSet::new();
+        let explicit = self.explicit_filter_now(username);
         let mut mixes: IndexMap<String, ArtistMix> = IndexMap::new();
         for key in kept_artist_mixes(&keys, &began, count, now) {
             if cancellation_token.is_cancelled() {
@@ -975,16 +1027,66 @@ impl GeneratedPlaylistService {
             if name.is_empty() {
                 continue;
             }
-            let similar = self.similar_artists(&name).await;
-            let songs = for_you_lists::artist_mix_in(
-                library,
-                index,
-                artist,
-                &similar,
-                usize::try_from(settings.effective_track_count()).unwrap_or(0),
-                settings.effective_max_per_artist(),
-                seed(username, &key, period),
-            );
+            let picks: Vec<(Node, bool)> = own_radio
+                .as_ref()
+                .map(|(graph, radio_index)| {
+                    let ask = LibraryAsk {
+                        seed_song: None,
+                        seed_title: "",
+                        seed_recording_mbid: None,
+                        seed_artist: &name,
+                        count: track_count,
+                        most_per_artist: usize::try_from(settings.effective_max_per_artist()).unwrap_or(1),
+                        explicit,
+                        exclude: &no_exclusions,
+                        now,
+                    };
+                    radio_index.radio(
+                        Some(graph),
+                        &ask,
+                        &mut DotnetRandom::new(seed(username, &key, period)),
+                    )
+                })
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|pick| {
+                    by_id
+                        .get(pick.id.as_str())
+                        .filter(|song| !for_you_lists::one_starred(song))
+                        .map(|song| ((*song).clone(), pick.why.is_graph_link()))
+                })
+                .collect();
+            let linked = picks.iter().any(|(_, linked)| *linked);
+            let drawn: Vec<Node> = picks.into_iter().map(|(song, _)| song).collect();
+            let songs: Vec<Node> = if linked && drawn.len() >= track_count {
+                drawn
+            } else {
+                let similar = self.similar_artists(&name).await;
+                let (most, draw_seed) = (settings.effective_max_per_artist(), seed(username, &key, period));
+                if linked {
+                    let draws = for_you_lists::artist_mix_draws(
+                        library,
+                        index,
+                        artist,
+                        &similar,
+                        track_count,
+                        most,
+                        draw_seed,
+                    );
+                    let topped = for_you_lists::top_up_artist_mix(drawn, &draws, artist, track_count, most);
+                    for_you_lists::fill_short_artist_mix(topped, draws.own, artist)
+                } else {
+                    for_you_lists::artist_mix_in(
+                        library,
+                        index,
+                        artist,
+                        &similar,
+                        track_count,
+                        most,
+                        draw_seed,
+                    )
+                }
+            };
             // An artist whose songs have all left the library has no mix.
             if songs.is_empty() {
                 continue;
@@ -1001,18 +1103,63 @@ impl GeneratedPlaylistService {
         Ok(mixes)
     }
 
-    /// The artists Last.fm calls like `artist`, by name; none without a Last.fm key or when
-    /// Last.fm does not answer. Asked for as many as the artist stations ask for, so the two
-    /// share Last.fm's answer.
+    /// The artists Last.fm calls like `artist`, by name, else the ones Octo's smart radio links
+    /// to it; none when neither knows. Asked for as many as the artist stations ask for, so the
+    /// two share Last.fm's answer.
     async fn similar_artists(&self, artist: &str) -> Vec<String> {
-        let Some(last_fm) = self.last_fm.as_ref().filter(|last_fm| last_fm.has_api_key()) else {
-            return Vec::new();
-        };
-        last_fm
-            .get_similar_artists(artist, ARTIST_RADIO_NEIGHBOURS)
-            .await
-            .map(|similar| similar.into_iter().map(|similar| similar.name).collect())
+        if let Some(last_fm) = self.last_fm.as_ref().filter(|last_fm| last_fm.has_api_key())
+            && let Ok(similar) = last_fm.get_similar_artists(artist, ARTIST_RADIO_NEIGHBOURS).await
+            && !similar.is_empty()
+        {
+            return similar.into_iter().map(|similar| similar.name).collect();
+        }
+        self.library_radio
+            .as_ref()
+            .map(|radio| {
+                radio.similar_artist_names(artist, usize::try_from(ARTIST_RADIO_NEIGHBOURS).unwrap_or(0))
+            })
             .unwrap_or_default()
+    }
+
+    /// The listener's library index for their artist mixes, with the graph it reads: their radio
+    /// index while it is fresh, else one built from this walk (`library`, read with the library
+    /// at `version`) when the walk read the whole library (kept for their radio if it fits
+    /// without dropping another listener's), else the index they have. A library too big for
+    /// this walk gets its radio's own walk started instead, for the next refresh. Waits up to
+    /// [`MIX_SLOT_WAIT`] for another listener's build, and not past `cancellation_token`. None
+    /// without Octo's own radio, while it is off, with no index, or when another graph was
+    /// mounted meanwhile. The index's last use stays as it was: only radio keeps one from going
+    /// idle.
+    async fn own_radio_index(
+        &self,
+        username: &str,
+        library: &[Node],
+        auth: &IndexMap<String, String>,
+        version: u64,
+        cancellation_token: &CancellationToken,
+    ) -> Option<(GraphView, Arc<LibraryIndex>)> {
+        let radio = self.library_radio.as_ref()?;
+        radio.graph()?;
+        let now = Utc::now();
+        let fresh = if radio.stale(username, now) {
+            None
+        } else {
+            radio.index_unused(username, now)
+        };
+        let index = if let Some(index) = fresh {
+            index
+        } else if walk_finished(library) {
+            let rows: Vec<IndexRow> = library.iter().filter_map(IndexRow::of_node).collect();
+            radio
+                .index_rows(username, rows, version, cancellation_token, MIX_SLOT_WAIT)
+                .await
+                .or_else(|| radio.index_unused(username, Utc::now()))?
+        } else {
+            radio.rebuild(username, &self.proxy, auth);
+            radio.index_unused(username, now)?
+        };
+        let graph = radio.graph_of(&index)?;
+        Some((graph, index))
     }
 
     /// An artist mix's songs as stored for this period.
@@ -1269,18 +1416,18 @@ impl GeneratedPlaylistService {
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Vec<Node>> {
         if for_you_lists::is_for_you(&playlist.kind) {
-            return Ok(self.stored_for_you(username, &playlist.kind));
+            return Ok(self.shown(self.stored_for_you(username, &playlist.kind)));
         }
         if playlist.key.starts_with(ARTIST_PREFIX) {
-            return Ok(self.stored_artist_mix(username, &playlist.key));
+            return Ok(self.shown(self.stored_artist_mix(username, &playlist.key)));
         }
         if let Some(kept) = self.kept_draw(username, playlist) {
-            return Ok(kept.songs.as_ref().clone());
+            return Ok(self.shown(kept.songs.as_ref().clone()));
         }
         let draw = self.draw(username, playlist, auth);
         tokio::select! {
             drawn = draw => drawn
-                .map(|songs| songs.as_ref().clone())
+                .map(|songs| self.shown(songs.as_ref().clone()))
                 .map_err(|error| anyhow::anyhow!("{error:#}")),
             () = cancellation_token.cancelled() => Err(OperationCanceled.into()),
         }
@@ -1455,13 +1602,22 @@ impl GeneratedPlaylistService {
     /// None. Never fetches.
     pub fn drawn(&self, username: &str, playlist: &GeneratedPlaylist) -> Option<Vec<Node>> {
         if for_you_lists::is_for_you(&playlist.kind) {
-            return Some(self.stored_for_you(username, &playlist.kind));
+            return Some(self.shown(self.stored_for_you(username, &playlist.kind)));
         }
         if playlist.key.starts_with(ARTIST_PREFIX) {
-            return Some(self.stored_artist_mix(username, &playlist.key));
+            return Some(self.shown(self.stored_artist_mix(username, &playlist.key)));
         }
         self.kept_draw(username, playlist)
-            .map(|drawn| drawn.songs.as_ref().clone())
+            .map(|drawn| self.shown(drawn.songs.as_ref().clone()))
+    }
+
+    fn shown(&self, rows: Vec<Node>) -> Vec<Node> {
+        if self.settings.current().subsonic.outside_music.shows_outside() {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|row| !matches!(row.get("isExternal"), Some(Node::Bool(true))))
+            .collect()
     }
 
     /// The draw kept for `playlist`'s mix, when it is of the playlist's period or a newer one.
@@ -1896,18 +2052,39 @@ impl GeneratedPlaylistService {
         }
         let settings = self.settings.current().generated_playlists.clone();
         let user = user_key(username);
+        let max_liked = settings.effective_liked_songs_max() as usize;
         let read = match self.starred_songs.get(&marks_key(username)) {
             Some(songs) => Some(songs),
             None => self.read_starred(username, auth).await.map(|(_, songs)| songs),
         };
         let songs = match read {
             Some(songs) => {
-                self.last_liked.lock().insert(user, Arc::clone(&songs));
+                let mut songs: Vec<Node> = songs.as_ref().clone();
+                let text =
+                    |song: &Node, key: &str| song.get(key).and_then(Node::as_str).unwrap_or("").to_string();
+                songs.sort_by(|a, b| {
+                    text(b, "starred")
+                        .cmp(&text(a, "starred"))
+                        .then_with(|| text(a, "id").cmp(&text(b, "id")))
+                });
+                songs.truncate(max_liked);
+                let cached = Arc::new(songs.clone());
+                let mut last = self.last_liked.lock();
+                last.shift_remove(&user);
+                last.insert(user, cached);
+                while last.len() > MAX_LAST_LIKED_USERS {
+                    last.shift_remove_index(0);
+                }
                 songs
             }
-            None => self.last_liked.lock().get(&user).cloned()?,
+            None => {
+                let cached = self.last_liked.lock().get(&user).cloned()?;
+                let mut songs: Vec<Node> = cached.as_ref().clone();
+                songs.truncate(max_liked);
+                songs
+            }
         };
-        let mut songs: Vec<Node> = songs.as_ref().clone();
+        let mut songs = songs;
         if let Some((held_stars, responses)) = self.held_stars.get()
             && held_stars.has_any()
         {
@@ -1978,7 +2155,7 @@ impl GeneratedPlaylistService {
                 .then_with(|| text(b, "starred").cmp(&text(a, "starred")))
                 .then_with(|| text(a, "id").cmp(&text(b, "id")))
         });
-        songs.truncate(settings.effective_liked_songs_max() as usize);
+        songs.truncate(max_liked);
         // The list changed when its newest heart was given; now only when no heart says when.
         let newest = songs
             .iter()
@@ -2005,6 +2182,34 @@ impl GeneratedPlaylistService {
     pub fn forget_marks(&self, username: &str) {
         self.marks.forget(&marks_key(username));
         self.starred_songs.forget(&marks_key(username));
+    }
+
+    /// Drops all cached and persisted playlist state for a removed person without affecting anyone else.
+    pub fn forget_person(&self, username: &str) {
+        if dotnet::is_blank(username) {
+            return;
+        }
+        let user = user_key(username);
+        let marks = marks_key(username);
+        self.marks.forget(&marks);
+        self.starred_songs.forget(&marks);
+        self.last_liked.lock().shift_remove(&user);
+        self.rated.lock().remove(&user);
+        self.listener_songs.lock().remove(&user);
+        let prefix = format!("{user}|");
+        self.draws_failed.lock().retain(|key| !key.starts_with(&prefix));
+        {
+            let mut state = self.state.lock();
+            let removed = state.users.shift_remove(&user).is_some();
+            state.last_attempt.remove(&user);
+            if removed {
+                self.save_locked(&state);
+            }
+        }
+        let drew = self.draws_kept.lock().shift_remove(&user).is_some();
+        if drew {
+            self.save_draws();
+        }
     }
 
     /// The listener rated a song through Octo, and Navidrome took it.
@@ -2195,6 +2400,12 @@ pub(crate) async fn walk_library(
         all.len()
     );
     Ok(Some(all))
+}
+
+/// Whether [`walk_library`] read the whole library: it stops short of its last page only when
+/// the library ran out.
+pub(crate) fn walk_finished(songs: &[Node]) -> bool {
+    (songs.len() as i64) < i64::from(MAX_WALK_PAGES) * i64::from(POOL_PAGE)
 }
 
 /// The songs of one Subsonic call, or None when it did not answer: an empty list is a real

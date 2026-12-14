@@ -1,17 +1,24 @@
 //! What the download base's tests share: one test backend whose transfer lands whatever file
 //! the test says, and a builder for the service around it.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use octo_core::models::domain::Song;
-use octo_core::settings::{AppSettings, SettingsStore};
+use octo_core::models::domain::{Album, Song};
+use octo_core::settings::{AppSettings, DownloadSource, SettingsStore};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{BaseDownloadService, DownloadBackend, DownloadCore, DownloadServices, TrackDownload};
+use crate::services::common::MusicFolder;
 use crate::services::common::test_fakes::FakeMetadata;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::local::test_support::FakeLocalLibrary;
@@ -43,6 +50,9 @@ pub(crate) struct TestBackend {
     pub hold: Mutex<Option<TransferHold>>,
     /// While set, every transfer answers that its file waits in the hold path, with this.
     pub answers_held: Mutex<Option<crate::services::common::AcquisitionHeld>>,
+    pub prepared_for: Mutex<Vec<Vec<String>>>,
+    /// A file offered for a song as a Lidarr import: the song's external id and the file's path.
+    pub offered: Mutex<Option<(String, String)>>,
 }
 
 /// One transfer held by the test: it says so on `reached`, then waits for a permit of `go`, or
@@ -127,6 +137,20 @@ impl DownloadBackend for TestBackend {
         }
     }
 
+    async fn prepare_album(
+        &self,
+        _base: &BaseDownloadService,
+        _album: &Album,
+        tracks: &[Song],
+        _source: Option<DownloadSource>,
+        _cancellation_token: &CancellationToken,
+    ) -> Vec<String> {
+        self.prepared_for
+            .lock()
+            .push(tracks.iter().map(|track| track.title.clone()).collect());
+        Vec::new()
+    }
+
     /// An album id the test catalog gives as `test-album:<id>`.
     fn extract_external_id_from_album_id(&self, album_id: &str) -> Option<String> {
         album_id.strip_prefix(TEST_ALBUM).map(str::to_string)
@@ -134,6 +158,14 @@ impl DownloadBackend for TestBackend {
 
     fn listed_album_ids(&self, _external_id: &str, _album: &str) -> Vec<String> {
         self.listed_albums.lock().clone()
+    }
+
+    fn offered_import(&self, external_id: &str) -> Option<String> {
+        self.offered
+            .lock()
+            .as_ref()
+            .filter(|(id, _)| id == external_id)
+            .map(|(_, path)| path.clone())
     }
 
     async fn judge_landed(
@@ -163,6 +195,59 @@ pub(crate) struct Harness {
     pub history: Arc<DownloadHistoryService>,
 }
 
+/// Runs `service.download_song_internal` with a fresh root and point-1 pass for unit tests that
+/// exercise `DownloadOptions` directly.
+pub(crate) async fn run_download_internal(
+    service: &BaseDownloadService,
+    provider: &str,
+    id: &str,
+    options: super::DownloadOptions,
+    cancellation_token: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<String> {
+    let targets = service.targets_for(&options);
+    let cancel = crate::services::gate::GateCancel::none().with_run(cancellation_token.clone());
+    service
+        .gate_parts()
+        .gate
+        .run_root(|mut unlocked| async move {
+            let point_one = match service
+                .gate_parts()
+                .gate
+                .point_one(&mut unlocked, targets, &cancel)
+                .await
+            {
+                crate::services::gate::PointOneOutcome::Pass(pass) => pass,
+                crate::services::gate::PointOneOutcome::Closed(wait) => {
+                    return Err(super::DownloadGateClosed::from_wait(
+                        wait,
+                        format!("ext-{provider}-{id}"),
+                        options.owner.unwrap_or_else(|| service.next_outside_owner()),
+                        false,
+                        None,
+                    )
+                    .into());
+                }
+                crate::services::gate::PointOneOutcome::Cancelled => {
+                    return Err(crate::services::gate::GateCancelled::new().into());
+                }
+                crate::services::gate::PointOneOutcome::TakenBack => {
+                    return Err(crate::services::common::QueueTakenBack.into());
+                }
+            };
+            service
+                .download_song_internal(
+                    &mut unlocked,
+                    point_one,
+                    provider,
+                    id,
+                    options,
+                    cancellation_token,
+                )
+                .await
+        })
+        .await
+}
+
 /// The service over `root`, its music folder, with these settings (auto-detect off) and these
 /// services. A library or catalog left out knows nothing.
 pub(crate) fn build(
@@ -170,18 +255,22 @@ pub(crate) fn build(
     mut settings: AppSettings,
     library: Option<Arc<dyn ILocalLibraryService>>,
     metadata: Option<Arc<dyn IMusicMetadataService>>,
-    services: DownloadServices,
+    mut services: DownloadServices,
 ) -> Harness {
     settings.subsonic.auto_detect_download_path = false;
     let settings = Arc::new(SettingsStore::for_tests(settings));
     settings.set_raw("Library:DownloadPath", Some(&root.to_string_lossy()));
     let history = Arc::new(DownloadHistoryService::new(root.join("history.json")));
     let backend = Arc::new(TestBackend::default());
+    let navidrome_identity = NavidromeIdentityService::new(Arc::clone(&settings), reqwest::Client::new());
+    services
+        .music_folder
+        .get_or_insert_with(|| MusicFolder::with_identity(&settings, navidrome_identity.clone()));
     let core = DownloadCore {
         settings: Arc::clone(&settings),
         local_library: library.unwrap_or_else(|| Arc::new(FakeLocalLibrary::default())),
         metadata: metadata.unwrap_or_else(|| Arc::new(FakeMetadata::default())),
-        navidrome_identity: NavidromeIdentityService::new(Arc::clone(&settings), reqwest::Client::new()),
+        navidrome_identity,
         history: Arc::clone(&history),
         notifications: Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
     };

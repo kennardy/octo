@@ -22,9 +22,10 @@ const NTFY_TOKEN_REFUSED: &str =
     "ntfy refused the access token. Check it, or clear it if your ntfy server needs no sign-in.";
 const DISCORD_REFUSED: &str = "Discord refused the webhook. Copy it again from the channel's settings.";
 
-fn test_app(settings: AppSettings) -> (AppState, App) {
+fn test_app(settings: AppSettings) -> (octo_gate_ticket::Guarded<AppState>, App) {
     let state = AppState::for_tests(settings);
-    (state.clone(), app(state))
+    let app = app((*state).clone());
+    (state, app)
 }
 
 async fn post(app: &App, uri: &str, body: Option<Value>) -> Reply {

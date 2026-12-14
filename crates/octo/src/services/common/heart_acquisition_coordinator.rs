@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -15,6 +17,7 @@ use octo_core::fingerprint::heart_gate::{
 };
 use octo_core::models::domain::Album;
 use octo_core::settings::{DownloadSource, HeartDownloadSource, SettingsStore};
+use octo_gate_ticket::once_channel;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -26,13 +29,22 @@ use super::album_gates::{
 };
 use super::album_heart_store::{AlbumHeart, AlbumHeartStore};
 use super::folder_token::FileState;
-use super::heart_take_back::{HeartBook, HeartRun};
+use super::gate_parked_store::{
+    GateParkedRecord, ParkedRequestRecord, ParkedSettleRecord, RequestWait, SettleOrigin,
+    StoredAcquisitionTarget,
+};
+use super::heart_take_back::{HeartBook, HeartRun, Pair};
 use super::listening_plays::ListeningPlays;
 use super::soulseek_hold_store::{HeldAlbumTrack, HeldLidarrFile, Holder};
+use super::track_acquisition_queue::{
+    AcquisitionOutcome, AcquisitionRequest, Completion, CompletionLevel, QueueGateClosed, QueueTakenBack,
+    ReentryRunner,
+};
 use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
     HeldKind, LosslessMember, SoulseekHoldStore, StarOnArrival,
 };
+use crate::services::common::base_download_service::{PERSON_OWNED, PersonOwned};
 use crate::services::family::{FamilyPool, LibraryScope, LibraryWriteGate, WriteDecision};
 use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
@@ -43,9 +55,15 @@ use crate::services::fingerprint::download_verification_service::{
 };
 use crate::services::fingerprint::imitation_play::{Imitated, ImitationHold, LaneWait};
 use crate::services::fingerprint::music_brainz_client::HeartBusy;
+use crate::services::gate::{
+    self, CheckAbort, CheckAnswer, DeadlineEnd, Exit, GateCancel, GateCancelled, GatedFsError, LoopOutcome,
+    ReadAnswers, RootFileError, RootHandle, RootSend, RootSignal, Target, TargetSet, UNROOTED, Unlocked,
+    gated_fs, is_gate_cancelled, root_channel,
+};
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::trickle_worker::{TrickleCheckLater, WAITING_FOR_ANSWER};
+use crate::services::library::heart_ownership::{AlbumHeartCheck, PersonAlbum};
 use crate::services::library::{HeartOwnership, OwnedCopy};
 use crate::services::lidarr::{ILidarrHeartAcquisitionService, LidarrWaits, NOT_BROUGHT_YET, StillFetched};
 use crate::services::prefetch::heard_samples::STUCK_ROUNDS;
@@ -315,6 +333,48 @@ pub enum HeartTarget {
     Refused(String),
 }
 
+/// Carried by a chain re-entering from a persisted `gate-parked.json` record so its first enqueue
+/// preserves its original arrival order and bypasses the bounded star channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reentry {
+    pub kept: u64,
+}
+
+/// Which durability mechanism owns a chain across restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainRestart {
+    /// Persisted in `gate-parked.json` when parked or waiting at a chain gate wait.
+    GateList,
+    /// Owned by another canonical store (hold records, album hearts, trickle queue, or requests).
+    Own,
+}
+
+/// Key indexing a pending re-entry `HeartRun` registered at startup before its record re-enters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ReentryRunKey {
+    Request {
+        song_key: String,
+        person: String,
+        origin: AcquisitionOrigin,
+    },
+    Settle {
+        song_key: String,
+        person: String,
+        pool_path: String,
+    },
+}
+
+/// Optional callback checking whether a family request is still approved before linking a parked
+/// settle record.
+pub type RequestApprovalCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Outcome of awaiting a request completion on a heart chain.
+pub(super) enum ChainWait {
+    Outcome(AcquisitionOutcome),
+    TakenBack,
+    Cancelled,
+}
+
 /// Whether a gate or a download holding for `waiting_for` files a hold record for `origin`.
 /// Plays never hold, and neither does a family request, whose own state answers the member; an
 /// import waiting for MusicBrainz or Deezer is put back on the trickle instead, to be asked again
@@ -506,6 +566,10 @@ fn made_by_octo(holder: &Holder) -> bool {
     holder.heard.as_ref().is_some_and(|heard| heard.server_made)
 }
 
+/// Maximum unproven verification rounds before automatic rechecks stop until the person plays
+/// the song.
+pub const MAX_UNPROVEN_TRIES: u32 = 3;
+
 /// `known` takes what `filed`'s imitation of a play left, unless a real play is kept for them:
 /// the record Octo made or dropped, the videos tried (with those tried before), whether YouTube
 /// did not answer, the video a first gone answer waits on, and the busy rounds counted for it.
@@ -514,6 +578,7 @@ fn settle_imitation(known: &mut Holder, filed: &Holder) {
         || !filed.imitation_tries.is_empty()
         || filed.imitation_busy
         || filed.imitation_video.is_some()
+        || filed.unproven_tries > 0
         || made_by_octo(known);
     if !imitating
         || known.heard.as_ref().is_some_and(|heard| !heard.server_made)
@@ -530,6 +595,7 @@ fn settle_imitation(known: &mut Holder, filed: &Holder) {
     known.imitation_busy = filed.imitation_busy;
     known.imitation_video = filed.imitation_video.clone();
     known.shim_tries = filed.shim_tries;
+    known.unproven_tries = known.unproven_tries.max(filed.unproven_tries);
 }
 
 /// The key of a track's holds, whatever they wait for.
@@ -601,8 +667,8 @@ pub struct HeartAcquisitionCoordinator {
     // the run that serves that wake says so on the song's row, by what its last pass came to.
     gave_up: Mutex<std::collections::HashMap<String, (String, String)>>,
 
-    // Told each time a hold's run lets go of it, so a recheck that found one going waits for it.
-    run_ended: tokio::sync::Notify,
+    // Pulsed each time a hold's run lets go of it, so a recheck that found one going waits for it.
+    run_ended: RootSend<u64>,
 
     // Held album tracks whose recheck waits for Deezer's next answer.
     deezer_waits: Mutex<HashSet<String>>,
@@ -662,6 +728,21 @@ pub struct HeartAcquisitionCoordinator {
     // The parked hearts whose chain ended because Lidarr's follow still brings the album: the
     // follow's end removes their records.
     lidarr_followed: Mutex<HashSet<u64>>,
+
+    // Live `HeartRun`s registered for pending `gate-parked.json` records until re-entry takes them
+    // over or a take-back removes them.
+    pending_reentry_runs: Mutex<HashMap<ReentryRunKey, HeartRun>>,
+
+    // Guards one-shot startup launch of loaded `gate-parked.json` re-entry tasks.
+    parked_reentry_started: AtomicBool,
+
+    // Optional check for whether a family request is still approved before linking a settle record.
+    request_approval_check: OnceLock<RequestApprovalCheck>,
+
+    // Optional test pause met inside `reenter_request` after `has_request_record` to exercise
+    // unheart racing re-entry.
+    #[cfg(test)]
+    reentry_hold: Mutex<Option<Arc<super::heart_take_back::Pause>>>,
 }
 
 /// Which people's saved album hearts a start runs: owners and the people whose music goes to the
@@ -670,6 +751,29 @@ pub struct HeartAcquisitionCoordinator {
 pub(crate) enum StartPhase {
     Owners,
     Members,
+}
+
+/// What an album chain found before its sources.
+enum AlbumKept {
+    /// Every song is the person's: favorited, nothing downloads.
+    Yours,
+    /// Only the person's own sign-in can say and it has not: nothing downloads, the heart parks.
+    Held,
+    /// The sources run; the songs the person's own sign-in found, when it was asked, are left out
+    /// of the album walk.
+    Fetch(Option<PersonOwned>),
+}
+
+/// What starting a held album heart again did ([`HeartAcquisitionCoordinator::start_held_album`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldStart {
+    /// A chain started, and it takes the answer.
+    Started,
+    /// The heart's chain still runs, or the heart is not parked yet: a later call asks again.
+    NotYet,
+    /// Nothing will take an answer: the heart was taken back, or its person may not have music
+    /// fetched now.
+    Gone,
 }
 
 /// What the saved hearts say of a person's place in a hold of an album.
@@ -716,7 +820,7 @@ struct ChainDropped {
 
 impl Drop for ChainDropped {
     fn drop(&mut self) {
-        if self.ended {
+        if self.ended || self.coordinator.is_shutting_down() {
             return;
         }
         let left = std::mem::take(&mut *self.taken.lock());
@@ -852,7 +956,7 @@ impl HeartAcquisitionCoordinator {
             me: me.clone(),
             resuming: Mutex::new(HashSet::new()),
             again: Mutex::new(HashSet::new()),
-            run_ended: tokio::sync::Notify::new(),
+            run_ended: RootSend::new(0),
             gave_up: Mutex::new(std::collections::HashMap::new()),
             deezer_waits: Mutex::new(HashSet::new()),
             deezer_turn: Mutex::new(None),
@@ -870,6 +974,11 @@ impl HeartAcquisitionCoordinator {
             hearts_started: Mutex::new(HashSet::new()),
             hearts_parked: Mutex::new(HashSet::new()),
             lidarr_followed: Mutex::new(HashSet::new()),
+            pending_reentry_runs: Mutex::new(HashMap::new()),
+            parked_reentry_started: AtomicBool::new(false),
+            request_approval_check: OnceLock::new(),
+            #[cfg(test)]
+            reentry_hold: Mutex::new(None),
         });
         // The tracks a walk of a hearted album holds are filed as held album tracks as each is
         // held, so a walk that never reaches its end leaves none of their files without a record.
@@ -882,6 +991,31 @@ impl HeartAcquisitionCoordinator {
                     }
                 },
             ));
+        }
+        // Register live runs for any pending parked records loaded at startup so take-back sees
+        // them immediately, and install the late-load handler for memory-only recovery.
+        if let Some(store) = coordinator.direct_queue.parked_store() {
+            let pending = store.pending_records();
+            coordinator.register_pending_reentry_runs(&pending);
+            let me = Arc::downgrade(&coordinator);
+            let store_for_cb = Arc::clone(&store);
+            store.set_late_load_handler(Arc::new(move |merged| {
+                let Some(coordinator) = me.upgrade() else {
+                    return;
+                };
+                coordinator.register_pending_reentry_runs(&merged);
+                if let Some(parts) = coordinator.direct_queue.gate_parts()
+                    && tokio::runtime::Handle::try_current().is_ok()
+                {
+                    let runner = coordinator.reentry_runner();
+                    let _ = coordinator.direct_queue.spawn_reentry_for_records(
+                        &parts,
+                        &store_for_cb,
+                        merged,
+                        runner,
+                    );
+                }
+            }));
         }
         coordinator
     }
@@ -917,12 +1051,144 @@ impl HeartAcquisitionCoordinator {
         self.album_hearts.get()
     }
 
+    /// Registers an optional check used when re-entering `SettleOrigin::Request` records to skip
+    /// linking withdrawn or denied family requests.
+    pub fn use_request_approval_check(&self, check: RequestApprovalCheck) {
+        let _ = self.request_approval_check.set(check);
+    }
+
+    /// Registers a live walk run carrying `stop` in the take-back book so unhearting the trigger
+    /// song cancels the album-mode walk.
+    #[allow(dead_code)]
+    pub(crate) fn register_walk_run(
+        &self,
+        provider: &str,
+        external_id: &str,
+        person: &str,
+        stop: CancellationToken,
+    ) -> Option<HeartRun> {
+        self.book.register_walk_run(provider, external_id, person, stop)
+    }
+
+    /// Sets a test pause reached inside `reenter_request` right before taking the pending run.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_reentry_hold(&self, pause: Option<Arc<super::heart_take_back::Pause>>) {
+        *self.reentry_hold.lock() = pause;
+    }
+
+    /// Registers a live [`HeartRun`] in the take-back book for every person named in `records`
+    /// (`Request` and `Settle`), wrapping run ids only after the book lock drops.
+    fn register_pending_reentry_runs(&self, records: &[GateParkedRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let ids: Vec<(ReentryRunKey, u64)> = {
+            let mut book = self.book.lock();
+            let mut registered = Vec::new();
+            for record in records {
+                match record {
+                    GateParkedRecord::Request(req) => {
+                        let person = to_lower_invariant(req.person.trim());
+                        if person.is_empty() || req.external_id.trim().is_empty() {
+                            continue;
+                        }
+                        let song_key = req.song_key();
+                        let run_key = ReentryRunKey::Request {
+                            song_key: song_key.clone(),
+                            person: person.clone(),
+                            origin: req.origin,
+                        };
+                        let id = book.register(&song_key, vec![person]);
+                        registered.push((run_key, id));
+                    }
+                    GateParkedRecord::Settle(settle) => {
+                        let person = to_lower_invariant(settle.person.trim());
+                        if person.is_empty() || settle.external_id.trim().is_empty() {
+                            continue;
+                        }
+                        let song_key = settle.song_key();
+                        let run_key = ReentryRunKey::Settle {
+                            song_key: song_key.clone(),
+                            person: person.clone(),
+                            pool_path: settle.pool_path.clone(),
+                        };
+                        let id = book.register(&song_key, vec![person]);
+                        registered.push((run_key, id));
+                    }
+                    GateParkedRecord::Leftover(_) => {}
+                }
+            }
+            registered
+        };
+        let mut replaced: Vec<HeartRun> = Vec::new();
+        {
+            let mut map = self.pending_reentry_runs.lock();
+            for (run_key, id) in ids {
+                if let Some(old) = map.insert(run_key, self.book.wrap(id)) {
+                    replaced.push(old);
+                }
+            }
+        }
+        // Drop any replaced runs outside both `book` and `pending_reentry_runs` locks.
+        drop(replaced);
+    }
+
+    /// Collects and removes every pending re-entry [`HeartRun`] matching `pair` without dropping
+    /// them (callers drop them after releasing the book lock).
+    pub(super) fn take_pending_reentry_runs_for(&self, pair: &Pair) -> Vec<HeartRun> {
+        let mut map = self.pending_reentry_runs.lock();
+        let matching: Vec<ReentryRunKey> = map
+            .keys()
+            .filter(|key| match key {
+                ReentryRunKey::Request { song_key, person, .. }
+                | ReentryRunKey::Settle { song_key, person, .. } => song_key == &pair.0 && person == &pair.1,
+            })
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(matching.len());
+        for key in matching {
+            if let Some(run) = map.remove(&key) {
+                removed.push(run);
+            }
+        }
+        removed
+    }
+
+    /// Takes the single pending re-entry [`HeartRun`] for `key`, if still present.
+    fn take_pending_reentry_run(&self, key: &ReentryRunKey) -> Option<HeartRun> {
+        self.pending_reentry_runs.lock().remove(key)
+    }
+
+    /// Returns the [`ReentryRunner`] backed by this coordinator.
+    pub(crate) fn reentry_runner(self: &Arc<Self>) -> Arc<dyn ReentryRunner> {
+        Arc::new(CoordinatorReentryRunner {
+            coordinator: Arc::clone(self),
+        })
+    }
+
+    /// Starts per-record re-entry tasks for any pending `gate-parked.json` records (once per
+    /// process; idempotent on later calls).
+    pub(crate) fn start_parked_reentry(self: &Arc<Self>) -> Vec<RootHandle<()>> {
+        if self.parked_reentry_started.swap(true, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        if let Some(store) = self.direct_queue.parked_store() {
+            let pending = store.pending_records();
+            self.register_pending_reentry_runs(&pending);
+        }
+        self.direct_queue.start_loaded_reentry(self.reentry_runner())
+    }
+
     /// Starts the saved album hearts of `phase`, each once in this process: owners and the people
     /// whose music goes to the shared library first, family members once their places are ready.
     /// A heart whose album a hold waits on is left to that hold, which wakes it, and so is one
     /// Lidarr follows; a person who may not have their music fetched now is left to the change
     /// that lets them.
     pub(crate) fn start_album_hearts(self: &Arc<Self>, phase: StartPhase) {
+        if phase == StartPhase::Owners && tokio::runtime::Handle::try_current().is_ok() {
+            let _ = self.start_parked_reentry();
+        }
         let Some(store) = self.hearts().cloned() else {
             return;
         };
@@ -987,6 +1253,57 @@ impl HeartAcquisitionCoordinator {
             store.remove(number);
             self.hearts_parked.lock().remove(&number);
         }
+    }
+
+    /// `user`'s own sign-in answered for their held heart of the album: its chain runs again and
+    /// takes that answer. A parked saved heart starts; an unsaved one (the album that follows
+    /// hearted songs) is hearted again for them. Started only when a chain started; a saved heart
+    /// not parked (its chain still runs) is NotYet, so the settle keeps it held.
+    pub(crate) fn start_held_album(
+        self: &Arc<Self>,
+        user: &str,
+        provider: &str,
+        album_id: &str,
+        saved: bool,
+    ) -> HeldStart {
+        let HeartTarget::Library(target) = self.target_for(user) else {
+            return HeldStart::Gone;
+        };
+        if !saved {
+            self.begin_album(provider, album_id, Some(user));
+            self.queue_album_for(provider, album_id, Some(user), target);
+            return HeldStart::Started;
+        }
+        let Some(store) = self.hearts() else {
+            return HeldStart::Gone;
+        };
+        let hearts = store.of_person_album(user, provider, album_id);
+        if hearts.is_empty() {
+            return HeldStart::Gone;
+        }
+        let parked = hearts
+            .iter()
+            .find(|heart| self.hearts_parked.lock().contains(&heart.number));
+        match parked {
+            Some(heart) if self.start_heart(heart) => HeldStart::Started,
+            _ => HeldStart::NotYet,
+        }
+    }
+
+    /// [`Self::queue_album_for`] for an album Wanted found missing for `user`. Where only the
+    /// person's own sign-in can say, the chain takes that answer and fetches, rather than holding
+    /// the heart for their next call.
+    pub fn queue_missing_album_for(
+        self: &Arc<Self>,
+        provider: &str,
+        album_external_id: &str,
+        user: &str,
+        target: AcquisitionTarget,
+    ) {
+        if let Some(person) = self.extras.owned.as_ref().and_then(|owned| owned.person_albums()) {
+            person.note(user, provider, album_external_id, PersonAlbum::Missing);
+        }
+        self.queue_album_for(provider, album_external_id, Some(user), target);
     }
 
     /// Starts the chain of `heart` unless a hold of its album wakes it later or the person already
@@ -1250,7 +1567,8 @@ impl HeartAcquisitionCoordinator {
         self.queue_heart(provider, external_id, requested_by, target, None);
     }
 
-    /// [`Self::queue_track_for`] for a star's heart, whose chain holds `run` until it ends.
+    /// [`Self::queue_track_for`] for a star's heart, whose chain hands `run` to its request while
+    /// active and reclaims it between sources.
     pub(crate) fn queue_heart(
         self: &Arc<Self>,
         provider: &str,
@@ -1264,16 +1582,20 @@ impl HeartAcquisitionCoordinator {
         let rows = vec![ChainRow::Song(provider.clone(), external_id.clone())];
         // Fire and forget: a chain that stops on an error is left as it stands, and one that
         // panics ends its row ([`Self::chain_died`]).
-        self.spawn_chain(rows, Vec::new(), async move {
-            let _run = run;
+        self.spawn_chain_root(rows, Vec::new(), move |mut unlocked| async move {
             let _ = coordinator
-                .acquire_track_for(
+                .acquire_track_for_unlocked(
+                    &mut unlocked,
                     &provider,
                     &external_id,
                     requested_by.as_deref(),
                     None,
                     &target,
                     AcquisitionOrigin::Heart,
+                    ChainRestart::GateList,
+                    None,
+                    true,
+                    run,
                 )
                 .await;
         });
@@ -1323,10 +1645,9 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// [`Self::queue_play_heard`] from `player` ([`ListeningPlays::player_key`]). The play is a
-    /// new song on that player, which ends the wait of the song it played before. With
-    /// DownloadOnPlayAfterSeconds set, its download waits until it has played that long (half
-    /// the song at most, when its length is known), and is dropped when the player starts
-    /// another song first or scrobbles a skip; its album goes to Lidarr at once, as always.
+    /// new song on that player, which ends the wait of the song it played before (unless
+    /// `octo_beats` is set). With DownloadOnPlayAfterSeconds set, its download waits until it has
+    /// played that long (half the song at most, when its length is known).
     #[allow(clippy::too_many_arguments)] // the play's facts, who played it and what it played
     pub fn queue_play_from(
         self: &Arc<Self>,
@@ -1338,8 +1659,38 @@ impl HeartAcquisitionCoordinator {
         owner: Option<&str>,
         heard: Option<HeardRecord>,
     ) {
+        self.queue_play_from_stream(
+            player,
+            provider,
+            external_id,
+            requested_by,
+            client_id,
+            owner,
+            heard,
+            None,
+            false,
+        );
+    }
+
+    /// [`Self::queue_play_from`] carrying the stream request's `octoPlay` token and `octoBeats`
+    /// marker so players that report playback count real playing time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_play_from_stream(
+        self: &Arc<Self>,
+        player: &str,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        client_id: Option<&str>,
+        owner: Option<&str>,
+        heard: Option<HeardRecord>,
+        octo_play: Option<&str>,
+        octo_beats: bool,
+    ) {
         let song = client_id.unwrap_or(external_id).to_string();
-        self.listening.started(player, &song);
+        if !octo_beats {
+            self.listening.started(player, &song);
+        }
         let settings = self.settings.current().subsonic.clone();
         let lossless = self.extras.frozen_lossless.unwrap_or(false);
         let wait = settings
@@ -1349,6 +1700,13 @@ impl HeartAcquisitionCoordinator {
             self.queue_play_heard(provider, external_id, requested_by, client_id, owner, heard);
             return;
         };
+        if self
+            .family
+            .get()
+            .is_some_and(|family| family.gate.play_target(owner).is_none())
+        {
+            return;
+        }
         let wait = self.listening_wait(external_id, wait);
         self.queue_play_as(
             provider,
@@ -1360,7 +1718,14 @@ impl HeartAcquisitionCoordinator {
             heard.clone(),
             PlayParts::LidarrOnly,
         );
-        let Some(ticket) = self.listening.hold(player, &song, wait) else {
+        if self.play_source().is_none() {
+            return;
+        }
+        let who = owner.unwrap_or("");
+        let Some(ticket) = self
+            .listening
+            .hold_play(player, who, &song, octo_play, heard, wait, octo_beats)
+        else {
             return;
         };
         info!(
@@ -1371,9 +1736,9 @@ impl HeartAcquisitionCoordinator {
         let (provider, external_id, requested_by) = owned3(provider, external_id, requested_by);
         let (client_id, owner) = (client_id.map(str::to_string), owner.map(str::to_string));
         tokio::spawn(async move {
-            if !ticket.listened().await {
+            let Some(heard) = ticket.listened_heard().await else {
                 return;
-            }
+            };
             info!("Download on play: {provider}:{external_id} was listened to; its download starts");
             coordinator.queue_play_as(
                 &provider,
@@ -1727,6 +2092,32 @@ impl HeartAcquisitionCoordinator {
         target: &AcquisitionTarget,
         gate: HeartGate,
     ) {
+        let (provider, external_id) = (provider.to_string(), external_id.to_string());
+        let requested_by = requested_by.map(str::to_string);
+        let target = target.clone();
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.keep_play_heard_unlocked(
+                &mut unlocked,
+                &provider,
+                &external_id,
+                requested_by.as_deref(),
+                &target,
+                gate,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    async fn keep_play_heard_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        target: &AcquisitionTarget,
+        gate: HeartGate,
+    ) {
         let heard_video = gate
             .heard
             .as_ref()
@@ -1735,13 +2126,15 @@ impl HeartAcquisitionCoordinator {
             return;
         }
         match self
-            .keep_heard(
+            .keep_heard_unlocked(
+                unlocked,
                 provider,
                 external_id,
                 requested_by,
                 AcquisitionOrigin::Play,
                 target,
                 &[gate],
+                ChainRestart::Own,
             )
             .await
         {
@@ -1840,36 +2233,59 @@ impl HeartAcquisitionCoordinator {
         let (provider, external_id) = (provider.to_string(), external_id.to_string());
         let (requested_by, target) = (requested_by.map(str::to_string), target.clone());
         let owner = owner.map(str::to_string);
-        tokio::spawn(async move {
-            let _held = held;
-            let Err(reason) = request.completion.wait().await else {
-                return;
-            };
-            debug!("Play download failed for {provider}:{external_id}: {reason}");
-            // Nothing its gate could pass: the play keeps what it played instead.
-            let mine = |gate: &&HeartGate| {
-                !request.completion.ledger().accepted(&gate.user)
-                    && reason.downcast_ref::<AcquisitionHeld>().is_none()
-            };
-            if let (Some(coordinator), Some(gate)) =
-                (coordinator.upgrade(), own_gates.iter().find(mine).cloned())
-            {
-                coordinator
-                    .keep_play_heard(&provider, &external_id, requested_by.as_deref(), &target, gate)
-                    .await;
-            }
-            // A heart that joined owns the row, and may still be trying its next source; a held
-            // song's row keeps the line it waits with.
-            if !request.is_star
-                && !request.heart_joined()
-                && let Some(tracker) = tracker
-                && !tracker.is_held(&provider, &external_id)
-            {
-                // The play's own person misses the song; anyone else's want of it stays open.
-                let person: Vec<String> = owner.into_iter().collect();
-                tracker.fail_wants(&provider, &external_id, &person, Some(&reason.to_string()));
-            }
-        });
+        if let Some(me) = self.me.upgrade() {
+            me.spawn_chain_root(Vec::new(), Vec::new(), move |mut unlocked| async move {
+                let _held = held;
+                let outcome = match coordinator.upgrade() {
+                    Some(coord) => match coord
+                        .wait_completion_unlocked(&mut unlocked, &request.completion, None)
+                        .await
+                    {
+                        ChainWait::Outcome(outcome) => outcome,
+                        ChainWait::TakenBack | ChainWait::Cancelled => return,
+                    },
+                    None => request.completion.wait_unlocked(&mut unlocked).await,
+                };
+                let Err(reason) = outcome else {
+                    return;
+                };
+                if is_gate_cancelled(&reason) || reason.downcast_ref::<QueueGateClosed>().is_some() {
+                    debug!("Play download stopped at folder gate for {provider}:{external_id}: {reason}");
+                    return;
+                }
+                debug!("Play download failed for {provider}:{external_id}: {reason}");
+                // Nothing its gate could pass: the play keeps what it played instead.
+                let mine = |gate: &&HeartGate| {
+                    !request.completion.ledger().accepted(&gate.user)
+                        && reason.downcast_ref::<AcquisitionHeld>().is_none()
+                };
+                if let (Some(coordinator), Some(gate)) =
+                    (coordinator.upgrade(), own_gates.iter().find(mine).cloned())
+                {
+                    coordinator
+                        .keep_play_heard_unlocked(
+                            &mut unlocked,
+                            &provider,
+                            &external_id,
+                            requested_by.as_deref(),
+                            &target,
+                            gate,
+                        )
+                        .await;
+                }
+                // A heart that joined owns the row, and may still be trying its next source; a held
+                // song's row keeps the line it waits with.
+                if !request.is_star
+                    && !request.heart_joined()
+                    && let Some(tracker) = tracker
+                    && !tracker.is_held(&provider, &external_id)
+                {
+                    // The play's own person misses the song; anyone else's want of it stays open.
+                    let person: Vec<String> = owner.into_iter().collect();
+                    tracker.fail_wants(&provider, &external_id, &person, Some(&reason.to_string()));
+                }
+            });
+        }
     }
 
     /// A play during a Soulseek outage waits for it like a heart, but only in memory: a play is a
@@ -2064,12 +2480,11 @@ impl HeartAcquisitionCoordinator {
             AcquisitionTarget::Shared => self.save_heart(requested_by.as_deref(), &provider, &album_id, true),
             AcquisitionTarget::Member(user) => self.save_heart(Some(user), &provider, &album_id, false),
         };
-        self.spawn_chain(
-            rows,
-            Vec::new(),
+        self.spawn_chain_root(rows, Vec::new(), move |mut unlocked| {
             in_heart(heart, async move {
                 coordinator
-                    .acquire_hearts_then_album(
+                    .acquire_hearts_then_album_unlocked(
+                        &mut unlocked,
                         &songs,
                         &provider,
                         &album_id,
@@ -2079,8 +2494,8 @@ impl HeartAcquisitionCoordinator {
                         runs,
                     )
                     .await;
-            }),
-        );
+            })
+        });
     }
 
     /// Saves `user`'s heart of the album before its chain starts; its number. Nothing without
@@ -2133,9 +2548,42 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// [`Self::queue_hearts_then_album_for`], run to its end.
-    #[allow(clippy::too_many_arguments)] // the walk's facts and each song's run
+    #[allow(dead_code, clippy::too_many_arguments)] // the walk's facts and each song's run
     pub(crate) async fn acquire_hearts_then_album(
         &self,
+        songs: &[(String, String)],
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        owner: Option<&str>,
+        target: &AcquisitionTarget,
+        runs: Vec<(String, HeartRun)>,
+    ) {
+        let songs = songs.to_vec();
+        let (provider, album_external_id) = (provider.to_string(), album_external_id.to_string());
+        let requested_by = requested_by.map(str::to_string);
+        let owner = owner.map(str::to_string);
+        let target = target.clone();
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.acquire_hearts_then_album_unlocked(
+                &mut unlocked,
+                &songs,
+                &provider,
+                &album_external_id,
+                requested_by.as_deref(),
+                owner.as_deref(),
+                &target,
+                runs,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_hearts_then_album_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
         songs: &[(String, String)],
         provider: &str,
         album_external_id: &str,
@@ -2152,28 +2600,43 @@ impl HeartAcquisitionCoordinator {
                     .iter()
                     .position(|(song, _)| *song == key)
                     .map(|at| runs.swap_remove(at).1);
+                let (song_provider, external_id) = (song_provider.clone(), external_id.clone());
+                let requested_by = requested_by.map(str::to_string);
+                let target = target.clone();
                 async move {
                     let outcome = self
-                        .acquire_track_outcome(
-                            song_provider,
-                            external_id,
-                            requested_by,
-                            None,
-                            target,
-                            AcquisitionOrigin::Heart,
-                        )
+                        .run_in_root({
+                            let song_provider = song_provider.clone();
+                            let external_id = external_id.clone();
+                            move |me, mut song_unlocked| async move {
+                                me.acquire_track_via_unlocked(
+                                    &mut song_unlocked,
+                                    &song_provider,
+                                    &external_id,
+                                    requested_by.as_deref(),
+                                    None,
+                                    &target,
+                                    AcquisitionOrigin::Heart,
+                                    true,
+                                    ChainRestart::GateList,
+                                    None,
+                                    run,
+                                )
+                                .await
+                            }
+                        })
                         .await;
-                    drop(run);
                     (song_provider, external_id, outcome)
                 }
             })
             .collect();
         let mut landed = Vec::new();
         let mut lidarr = false;
+        let mut cancelled = false;
         for (song_provider, external_id, outcome) in futures::future::join_all(chains).await {
             match outcome {
                 Ok(TrackOutcome::Landed(_) | TrackOutcome::KeptAsHeard(_)) => {
-                    landed.push(key_of(song_provider, external_id))
+                    landed.push(key_of(&song_provider, &external_id))
                 }
                 Ok(TrackOutcome::HandedToLidarr) => lidarr = true,
                 Ok(
@@ -2182,8 +2645,12 @@ impl HeartAcquisitionCoordinator {
                     | TrackOutcome::Held(_)
                     | TrackOutcome::TakenBack,
                 ) => {}
+                Err(e) if is_gate_cancelled(&e) => cancelled = true,
                 Err(e) => warn!("Hearted song {song_provider}:{external_id} failed: {e}"),
             }
+        }
+        if cancelled || self.is_shutting_down() {
+            return;
         }
         if lidarr {
             info!(
@@ -2192,21 +2659,36 @@ impl HeartAcquisitionCoordinator {
             self.end_task_heart();
             return;
         }
-        self.wait_for_landed(&landed, album_external_id).await;
+        let cancel = GateCancel::none();
+        if !self
+            .wait_for_landed_unlocked(unlocked, &landed, album_external_id, &cancel)
+            .await
+        {
+            return;
+        }
 
         info!("Hearted song's album {album_external_id} goes down the album-heart chain");
         self.begin_album(provider, album_external_id, owner);
         match target {
             AcquisitionTarget::Shared => {
                 if let Err(e) = self
-                    .acquire_album(provider, album_external_id, requested_by, None)
+                    .acquire_album_as_unlocked(
+                        unlocked,
+                        provider,
+                        album_external_id,
+                        requested_by,
+                        None,
+                        AcquisitionOrigin::AlbumHeart,
+                    )
                     .await
+                    && !is_gate_cancelled(&e)
                 {
                     warn!("Album {provider}:{album_external_id} of a hearted song failed: {e}");
                 }
             }
             AcquisitionTarget::Member(user) => {
-                self.acquire_album_for_member(
+                self.acquire_album_for_member_unlocked(
+                    unlocked,
                     provider,
                     album_external_id,
                     requested_by,
@@ -2219,30 +2701,110 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
-    /// Waits until none of these rows (songs that landed) is still on its way into the library,
-    /// at most [`LandedSongWait::max_wait`]. The library answers held from before they landed
-    /// are forgotten, so the album walk asks the library again.
-    async fn wait_for_landed(&self, rows: &[String], album_external_id: &str) {
+    /// Waits until none of `rows` (songs that landed) is still running in the tracker, extending
+    /// [`LandedSongWait::max_wait`] by any time `Target::MusicRoot` spends closed and waking via
+    /// [`RootSignal`] when rows end. Returns `false` if canceled or taken back.
+    pub(crate) async fn wait_for_landed_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        rows: &[String],
+        album_external_id: &str,
+        cancel: &GateCancel,
+    ) -> bool {
         if rows.is_empty() {
-            return;
+            return true;
+        }
+        struct UnsubOnDrop<'a> {
+            tracker: &'a AcquisitionTracker,
+            id: u64,
+        }
+        impl Drop for UnsubOnDrop<'_> {
+            fn drop(&mut self) {
+                self.tracker.unsubscribe_ended(self.id);
+            }
         }
         if let Some(tracker) = self.tracker() {
+            let (tx, mut rx) = root_channel(0u64);
+            let tx = Arc::new(tx);
+            let tx_cb = Arc::clone(&tx);
+            let listener_id = tracker.subscribe_ended(Arc::new(move |_| {
+                tx_cb.send_modify(|n| *n = n.wrapping_add(1));
+            }));
+            let _unsub = UnsubOnDrop {
+                tracker,
+                id: listener_id,
+            };
             let wait = *self.landed_wait.lock();
-            let started = tokio::time::Instant::now();
-            while rows.iter().any(|key| tracker.is_running(key)) {
-                if started.elapsed() >= wait.max_wait {
-                    info!(
-                        "The hearted song is not in the library after {} s; album {album_external_id} goes on without waiting longer",
-                        wait.max_wait.as_secs()
-                    );
-                    break;
+            if rows.iter().any(|key| tracker.is_running(key)) {
+                if let Some(parts) = self.direct_queue.gate_parts() {
+                    let deadline = parts.gate.deadline(Target::MusicRoot, wait.max_wait);
+                    loop {
+                        rx.mark_unchanged();
+                        if !rows.iter().any(|key| tracker.is_running(key)) {
+                            break;
+                        }
+                        let (u_deadline, beside) = unlocked.beside();
+                        tokio::select! {
+                            biased;
+                            end = deadline.wait(u_deadline, cancel) => {
+                                match end {
+                                    DeadlineEnd::Expired => {
+                                        info!(
+                                            "The hearted song is not in the library after {} s; album {album_external_id} goes on without waiting longer",
+                                            wait.max_wait.as_secs()
+                                        );
+                                        break;
+                                    }
+                                    DeadlineEnd::Cancelled | DeadlineEnd::TakenBack => return false,
+                                }
+                            }
+                            changed = rx.changed_beside(&beside) => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let until = tokio::time::Instant::now() + wait.max_wait;
+                    loop {
+                        rx.mark_unchanged();
+                        if !rows.iter().any(|key| tracker.is_running(key)) {
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= until {
+                            info!(
+                                "The hearted song is not in the library after {} s; album {album_external_id} goes on without waiting longer",
+                                wait.max_wait.as_secs()
+                            );
+                            break;
+                        }
+                        let (_u, beside) = unlocked.beside();
+                        tokio::select! {
+                            biased;
+                            () = tokio::time::sleep_until(until) => {
+                                if rows.iter().any(|key| tracker.is_running(key)) {
+                                    info!(
+                                        "The hearted song is not in the library after {} s; album {album_external_id} goes on without waiting longer",
+                                        wait.max_wait.as_secs()
+                                    );
+                                }
+                                break;
+                            }
+                            changed = rx.changed_beside(&beside) => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-                tokio::time::sleep(wait.poll).await;
             }
         }
         if let Some(owned) = &self.extras.owned {
             owned.forget();
         }
+        true
     }
 
     /// Every song of an outside album where `user`'s music goes (their own library, or the shared
@@ -2261,6 +2823,21 @@ impl HeartAcquisitionCoordinator {
         let people = (origin == AcquisitionOrigin::AlbumHeart).then_some(user);
         let run = self.album_run(provider, album_external_id, people);
         self.member_album_chain(provider, album_external_id, requested_by, user, star, origin, run)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn acquire_album_for_member_unlocked(
+        &self,
+        _unlocked: &mut Unlocked,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        user: &str,
+        star: bool,
+        origin: AcquisitionOrigin,
+    ) -> Vec<String> {
+        self.acquire_album_for_member(provider, album_external_id, requested_by, user, star, origin)
             .await
     }
 
@@ -2990,16 +3567,20 @@ impl HeartAcquisitionCoordinator {
                 .and_then(|person| runs.iter().position(|(known, _)| *known == person))
                 .map(|at| runs.swap_remove(at).1);
             let rows = vec![ChainRow::Song(held.provider.clone(), held.external_id.clone())];
-            self.spawn_chain(rows, Vec::new(), async move {
-                let _run = run;
+            self.spawn_chain_root(rows, Vec::new(), move |mut unlocked| async move {
                 let chain = coordinator
-                    .acquire_track_for(
+                    .acquire_track_for_unlocked(
+                        &mut unlocked,
                         &held.provider,
                         &held.external_id,
                         user.as_deref(),
                         Some(held.held_since_utc),
                         &target,
                         held.origin(),
+                        ChainRestart::Own,
+                        None,
+                        true,
+                        run,
                     )
                     .await;
                 coordinator.resumed(&held, user.as_deref(), chain);
@@ -3168,6 +3749,9 @@ impl HeartAcquisitionCoordinator {
     /// hold either way; it ends once nobody is left, and its row is no longer held for it.
     fn resumed(&self, held: &HeldAcquisition, user: Option<&str>, chain: anyhow::Result<()>) {
         if let Err(e) = chain {
+            if is_gate_cancelled(&e) {
+                return;
+            }
             warn!("Resumed {} failed: {e}", held.key());
         }
         if let Some(holds) = &self.extras.holds {
@@ -3192,11 +3776,235 @@ impl HeartAcquisitionCoordinator {
         let coordinator = Arc::clone(self);
         let key = key.to_string();
         let claims = vec![key.clone()];
-        self.spawn_chain(
-            Vec::new(),
-            claims,
-            async move { coordinator.run_claimed(&key).await },
-        );
+        self.spawn_chain_root(Vec::new(), claims, move |mut unlocked| async move {
+            coordinator.run_claimed_unlocked(&mut unlocked, &key).await
+        });
+    }
+
+    /// Whether the server's application cancellation token has fired.
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.direct_queue
+            .gate_parts()
+            .is_some_and(|parts| parts.gate.app_token().is_cancelled())
+    }
+
+    /// Subscribes to the take-back signal for `(provider, external_id, requested_by)` when a
+    /// person is named and test stops are enabled.
+    pub(super) fn take_back_signal_for(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+    ) -> Option<RootSignal<bool>> {
+        #[cfg(test)]
+        if !self.book.seams.stops.load(Ordering::SeqCst) {
+            return None;
+        }
+        let person = requested_by.map(str::trim).filter(|p| !p.is_empty())?;
+        self.book.take_back_signal(provider, external_id, person)
+    }
+
+    /// Awaits `completion` holding no gate guard, selecting on application shutdown and (when
+    /// supplied) `taken_back` so a heart chain ends immediately on either.
+    pub(super) async fn wait_completion_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        completion: &Completion,
+        taken_back: Option<RootSignal<bool>>,
+    ) -> ChainWait {
+        if self.is_shutting_down() {
+            return ChainWait::Cancelled;
+        }
+        if let Some(sig) = &taken_back
+            && *sig.borrow()
+        {
+            return ChainWait::TakenBack;
+        }
+        let outcome_sig = completion.outcome_signal();
+        let app_token = self
+            .direct_queue
+            .gate_parts()
+            .map(|parts| parts.gate.app_token().clone());
+        let (_u, beside) = unlocked.beside();
+        let app_fut = async {
+            match &app_token {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let taken_fut = async {
+            match &taken_back {
+                Some(sig) => {
+                    let _ = sig.wait_for_beside(&beside, |v| *v).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = app_fut => ChainWait::Cancelled,
+            () = taken_fut => ChainWait::TakenBack,
+            res = outcome_sig.wait_for_beside(&beside, Option::is_some) => {
+                match res {
+                    Ok(Some(outcome)) => ChainWait::Outcome(outcome),
+                    Ok(None) | Err(_) => ChainWait::Outcome(Err(Arc::new(anyhow::anyhow!(
+                        "the acquisition was abandoned"
+                    )))),
+                }
+            }
+        }
+    }
+
+    /// Removes `path` through `gated_fs` under an outer loop when it lies inside a gated root, or
+    /// through `gate::unrooted` when it lies outside every gated root.
+    pub(super) async fn remove_gated_file(
+        &self,
+        unlocked: &mut Unlocked,
+        path: &Path,
+    ) -> std::io::Result<()> {
+        if let Some(parts) = self.direct_queue.gate_parts()
+            && let Some(target) = parts.gate.root_of(path)
+        {
+            let target_path = path.to_path_buf();
+            return match parts
+                .gate
+                .outer_loop(
+                    unlocked,
+                    TargetSet::single(target),
+                    &GateCancel::none(),
+                    &mut (),
+                    |_locks, passes, ()| {
+                        let p = target_path.clone();
+                        Box::pin(async move {
+                            match gated_fs::remove_file(passes, &p) {
+                                Ok(()) => Ok(()),
+                                Err(err) => Err(Exit::from(err)),
+                            }
+                        })
+                    },
+                )
+                .await
+            {
+                LoopOutcome::Done(()) => Ok(()),
+                LoopOutcome::JudgedError(err) => Err(std::io::Error::other(err.to_string())),
+                LoopOutcome::GateClosed(wait) => Err(std::io::Error::other(wait.line)),
+                LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "canceled"))
+                }
+            };
+        }
+        let _allow = UNROOTED.allow(path);
+        match gate::unrooted(path, |p| std::fs::remove_file(p)).await {
+            Ok(()) => Ok(()),
+            Err(err) => Err(std::io::Error::other(err.to_string())),
+        }
+    }
+
+    /// Runs `work` on a freshly minted root task (`RootSpawner::spawn_top`) when gate parts are
+    /// attached, aborting the spawned root if the caller's future is dropped before completion.
+    pub(super) async fn run_in_root<F, Fut, T>(&self, work: F) -> T
+    where
+        F: FnOnce(Arc<Self>, Unlocked) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let me = self
+            .me
+            .upgrade()
+            .expect("HeartAcquisitionCoordinator alive while method executes");
+        if let Some(parts) = self.direct_queue.gate_parts() {
+            struct AbortOnDrop<R>(Option<RootHandle<R>>);
+            impl<R> Drop for AbortOnDrop<R> {
+                fn drop(&mut self) {
+                    if let Some(handle) = self.0.take() {
+                        handle.abort();
+                    }
+                }
+            }
+            let (tx, rx) = once_channel::<std::thread::Result<T>>();
+            let handle = parts.spawner.spawn_top(move |unlocked| async move {
+                let res = AssertUnwindSafe(work(me, unlocked)).catch_unwind().await;
+                let _ = tx.send(res);
+            });
+            let mut guard = AbortOnDrop(Some(handle));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "top-level trait-boundary wrapper awaiting its own spawned root task; callers hold no gated guard"
+            )]
+            let res = rx.wait_raw().await.expect("root task completed");
+            guard.0 = None;
+            match res {
+                Ok(value) => value,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        } else {
+            #[cfg(test)]
+            {
+                let unlocked = crate::services::gate::test_kit::TestGate::mint_unlocked_with(
+                    crate::services::gate::Locks::new(),
+                );
+                work(me, unlocked).await
+            }
+            #[cfg(not(test))]
+            {
+                unreachable!("production TrackAcquisitionQueue always carries GateParts")
+            }
+        }
+    }
+
+    /// Runs `work`, a heart chain's task, on a root task carrying its own [`Unlocked`] capability
+    /// with panic protection and row cleanup ([`Self::chain_died`]).
+    pub(crate) fn spawn_chain_root<F, Fut>(
+        self: &Arc<Self>,
+        rows: Vec<ChainRow>,
+        claims: Vec<String>,
+        work: F,
+    ) where
+        F: FnOnce(Unlocked) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
+        let coordinator = Arc::clone(self);
+        let taken: ChainClaims = Arc::new(Mutex::new(
+            claims
+                .into_iter()
+                .map(|key| {
+                    let row = self.claim_row(&key);
+                    (key, row)
+                })
+                .collect(),
+        ));
+        let run_body = move |unlocked: Unlocked| async move {
+            let mut dropped = ChainDropped {
+                coordinator: Arc::clone(&coordinator),
+                rows,
+                taken: taken.clone(),
+                ended: false,
+            };
+            let work = CHAIN_CLAIMS.scope(taken.clone(), work(unlocked));
+            if AssertUnwindSafe(work).catch_unwind().await.is_err() {
+                dropped.ended = true;
+                let left = std::mem::take(&mut *taken.lock());
+                coordinator.chain_died(std::mem::take(&mut dropped.rows), left);
+            }
+            dropped.ended = true;
+        };
+        if let Some(parts) = self.direct_queue.gate_parts() {
+            let _ = parts.spawner.spawn_top(run_body);
+        } else {
+            #[cfg(test)]
+            {
+                let unlocked = crate::services::gate::test_kit::TestGate::mint_unlocked_with(
+                    crate::services::gate::Locks::new(),
+                );
+                tokio::spawn(run_body(unlocked));
+            }
+            #[cfg(not(test))]
+            {
+                warn!("Cannot spawn heart chain without GateParts on TrackAcquisitionQueue");
+            }
+        }
     }
 
     /// Runs `work`, a heart chain's task, on a task of its own with a panic in it caught and
@@ -3211,51 +4019,32 @@ impl HeartAcquisitionCoordinator {
         claims: Vec<String>,
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        let coordinator = Arc::clone(self);
-        let taken: ChainClaims = Arc::new(Mutex::new(
-            claims
-                .into_iter()
-                .map(|key| {
-                    let row = self.claim_row(&key);
-                    (key, row)
-                })
-                .collect(),
-        ));
-        tokio::spawn(async move {
-            // A task dropped before it ends (its handle aborted, the runtime gone) ends its rows as
-            // a panic does.
-            let mut dropped = ChainDropped {
-                coordinator: Arc::clone(&coordinator),
-                rows,
-                taken: taken.clone(),
-                ended: false,
-            };
-            let work = CHAIN_CLAIMS.scope(taken.clone(), work);
-            if AssertUnwindSafe(work).catch_unwind().await.is_err() {
-                dropped.ended = true;
-                let left = std::mem::take(&mut *taken.lock());
-                coordinator.chain_died(std::mem::take(&mut dropped.rows), left);
-            }
-            dropped.ended = true;
-        });
+        self.spawn_chain_root(rows, claims, move |_unlocked| work);
     }
 
     /// A heart chain's task panicked: the error is logged, each run claim it holds is let go (and
-    /// a run owed to it dropped) with what waits for that run's end told, and each row, its own and its claims', ends as a chain that
-    /// stopped leaves it: held again for a hold of the song that is left, else failed with
-    /// [`SONG_ERROR_LINE`]; a hearted album's as [`Self::album_chain_died`] says.
+    /// a run owed to it dropped) with what waits for that run's end told, and each row, its own
+    /// and its claims', ends as a chain that stopped leaves it: held again for a hold of the song
+    /// that is left, else failed with [`SONG_ERROR_LINE`]; a hearted album's as
+    /// [`Self::album_chain_died`] says. Silent while the application token is canceled.
     fn chain_died(&self, mut rows: Vec<ChainRow>, claims: Vec<(String, Option<ChainRow>)>) {
+        let shutting_down = self.is_shutting_down();
         for (key, row) in claims {
             self.again.lock().remove(&key);
             self.release_run(&key);
             self.deezer_turn_ended(&key);
-            self.tell_gave_up(&key);
+            if !shutting_down {
+                self.tell_gave_up(&key);
+            }
             self.shim_run_ended(&key);
             if let Some(row) = row
                 && !rows.contains(&row)
             {
                 rows.push(row);
             }
+        }
+        if shutting_down {
+            return;
         }
         error!("A heart chain panicked; ending its rows {rows:?}");
         for row in rows {
@@ -3490,20 +4279,28 @@ impl HeartAcquisitionCoordinator {
     /// [`Self::resume_held`] run to its end here; when it already runs, that run runs once more
     /// and this waits until it has.
     pub(crate) async fn recheck_held(&self, key: &str) {
+        let key = key.to_string();
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.recheck_held_unlocked(&mut unlocked, &key).await;
+        })
+        .await;
+    }
+
+    pub(crate) async fn recheck_held_unlocked(&self, unlocked: &mut Unlocked, key: &str) {
         if !self.claim_run(key) {
-            self.run_over(key).await;
+            self.run_over_unlocked(unlocked, key).await;
             return;
         }
         self.note_claim(key);
         info!("Checking held {key} again");
-        self.run_claimed(key).await;
+        self.run_claimed_unlocked(unlocked, key).await;
     }
 
     /// Waits until the held acquisition `key` neither runs nor has a run owed to it.
-    async fn run_over(&self, key: &str) {
+    async fn run_over_unlocked(&self, unlocked: &mut Unlocked, key: &str) {
+        let mut ended = self.run_ended.subscribe();
         loop {
-            let mut ended = std::pin::pin!(self.run_ended.notified());
-            ended.as_mut().enable();
+            ended.mark_unchanged();
             let going = {
                 let again = self.again.lock();
                 again.contains(key) || self.resuming.lock().contains(key)
@@ -3511,7 +4308,9 @@ impl HeartAcquisitionCoordinator {
             if !going {
                 return;
             }
-            ended.await;
+            if ended.changed(unlocked).await.is_err() {
+                return;
+            }
         }
     }
 
@@ -3528,9 +4327,13 @@ impl HeartAcquisitionCoordinator {
             // Nothing waits under the key: no wake of it is left to answer, no turn at Deezer is
             // left to it, and no give-up line is owed to it.
             if self.again.lock().remove(key) {
-                self.run_ended.notify_waiters();
+                self.run_ended.send_modify(|n| *n = n.wrapping_add(1));
             }
             self.deezer_turn_ended(key);
+            self.shim_run_ended(key);
+            if let Some(heard) = &self.extras.heard {
+                heard.imitation_run_ended(key);
+            }
             self.gave_up.lock().remove(key);
             return false;
         }
@@ -3547,7 +4350,7 @@ impl HeartAcquisitionCoordinator {
     fn release_run(&self, key: &str) {
         let _ = CHAIN_CLAIMS.try_with(|taken| taken.lock().retain(|(known, _)| known != key));
         self.resuming.lock().remove(key);
-        self.run_ended.notify_waiters();
+        self.run_ended.send_modify(|n| *n = n.wrapping_add(1));
         if let Some(heard) = &self.extras.heard {
             heard.imitation_run_ended(key);
         }
@@ -3679,7 +4482,18 @@ impl HeartAcquisitionCoordinator {
 
     /// Runs the claimed hold `key`, its saved keeps after each run, and again while wakes came
     /// during a run; the claim ends with the last run.
-    async fn run_claimed(&self, key: &str) {
+    #[cfg(test)]
+    pub(super) async fn run_claimed(&self, key: &str) {
+        let key = key.to_string();
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.run_claimed_unlocked(&mut unlocked, &key).await;
+        })
+        .await;
+    }
+
+    /// Runs the claimed hold `key`, its saved keeps after each run, and again while wakes came
+    /// during a run; the claim ends with the last run.
+    async fn run_claimed_unlocked(&self, unlocked: &mut Unlocked, key: &str) {
         loop {
             let (record, _run) = self.read_held_run(key);
             let Some(record) = record else {
@@ -3693,10 +4507,11 @@ impl HeartAcquisitionCoordinator {
             // This run serves every wake that came before it.
             self.again.lock().remove(key);
             self.checked_again(&record);
-            self.run_held(&record).await;
+            self.run_held_unlocked(unlocked, &record).await;
             self.release_run(key);
             self.shim_run_ended(key);
-            self.keeps_after(key, &record.keep_requested).await;
+            self.keeps_after_unlocked(unlocked, key, &record.keep_requested)
+                .await;
             if !self.run_again(key) {
                 return;
             }
@@ -3744,7 +4559,8 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// The holds a heart's proof may check again: every hold a person waits on ("not yet
-    /// proven" hearts and held album tracks), each with since when it waits.
+    /// proven" hearts and held album tracks) that is not currently waiting on `ImitationWake` and
+    /// has not exhausted its automatic verification retries, each with since when it waits.
     pub fn rechecked_holds(&self) -> Vec<(String, DateTime<Utc>)> {
         self.extras
             .holds
@@ -3753,7 +4569,7 @@ impl HeartAcquisitionCoordinator {
                 holds
                     .snapshot()
                     .into_iter()
-                    .filter(waits_for_a_person)
+                    .filter(auto_recheckable_hold)
                     .map(|record| (record.key(), record.held_since_utc))
                     .collect()
             })
@@ -4175,6 +4991,7 @@ impl HeartAcquisitionCoordinator {
                     holder.imitation_busy = false;
                     holder.imitation_video = None;
                     holder.shim_video = None;
+                    holder.unproven_tries = 0;
                 }
             });
             if let (Some(updated), Some(heard)) = (&updated, &self.extras.heard) {
@@ -4279,7 +5096,7 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
-    async fn run_held(&self, record: &HeldAcquisition) {
+    async fn run_held_unlocked(&self, unlocked: &mut Unlocked, record: &HeldAcquisition) {
         // A held record runs only when every one of its held files can be told: one whose folder cannot be read
         // (a share not mounted yet, a dead mount) parks the acquisition until it can, and nothing runs or ends.
         if let Some(holds) = self.extras.holds.as_ref()
@@ -4293,7 +5110,7 @@ impl HeartAcquisitionCoordinator {
             return;
         }
         // The keeps its people asked for are carried out first; whoever else waits runs as before.
-        let Some(record) = self.keeps_first(record).await else {
+        let Some(record) = self.keeps_first_unlocked(unlocked, record).await else {
             return;
         };
         // Its files judged again after the keeps: none may be left that cannot be told, and
@@ -4346,7 +5163,7 @@ impl HeartAcquisitionCoordinator {
         // A hearted album's held track is checked again by its own held files, nothing fetched. One
         // held before any file was fetched runs its chain, each holder by the heart that keeps them.
         if record.album_track.is_some() && record.kind == HeldKind::Track && !record.held_files.is_empty() {
-            self.recheck_album_track(record).await;
+            self.recheck_album_track_unlocked(unlocked, record).await;
             return;
         }
         // The row leaves the line it waited with now: the whole chain runs again.
@@ -4455,28 +5272,42 @@ impl HeartAcquisitionCoordinator {
                         let HeartTarget::Library(target) = self.target_for(&user) else {
                             return (user, None, Vec::new());
                         };
-                        let mut filed = Vec::new();
-                        let chain = self.track_chain(
-                            &record.provider,
-                            &record.external_id,
-                            Some(&user),
-                            None,
-                            &target,
-                            route_origin(holder, record),
-                            vec![holder.clone()],
-                            true,
-                            held,
-                            &mut filed,
-                            false,
-                        );
+                        let provider = record.provider.clone();
+                        let external_id = record.external_id.clone();
+                        let origin = route_origin(holder, record);
+                        let holder = holder.clone();
+                        let user_for_root = user.clone();
+                        let chain = self.run_in_root(move |me, mut holder_unlocked| async move {
+                            let mut filed = Vec::new();
+                            let outcome = me
+                                .track_chain_unlocked(
+                                    &mut holder_unlocked,
+                                    &provider,
+                                    &external_id,
+                                    Some(&user_for_root),
+                                    None,
+                                    &target,
+                                    origin,
+                                    vec![holder],
+                                    true,
+                                    held,
+                                    &mut filed,
+                                    false,
+                                    ChainRestart::Own,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            (outcome, filed)
+                        });
                         // One holder's chain that panics ends nobody else's: it is logged, the
                         // holder keeps their place, and the others run to their ends.
                         let ended = AssertUnwindSafe(chain).catch_unwind().await;
                         match ended {
-                            Ok(ended) => (user, Some(ended), filed),
+                            Ok((ended, filed)) => (user, Some(ended), filed),
                             Err(_) => {
                                 error!("A held chain of {} panicked for {user}", record.key());
-                                (user, None, filed)
+                                (user, None, Vec::new())
                             }
                         }
                     }
@@ -4515,7 +5346,8 @@ impl HeartAcquisitionCoordinator {
                     .first()
                     .map_or(origin, |holder| route_origin(holder, record));
                 let ended = self
-                    .track_chain(
+                    .track_chain_unlocked(
+                        unlocked,
                         &record.provider,
                         &record.external_id,
                         requested_by.as_deref(),
@@ -4527,6 +5359,9 @@ impl HeartAcquisitionCoordinator {
                         HeldFiles::of(record.held_files.clone(), record.lidarr_files.clone()),
                         &mut filed,
                         false,
+                        ChainRestart::Own,
+                        None,
+                        None,
                     )
                     .await;
                 match ended {
@@ -4669,7 +5504,7 @@ impl HeartAcquisitionCoordinator {
     /// played) is deleted; anything else stays held as it is. Once a file an album heart accepts
     /// lands, or no file is left, the album's hearts are done with the track, and anyone still in
     /// it by their heart of the song goes on with the song's own hold.
-    async fn recheck_album_track(&self, record: &HeldAcquisition) {
+    async fn recheck_album_track_unlocked(&self, unlocked: &mut Unlocked, record: &HeldAcquisition) {
         let (Some(holds), Some(track)) = (self.extras.holds.clone(), record.album_track.clone()) else {
             return;
         };
@@ -4874,7 +5709,8 @@ impl HeartAcquisitionCoordinator {
                 {
                     // The landing waits in the queue, which never keeps a heard-copy place.
                     builder.pause_rounds(&acquisition);
-                    self.land_album_track(record, &verdicts, &file).await;
+                    self.land_album_track_unlocked(unlocked, record, &verdicts, &file)
+                        .await;
                     return;
                 }
                 if !verdicts.is_empty()
@@ -4892,7 +5728,7 @@ impl HeartAcquisitionCoordinator {
                     match still.first().map(|judged| judged.state) {
                         Some(FileState::Present) => {
                             info!("The held file {file} of {key} is not its track's recording; deleted");
-                            let _ = std::fs::remove_file(&file);
+                            let _ = self.remove_gated_file(unlocked, Path::new(&file)).await;
                             refused_any = true;
                             files.retain(|kept| kept != &file);
                             holds.update(&key, |kept| kept.held_files.retain(|held| held != &file));
@@ -4927,8 +5763,9 @@ impl HeartAcquisitionCoordinator {
     /// file one of them accepts lands; a song heart that accepted it has it; everyone else in it
     /// waits on as before. A person whose music may not be fetched now is not among those it
     /// lands for, and keeps their place.
-    async fn land_album_track(
+    async fn land_album_track_unlocked(
         &self,
+        unlocked: &mut Unlocked,
         record: &HeldAcquisition,
         verdicts: &[(HeartGate, GateVerdict)],
         file: &str,
@@ -4970,7 +5807,11 @@ impl HeartAcquisitionCoordinator {
             false,
             None,
         );
-        match completion.wait().await {
+        let outcome = match self.wait_completion_unlocked(unlocked, &completion, None).await {
+            ChainWait::Outcome(outcome) => outcome,
+            ChainWait::TakenBack | ChainWait::Cancelled => return,
+        };
+        match outcome {
             Ok(path) => {
                 info!("Held {} is proven; it lands at {path}", record.key());
                 for (_, target) in accepting.iter().skip(1) {
@@ -5004,6 +5845,9 @@ impl HeartAcquisitionCoordinator {
                     .any(|(gate, _)| gate.origin == AcquisitionOrigin::AlbumHeart);
                 let gone = self.gone_files(record).await;
                 self.album_track_over(record, &landed_for, album_done, None, &gone);
+            }
+            Err(failure) if is_gate_cancelled(&failure) => {
+                debug!("Held {} stopped on shutdown: {failure}", record.key());
             }
             Err(failure) if failure.downcast_ref::<AcquisitionHeld>().is_some() => {
                 if failure
@@ -5613,6 +6457,7 @@ impl HeartAcquisitionCoordinator {
             held_since_utc,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Heart,
+            None,
         )
         .await
     }
@@ -5630,9 +6475,11 @@ impl HeartAcquisitionCoordinator {
         })
     }
 
-    /// [`Self::acquire_track`] into one library, run for `origin`. An import whose identity
-    /// MusicBrainz could not answer comes back as [`TrickleCheckLater`], so the trickle puts it
-    /// back and starts it again on its next turn.
+    /// [`Self::acquire_track`] into one library, run for `origin`. When `reentry` is `Some`, the
+    /// chain's first enqueue uses `enqueue_reentered` with its kept arrival number; later enqueues
+    /// use plain enqueue. An import whose identity MusicBrainz could not answer comes back as
+    /// [`TrickleCheckLater`], so the trickle puts it back and starts it again on its next turn.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn acquire_track_for(
         &self,
         provider: &str,
@@ -5641,15 +6488,75 @@ impl HeartAcquisitionCoordinator {
         held_since_utc: Option<DateTime<Utc>>,
         target: &AcquisitionTarget,
         origin: AcquisitionOrigin,
+        reentry: Option<Reentry>,
+    ) -> anyhow::Result<()> {
+        let restart = if reentry.is_some() || origin == AcquisitionOrigin::Heart {
+            ChainRestart::GateList
+        } else {
+            ChainRestart::Own
+        };
+        let run = (origin == AcquisitionOrigin::Heart)
+            .then(|| self.book_run(provider, external_id, requested_by))
+            .flatten();
+        let (provider, external_id) = (provider.to_string(), external_id.to_string());
+        let requested_by = requested_by.map(str::to_string);
+        let target = target.clone();
+        self.run_in_root(move |me, mut unlocked| async move {
+            let res = me
+                .acquire_track_for_unlocked(
+                    &mut unlocked,
+                    &provider,
+                    &external_id,
+                    requested_by.as_deref(),
+                    held_since_utc,
+                    &target,
+                    origin,
+                    restart,
+                    reentry,
+                    true,
+                    run,
+                )
+                .await;
+            match res {
+                Err(e)
+                    if restart == ChainRestart::GateList && crate::services::gate::is_gate_cancelled(&e) =>
+                {
+                    Ok(())
+                }
+                other => other,
+            }
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn acquire_track_for_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        target: &AcquisitionTarget,
+        origin: AcquisitionOrigin,
+        restart: ChainRestart,
+        reentry: Option<Reentry>,
+        lidarr: bool,
+        run: Option<HeartRun>,
     ) -> anyhow::Result<()> {
         let outcome = self
-            .acquire_track_outcome(
+            .acquire_track_via_unlocked(
+                unlocked,
                 provider,
                 external_id,
                 requested_by,
                 held_since_utc,
                 target,
                 origin,
+                lidarr,
+                restart,
+                reentry,
+                run,
             )
             .await?;
         if origin == AcquisitionOrigin::Import
@@ -5681,15 +6588,30 @@ impl HeartAcquisitionCoordinator {
         target: &AcquisitionTarget,
         origin: AcquisitionOrigin,
     ) -> anyhow::Result<TrackOutcome> {
-        self.acquire_track_via(
-            provider,
-            external_id,
-            requested_by,
-            held_since_utc,
-            target,
-            origin,
-            true,
-        )
+        let restart = if origin == AcquisitionOrigin::Heart {
+            ChainRestart::GateList
+        } else {
+            ChainRestart::Own
+        };
+        let (provider, external_id) = (provider.to_string(), external_id.to_string());
+        let requested_by = requested_by.map(str::to_string);
+        let target = target.clone();
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.acquire_track_via_unlocked(
+                &mut unlocked,
+                &provider,
+                &external_id,
+                requested_by.as_deref(),
+                held_since_utc,
+                &target,
+                origin,
+                true,
+                restart,
+                None,
+                None,
+            )
+            .await
+        })
         .await
     }
 
@@ -5705,7 +6627,38 @@ impl HeartAcquisitionCoordinator {
         target: &AcquisitionTarget,
         origin: AcquisitionOrigin,
     ) -> anyhow::Result<TrackOutcome> {
-        self.acquire_track_via(
+        let (provider, external_id) = (provider.to_string(), external_id.to_string());
+        let requested_by = requested_by.map(str::to_string);
+        let target = target.clone();
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.acquire_track_waiting_unlocked(
+                &mut unlocked,
+                &provider,
+                &external_id,
+                requested_by.as_deref(),
+                held_since_utc,
+                &target,
+                origin,
+            )
+            .await
+        })
+        .await
+    }
+
+    /// [`Self::acquire_track_waiting`] running inline on an existing root's `&mut Unlocked`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn acquire_track_waiting_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        target: &AcquisitionTarget,
+        origin: AcquisitionOrigin,
+    ) -> anyhow::Result<TrackOutcome> {
+        self.acquire_track_via_unlocked(
+            unlocked,
             provider,
             external_id,
             requested_by,
@@ -5713,13 +6666,17 @@ impl HeartAcquisitionCoordinator {
             target,
             origin,
             false,
+            ChainRestart::Own,
+            None,
+            None,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)] // the chain's facts and whether Lidarr may take the song
-    async fn acquire_track_via(
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_track_via_unlocked(
         &self,
+        unlocked: &mut Unlocked,
         provider: &str,
         external_id: &str,
         requested_by: Option<&str>,
@@ -5727,8 +6684,21 @@ impl HeartAcquisitionCoordinator {
         target: &AcquisitionTarget,
         origin: AcquisitionOrigin,
         lidarr: bool,
+        restart: ChainRestart,
+        reentry: Option<Reentry>,
+        run: Option<HeartRun>,
     ) -> anyhow::Result<TrackOutcome> {
+        let person = requested_by.map(str::trim).unwrap_or_default();
         if origin == AcquisitionOrigin::Heart && self.taken_back(provider, external_id, requested_by) {
+            if restart == ChainRestart::GateList
+                && let Some(store) = self.direct_queue.parked_store()
+            {
+                store.disarm_request(provider, external_id, person, origin);
+                if let Some(generation) = store.remove_request(provider, external_id, person, origin) {
+                    store.flush_through(generation).await;
+                }
+            }
+            drop(run);
             return Ok(TrackOutcome::TakenBack);
         }
         // A heart of a song is one of the events its kept-as-heard files are checked again on, and
@@ -5740,36 +6710,64 @@ impl HeartAcquisitionCoordinator {
             && let Some(kept) = self.extras.kept.clone()
         {
             // A heart's recheck can hold that heart again, so it is one of the person's runs.
-            let run = (origin == AcquisitionOrigin::Heart)
+            let kept_run = (origin == AcquisitionOrigin::Heart)
                 .then(|| self.book_run(provider, external_id, requested_by))
                 .flatten();
             let (provider, external_id) = (provider.to_string(), external_id.to_string());
             if let Some(me) = self.me.upgrade() {
                 me.spawn_chain(Vec::new(), Vec::new(), async move {
                     kept.song_event(&provider, &external_id).await;
-                    drop(run);
+                    drop(kept_run);
                 });
             }
         }
         let holding = self.holding_files(&track_base_key(provider, external_id)).await;
         if let Some(waiting) = self.join_hold(provider, external_id, requested_by, origin, &holding) {
+            if restart == ChainRestart::GateList
+                && let Some(store) = self.direct_queue.parked_store()
+            {
+                store.disarm_request(provider, external_id, person, origin);
+                if let Some(generation) = store.remove_request(provider, external_id, person, origin) {
+                    store.flush_through(generation).await;
+                }
+            }
+            drop(run);
             return Ok(TrackOutcome::Held(waiting));
         }
         let holders = vec![self.holder_for(external_id, requested_by)];
-        self.track_chain(
-            provider,
-            external_id,
-            requested_by,
-            held_since_utc,
-            target,
-            origin,
-            holders,
-            lidarr,
-            HeldFiles::default(),
-            &mut Vec::new(),
-            origin == AcquisitionOrigin::Heart,
-        )
-        .await
+        let result = self
+            .track_chain_unlocked(
+                unlocked,
+                provider,
+                external_id,
+                requested_by,
+                held_since_utc,
+                target,
+                origin,
+                holders,
+                lidarr,
+                HeldFiles::default(),
+                &mut Vec::new(),
+                origin == AcquisitionOrigin::Heart,
+                restart,
+                reentry,
+                run,
+            )
+            .await;
+        // Final outcome removes any persisted `gate-parked.json` record; shutdown cancellation
+        // preserves it so the next startup re-enters it.
+        if restart == ChainRestart::GateList
+            && let Some(store) = self.direct_queue.parked_store()
+        {
+            let is_shutdown = result.as_ref().is_err_and(is_gate_cancelled);
+            store.disarm_request(provider, external_id, person, origin);
+            if !is_shutdown
+                && let Some(generation) = store.remove_request(provider, external_id, person, origin)
+            {
+                store.flush_through(generation).await;
+            }
+        }
+        result
     }
 
     /// Each heart AcoustID's clear reading accepted the landed file for: the kept file checked
@@ -6585,8 +7583,9 @@ impl HeartAcquisitionCoordinator {
     /// the files Lidarr brought: the first direct source checks them before it fetches anything.
     /// `filed` says which holders were filed under which hold.
     #[allow(clippy::too_many_arguments)] // the chain's facts, who holds it and where they went
-    async fn track_chain(
+    async fn track_chain_unlocked(
         &self,
+        unlocked: &mut Unlocked,
         provider: &str,
         external_id: &str,
         requested_by: Option<&str>,
@@ -6598,6 +7597,9 @@ impl HeartAcquisitionCoordinator {
         mut held: HeldFiles,
         filed: &mut Vec<(String, String)>,
         stops: bool,
+        restart: ChainRestart,
+        mut reentry: Option<Reentry>,
+        mut heart_run: Option<HeartRun>,
     ) -> anyhow::Result<TrackOutcome> {
         // What each person heard is kept for as long as the chain runs, from before their gate is
         // built: no sweep takes the copy or the sample its checks compare with.
@@ -6606,6 +7608,33 @@ impl HeartAcquisitionCoordinator {
         let scope = match target {
             AcquisitionTarget::Shared => LibraryScope::Shared,
             AcquisitionTarget::Member(user) => LibraryScope::Viewer(user.clone()),
+        };
+        let target_set = match target {
+            AcquisitionTarget::Shared => TargetSet::music_root(),
+            AcquisitionTarget::Member(_) => TargetSet::both(),
+        };
+        let chain_started_utc = held_since_utc.unwrap_or_else(|| {
+            self.extras
+                .soulseek
+                .as_ref()
+                .map_or_else(Utc::now, |link| link.utc_now())
+        });
+        let person_name = requested_by.map(str::trim).unwrap_or_default();
+        let initial_kept_arrival = reentry.map_or(0, |r| r.kept);
+        let make_parked_record = |lidarr_checked: bool, wait: RequestWait| ParkedRequestRecord {
+            provider: provider.to_string(),
+            external_id: external_id.to_string(),
+            person: person_name.to_string(),
+            origin,
+            target: StoredAcquisitionTarget::from(target),
+            flac_only: false,
+            targets: Some(target_set.iter().collect()),
+            kept_arrival: initial_kept_arrival,
+            held_since_utc: chain_started_utc,
+            lidarr_checked,
+            wait,
+            picked_copy: None,
+            gates: Vec::new(),
         };
         // A heart's owned copy counts only when its own gate proves it is the version heard, so
         // its gate is built first; every other acquisition counts it as before.
@@ -6716,25 +7745,65 @@ impl HeartAcquisitionCoordinator {
                 .is_some_and(|ahead| ahead.has(provider, external_id))
         {
             info!("{provider}:{external_id} was downloaded ahead; keeping that copy");
-            let completion = self.direct_queue.enqueue_holding(
-                Some(origin),
+            if restart == ChainRestart::GateList
+                && let Some(store) = self.direct_queue.parked_store()
+            {
+                store.arm_request(make_parked_record(true, RequestWait::Request));
+            }
+            let step_reentry = reentry.take();
+            let (completion, attached) = self.enqueue_chain_step(
+                origin,
                 gates.clone(),
                 std::mem::take(&mut held),
                 target,
-                false,
                 provider,
                 external_id,
-                true,
-                false,
-                true,
                 Some(DownloadSource::Soulseek),
                 true,
                 requested_by,
-                false,
+                step_reentry,
+                heart_run.take(),
                 None,
             );
-            return Ok(match completion.wait().await {
-                Ok(path) => self.landed_for(
+            heart_run = attached;
+            let song_queue_key = super::acquisition_key(provider, external_id, false);
+            if restart == ChainRestart::GateList
+                && (matches!(completion.level(), CompletionLevel::Parked { .. })
+                    || self.direct_queue.is_key_parked(&song_queue_key))
+                && let Some(store) = self.direct_queue.parked_store()
+            {
+                let people: Vec<String> = (!person_name.is_empty())
+                    .then(|| person_name.to_string())
+                    .into_iter()
+                    .collect();
+                if store.commit_armed_for_request(
+                    provider,
+                    external_id,
+                    &people,
+                    target_set,
+                    initial_kept_arrival,
+                ) > 0
+                {
+                    store.flush_now().await;
+                }
+            }
+            let taken_sig = stops
+                .then(|| self.take_back_signal_for(provider, external_id, requested_by))
+                .flatten();
+            let outcome = match self
+                .wait_completion_unlocked(unlocked, &completion, taken_sig)
+                .await
+            {
+                ChainWait::Outcome(outcome) => outcome,
+                ChainWait::TakenBack => return Ok(TrackOutcome::TakenBack),
+                ChainWait::Cancelled => return Err(anyhow::Error::new(GateCancelled::new())),
+            };
+            if heart_run.is_none() && !person_name.is_empty() {
+                heart_run = completion.take_returned_run(person_name);
+            }
+            let _ = &heart_run;
+            return match outcome {
+                Ok(path) => Ok(self.landed_for(
                     provider,
                     external_id,
                     requested_by,
@@ -6743,8 +7812,14 @@ impl HeartAcquisitionCoordinator {
                     completion.ledger(),
                     path,
                     filed,
-                ),
+                )),
                 Err(failure) => {
+                    if is_gate_cancelled(&failure) {
+                        return Err(anyhow::Error::new(GateCancelled::new()));
+                    }
+                    if failure.downcast_ref::<QueueTakenBack>().is_some() {
+                        return Ok(TrackOutcome::TakenBack);
+                    }
                     if let Some(held) = failure.downcast_ref::<AcquisitionHeld>() {
                         return Ok(self.hold_downloaded(
                             provider,
@@ -6762,9 +7837,9 @@ impl HeartAcquisitionCoordinator {
                         &chain_people(requested_by, &holders),
                         &failure.to_string(),
                     );
-                    TrackOutcome::Failed(failure.to_string())
+                    Ok(TrackOutcome::Failed(failure.to_string()))
                 }
-            });
+            };
         }
         let steps: Vec<HeartDownloadSource> = self
             .enabled_steps(false)
@@ -6776,6 +7851,7 @@ impl HeartAcquisitionCoordinator {
         let members = self.lossless_members(&steps);
         // A file one of these gates could not tell apart from another version was passed over.
         let mut undecided = false;
+        let mut lidarr_checked = !lidarr;
         for (index, &step) in steps.iter().enumerate() {
             let is_last = index == steps.len() - 1;
             if stops && self.taken_back(provider, external_id, requested_by) {
@@ -6826,6 +7902,45 @@ impl HeartAcquisitionCoordinator {
                 );
             }
             if step == HeartDownloadSource::Lidarr {
+                // Before handing off to Lidarr, wait for the music folder holding no lock.
+                if let Some(parts) = self.direct_queue.gate_parts() {
+                    let mut cancel = GateCancel::none();
+                    if stops && let Some(sig) = self.take_back_signal_for(provider, external_id, requested_by)
+                    {
+                        cancel = cancel.with_taken_back(sig);
+                    }
+                    match parts.gate.check_now(unlocked, Target::MusicRoot, &cancel).await {
+                        Ok(CheckAnswer::Pass(_) | CheckAnswer::NoGuard(_)) => {}
+                        Ok(CheckAnswer::Wait(wait)) => {
+                            drop(wait);
+                            if restart == ChainRestart::GateList
+                                && let Some(store) = self.direct_queue.parked_store()
+                            {
+                                let generation =
+                                    store.upsert_request(make_parked_record(false, RequestWait::Lidarr));
+                                store.flush_through(generation).await;
+                            }
+                            match parts
+                                .gate
+                                .await_free(unlocked, TargetSet::music_root(), &cancel)
+                                .await
+                            {
+                                Ok(_) => {}
+                                Err(CheckAbort::Cancelled) => {
+                                    return Err(anyhow::Error::new(GateCancelled::new()));
+                                }
+                                Err(CheckAbort::TakenBack) => return Ok(TrackOutcome::TakenBack),
+                            }
+                        }
+                        Err(CheckAbort::Cancelled) => {
+                            return Err(anyhow::Error::new(GateCancelled::new()));
+                        }
+                        Err(CheckAbort::TakenBack) => return Ok(TrackOutcome::TakenBack),
+                    }
+                }
+                if stops && self.taken_back(provider, external_id, requested_by) {
+                    return Ok(TrackOutcome::TakenBack);
+                }
                 // A Lidarr that fails ends the chain with its error, as its exception did.
                 if self
                     .lidarr
@@ -6834,6 +7949,7 @@ impl HeartAcquisitionCoordinator {
                 {
                     return Ok(TrackOutcome::HandedToLidarr);
                 }
+                lidarr_checked = true;
                 // Lidarr's file of the song waits in the one hold path for what its gate needs:
                 // the chain stops here and the hold resumes it, as for any source's held file.
                 if let Some(held) = self.lidarr.held_file(provider, external_id) {
@@ -6882,7 +7998,7 @@ impl HeartAcquisitionCoordinator {
             // Soulseek waits out an outage, before the step and again when slskd lost its login
             // partway through it. Every other source, and Soulseek once the wait is over, goes on
             // exactly as before.
-            let wait_until = self.soulseek_deadline(&steps, index, held_since_utc);
+            let wait_until = self.soulseek_deadline(&steps, index, Some(chain_started_utc));
             // A file another acquisition landed, which joined this one, that none of these
             // holders' own gates passed: the step runs once more as their own.
             let mut ran_as_joiner = false;
@@ -6899,30 +8015,83 @@ impl HeartAcquisitionCoordinator {
                 if stops && self.taken_back(provider, external_id, requested_by) {
                     return Ok(TrackOutcome::TakenBack);
                 }
-                let completion = self.direct_queue.enqueue_with_member(
-                    None,
-                    false,
-                    Some(origin),
+                if restart == ChainRestart::GateList
+                    && let Some(store) = self.direct_queue.parked_store()
+                {
+                    let rec = make_parked_record(lidarr_checked, RequestWait::Request);
+                    if store.has_request_record(&rec.key()) {
+                        // A chain that already wrote its record at a Lidarr wait updates that same
+                        // single record in place as it moves on to direct sources.
+                        let generation = store.upsert_request(rec);
+                        store.flush_through(generation).await;
+                    } else {
+                        store.arm_request(rec);
+                    }
+                }
+                let step_reentry = reentry.take();
+                let (completion, attached) = self.enqueue_chain_step(
+                    origin,
                     gates.clone(),
                     std::mem::take(&mut held),
                     target,
-                    false,
                     provider,
                     external_id,
-                    true,
-                    false,
-                    true,
                     Some(to_direct_source(step)),
                     is_last,
-                    // Passed on every step, not only the first. A track that fails its way
-                    // down the source chain is still the same person's star.
                     requested_by,
-                    false,
-                    None,
-                    None,
+                    step_reentry,
+                    heart_run.take(),
                     members[index],
                 );
-                match completion.wait().await {
+                heart_run = attached;
+                let song_queue_key = super::acquisition_key(provider, external_id, false);
+                if restart == ChainRestart::GateList
+                    && (matches!(completion.level(), CompletionLevel::Parked { .. })
+                        || self.direct_queue.is_key_parked(&song_queue_key))
+                    && let Some(store) = self.direct_queue.parked_store()
+                {
+                    let people: Vec<String> = (!person_name.is_empty())
+                        .then(|| person_name.to_string())
+                        .into_iter()
+                        .collect();
+                    if store.commit_armed_for_request(
+                        provider,
+                        external_id,
+                        &people,
+                        target_set,
+                        initial_kept_arrival,
+                    ) > 0
+                    {
+                        store.flush_now().await;
+                    }
+                }
+                let taken_sig = stops
+                    .then(|| self.take_back_signal_for(provider, external_id, requested_by))
+                    .flatten();
+                let outcome = match self
+                    .wait_completion_unlocked(unlocked, &completion, taken_sig)
+                    .await
+                {
+                    ChainWait::Outcome(outcome) => outcome,
+                    ChainWait::TakenBack => {
+                        if heart_run.is_none() && !person_name.is_empty() {
+                            completion.release_waiter_run(person_name);
+                        }
+                        return Ok(TrackOutcome::TakenBack);
+                    }
+                    ChainWait::Cancelled => {
+                        if heart_run.is_none() && !person_name.is_empty() {
+                            completion.release_waiter_run(person_name);
+                        }
+                        return Err(anyhow::Error::new(GateCancelled::new()));
+                    }
+                };
+                // Reclaim the HeartRun handed back by the finished request before deciding whether
+                // to move to the next source.
+                if heart_run.is_none() && !person_name.is_empty() {
+                    heart_run = completion.take_returned_run(person_name);
+                }
+                match outcome {
                     Ok(path) => {
                         let noted = filed.len();
                         match self.landed_for(
@@ -6971,6 +8140,12 @@ impl HeartAcquisitionCoordinator {
                         }
                     }
                     Err(failure) => {
+                        if is_gate_cancelled(&failure) {
+                            return Err(anyhow::Error::new(GateCancelled::new()));
+                        }
+                        if failure.downcast_ref::<QueueTakenBack>().is_some() {
+                            return Ok(TrackOutcome::TakenBack);
+                        }
                         undecided |= holders.iter().any(|holder| {
                             completion.ledger().outcome_for(&holder.user, origin)
                                 == Some(super::GateOutcome::Undecided)
@@ -7018,9 +8193,19 @@ impl HeartAcquisitionCoordinator {
                 {
                     return Ok(TrackOutcome::TakenBack);
                 }
-                return Ok(self
-                    .nothing_proven(provider, external_id, requested_by, origin, target, ended, filed)
-                    .await);
+                return self
+                    .nothing_proven_unlocked(
+                        unlocked,
+                        provider,
+                        external_id,
+                        requested_by,
+                        origin,
+                        target,
+                        ended,
+                        filed,
+                        restart,
+                    )
+                    .await;
             }
             // The next enabled source owns the fallback.
         }
@@ -7039,9 +8224,106 @@ impl HeartAcquisitionCoordinator {
         {
             return Ok(TrackOutcome::TakenBack);
         }
-        Ok(self
-            .nothing_proven(provider, external_id, requested_by, origin, target, ended, filed)
-            .await)
+        self.nothing_proven_unlocked(
+            unlocked,
+            provider,
+            external_id,
+            requested_by,
+            origin,
+            target,
+            ended,
+            filed,
+            restart,
+        )
+        .await
+    }
+
+    /// Enqueues one direct source step of a chain, routing through `enqueue_reentered_request`
+    /// when `reentry` is `Some` and handing `heart_run` to the queued request.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_chain_step(
+        &self,
+        origin: AcquisitionOrigin,
+        gates: Vec<HeartGate>,
+        held: HeldFiles,
+        target: &AcquisitionTarget,
+        provider: &str,
+        external_id: &str,
+        source_override: Option<DownloadSource>,
+        notify_on_failure: bool,
+        requested_by: Option<&str>,
+        reentry: Option<Reentry>,
+        heart_run: Option<HeartRun>,
+        lossless_member: Option<LosslessMember>,
+    ) -> (Completion, Option<HeartRun>) {
+        if let Some(Reentry { kept }) = reentry {
+            let request = AcquisitionRequest::new(
+                provider,
+                external_id,
+                true,
+                false,
+                true,
+                source_override,
+                notify_on_failure,
+                None,
+            )
+            .with_origin(origin)
+            .with_lossless_member(lossless_member);
+            request.set_arrival_number(kept);
+            let request = Arc::new(request);
+            request.add_requester(requested_by);
+            if let Some(user) = requested_by.map(str::trim).filter(|u| !u.is_empty()) {
+                request.record_non_play_asker(user);
+            }
+            request.add_target(target);
+            for gate in gates {
+                request.add_gate(gate);
+            }
+            request.add_held_files(&held.files, &held.lidarr);
+            if held.shared {
+                request
+                    .held_for_others
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let leftover_run = match (requested_by.map(str::trim).filter(|u| !u.is_empty()), heart_run) {
+                (Some(user), Some(run)) => {
+                    request.attach_heart_run(user, run);
+                    None
+                }
+                (_, run) => run,
+            };
+            let completion = self.direct_queue.enqueue_reentered_request(request, kept);
+            return (completion, leftover_run);
+        }
+        let completion = self.direct_queue.enqueue_with_member(
+            None,
+            false,
+            Some(origin),
+            gates,
+            held,
+            target,
+            false,
+            provider,
+            external_id,
+            true,
+            false,
+            true,
+            source_override,
+            notify_on_failure,
+            requested_by,
+            false,
+            None,
+            None,
+            lossless_member,
+        );
+        let leftover_run = match (requested_by.map(str::trim).filter(|u| !u.is_empty()), heart_run) {
+            (Some(user), Some(run)) => {
+                self.direct_queue
+                    .attach_heart_run_to(provider, external_id, &completion, user, run)
+            }
+            (_, run) => run,
+        };
+        (completion, leftover_run)
     }
 
     /// Every source of a heart's chain ran and none brought a file its gates passed. A heart that
@@ -7051,8 +8333,9 @@ impl HeartAcquisitionCoordinator {
     /// and on the path that keeps looking for a copy it can prove. Only when even the heard audio
     /// cannot be had does it end, with the plain line. Every other origin fails as before.
     #[allow(clippy::too_many_arguments)] // the song, who asked, why and how the chain ended
-    async fn nothing_proven(
+    async fn nothing_proven_unlocked(
         &self,
+        unlocked: &mut Unlocked,
         provider: &str,
         external_id: &str,
         requested_by: Option<&str>,
@@ -7060,7 +8343,8 @@ impl HeartAcquisitionCoordinator {
         target: &AcquisitionTarget,
         ended: ChainEnd<'_>,
         filed: &mut Vec<(String, String)>,
-    ) -> TrackOutcome {
+        restart: ChainRestart,
+    ) -> anyhow::Result<TrackOutcome> {
         let people = chain_people(requested_by, ended.holders);
         let fail = |line: &str| {
             self.fail_song_wants(provider, external_id, &people, line);
@@ -7074,7 +8358,7 @@ impl HeartAcquisitionCoordinator {
                 .iter()
                 .any(|gate| self.album_track_of(provider, external_id, &gate.user).is_some());
         if !hearts || ended.gates.is_empty() || album_track {
-            return fail(&ended.reason);
+            return Ok(fail(&ended.reason));
         }
         let holder_of = |gate: &HeartGate| {
             ended
@@ -7096,8 +8380,14 @@ impl HeartAcquisitionCoordinator {
                 HeardReading::NotHeard if holder.imitation_busy => {
                     self.busy_line(provider, external_id, &mut holder)
                 }
-                HeardReading::NotHeard => NEVER_PLAYED,
-                HeardReading::AnotherSong => ANOTHER_SONG_PLAYED,
+                HeardReading::NotHeard => {
+                    holder.unproven_tries = holder.unproven_tries.saturating_add(1);
+                    NEVER_PLAYED
+                }
+                HeardReading::AnotherSong => {
+                    holder.unproven_tries = holder.unproven_tries.saturating_add(1);
+                    ANOTHER_SONG_PLAYED
+                }
                 _ => {
                     if gate.heard.is_some() {
                         keeping.push(gate.clone());
@@ -7186,7 +8476,16 @@ impl HeartAcquisitionCoordinator {
             info!("Nothing proven for {provider}:{external_id}; keeping the version that was heard");
             let keepers: Vec<Holder> = keeping.iter().map(holder_of).collect();
             match self
-                .keep_heard(provider, external_id, requested_by, origin, target, &keeping)
+                .keep_heard_unlocked(
+                    unlocked,
+                    provider,
+                    external_id,
+                    requested_by,
+                    origin,
+                    target,
+                    &keeping,
+                    restart,
+                )
                 .await
             {
                 Ok((path, ledger)) => {
@@ -7200,7 +8499,7 @@ impl HeartAcquisitionCoordinator {
                         path,
                         filed,
                     ) {
-                        TrackOutcome::Landed(path) => return TrackOutcome::KeptAsHeard(path),
+                        TrackOutcome::Landed(path) => return Ok(TrackOutcome::KeptAsHeard(path)),
                         TrackOutcome::Held(waiting) => {
                             held.get_or_insert(waiting);
                         }
@@ -7208,6 +8507,12 @@ impl HeartAcquisitionCoordinator {
                     }
                 }
                 Err(failure) => {
+                    if is_gate_cancelled(&failure) {
+                        return Err(anyhow::Error::new(GateCancelled::new()));
+                    }
+                    if failure.downcast_ref::<QueueTakenBack>().is_some() {
+                        return Ok(TrackOutcome::TakenBack);
+                    }
                     if let Some(waits) = failure.downcast_ref::<AcquisitionHeld>() {
                         let moved =
                             waits.waiting_for == WaitingFor::NotYetProven && waits.line == VIDEO_CHANGED;
@@ -7225,31 +8530,57 @@ impl HeartAcquisitionCoordinator {
                         if moved {
                             self.run_again_now(provider, external_id);
                         }
-                        return outcome;
+                        return Ok(outcome);
                     }
                     info!("The heard audio of {provider}:{external_id} cannot be had: {failure}");
                 }
             }
         }
-        match held {
+        Ok(match held {
             Some(waiting) => TrackOutcome::Held(waiting),
             None if keeping.is_empty() => fail(&ended.reason),
             None => fail(words(HEARD_GONE, HEARD_GONE_BY_OCTO)),
-        }
+        })
     }
 
     /// Keeps the very audio these gates' people heard, by its identity: the whole copy of the heard
     /// video's own stream, at the heard format and size, kept as heard. Nothing else is fetched
     /// for it. The path it landed at and its gates' verdicts, or why it could not be had.
-    async fn keep_heard(
+    #[allow(clippy::too_many_arguments)]
+    async fn keep_heard_unlocked(
         &self,
+        unlocked: &mut Unlocked,
         provider: &str,
         external_id: &str,
         requested_by: Option<&str>,
         origin: AcquisitionOrigin,
         target: &AcquisitionTarget,
         gates: &[HeartGate],
+        restart: ChainRestart,
     ) -> Result<(String, super::GateLedger), Arc<anyhow::Error>> {
+        if restart == ChainRestart::GateList
+            && let Some(store) = self.direct_queue.parked_store()
+        {
+            let target_set = match target {
+                AcquisitionTarget::Shared => TargetSet::music_root(),
+                AcquisitionTarget::Member(_) => TargetSet::both(),
+            };
+            store.arm_request(ParkedRequestRecord {
+                provider: provider.to_string(),
+                external_id: external_id.to_string(),
+                person: requested_by.map(str::trim).unwrap_or_default().to_string(),
+                origin,
+                target: StoredAcquisitionTarget::from(target),
+                flac_only: false,
+                targets: Some(target_set.iter().collect()),
+                kept_arrival: 0,
+                held_since_utc: Utc::now(),
+                lidarr_checked: true,
+                wait: RequestWait::Request,
+                picked_copy: None,
+                gates: Vec::new(),
+            });
+        }
         let completion = self.direct_queue.enqueue_holding(
             Some(origin),
             keep_gates(gates),
@@ -7267,11 +8598,23 @@ impl HeartAcquisitionCoordinator {
             false,
             None,
         );
-        let path = completion.wait().await?;
+        let taken_sig = (origin == AcquisitionOrigin::Heart)
+            .then(|| self.take_back_signal_for(provider, external_id, requested_by))
+            .flatten();
+        let outcome = match self
+            .wait_completion_unlocked(unlocked, &completion, taken_sig)
+            .await
+        {
+            ChainWait::Outcome(outcome) => outcome,
+            ChainWait::TakenBack => return Err(Arc::new(anyhow::Error::new(QueueTakenBack))),
+            ChainWait::Cancelled => return Err(Arc::new(anyhow::Error::new(GateCancelled::new()))),
+        };
+        let path = outcome?;
         Ok((path, completion.ledger().clone()))
     }
 
     /// The album chain of an album heart. `Err` for a Lidarr step that failed.
+    #[allow(dead_code)]
     pub(crate) async fn acquire_album(
         &self,
         provider: &str,
@@ -7298,9 +8641,35 @@ impl HeartAcquisitionCoordinator {
         held_since_utc: Option<DateTime<Utc>>,
         origin: AcquisitionOrigin,
     ) -> anyhow::Result<()> {
+        let (provider, album_external_id) = (provider.to_string(), album_external_id.to_string());
+        let requested_by = requested_by.map(str::to_string);
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.acquire_album_as_unlocked(
+                &mut unlocked,
+                &provider,
+                &album_external_id,
+                requested_by.as_deref(),
+                held_since_utc,
+                origin,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn acquire_album_as_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        origin: AcquisitionOrigin,
+    ) -> anyhow::Result<()> {
         let people = requested_by.filter(|_| origin == AcquisitionOrigin::AlbumHeart);
         let run = self.album_run(provider, album_external_id, people);
-        self.album_chain(
+        self.album_chain_unlocked(
+            unlocked,
             provider,
             album_external_id,
             requested_by,
@@ -7321,7 +8690,36 @@ impl HeartAcquisitionCoordinator {
         origin: AcquisitionOrigin,
         run: AlbumRun,
     ) -> anyhow::Result<()> {
-        let steps = self.album_chain_steps(
+        let (provider, album_external_id) = (provider.to_string(), album_external_id.to_string());
+        let requested_by = requested_by.map(str::to_string);
+        self.run_in_root(move |me, mut unlocked| async move {
+            me.album_chain_unlocked(
+                &mut unlocked,
+                &provider,
+                &album_external_id,
+                requested_by.as_deref(),
+                held_since_utc,
+                origin,
+                run,
+            )
+            .await
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn album_chain_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        origin: AcquisitionOrigin,
+        run: AlbumRun,
+    ) -> anyhow::Result<()> {
+        let steps = self.album_chain_steps_unlocked(
+            unlocked,
             provider,
             album_external_id,
             requested_by,
@@ -7334,8 +8732,10 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// The sources of [`Self::album_chain`], until `run` stops it.
-    async fn album_chain_steps(
+    #[allow(clippy::too_many_arguments)]
+    async fn album_chain_steps_unlocked(
         &self,
+        unlocked: &mut Unlocked,
         provider: &str,
         album_external_id: &str,
         requested_by: Option<&str>,
@@ -7345,13 +8745,25 @@ impl HeartAcquisitionCoordinator {
     ) -> anyhow::Result<()> {
         // A saved heart that waited out an outage before a restart keeps its first deadline.
         let held_since_utc = held_since_utc.or_else(|| run.outage_since());
-        if self
+        let person_owned = match self
             .album_already_yours(provider, album_external_id, requested_by)
             .await
         {
-            self.album_whole(run);
-            return Ok(());
-        }
+            AlbumKept::Yours => {
+                self.album_whole(run);
+                return Ok(());
+            }
+            // Nothing downloads: the saved heart parks (the run is not whole), then the heart is
+            // held for the person (`album_run_over`), and their next signed-in call starts it again
+            // with their answer (`start_held_album`).
+            AlbumKept::Held => {
+                if let Some(user) = requested_by {
+                    run.hold_for_person(user.trim());
+                }
+                return Ok(());
+            }
+            AlbumKept::Fetch(person_owned) => person_owned,
+        };
         // The album's gate is built before any source runs and held for the whole chain, so every
         // source's check point files each track by its own sound.
         let user = requested_by.map(str::trim).filter(|user| !user.is_empty());
@@ -7381,6 +8793,20 @@ impl HeartAcquisitionCoordinator {
             }
             let is_last = index == steps.len() - 1;
             if step == HeartDownloadSource::Lidarr {
+                if let Some(parts) = self.direct_queue.gate_parts() {
+                    let cancel = GateCancel::none().with_wait_stop(run.stop().clone());
+                    match parts
+                        .gate
+                        .await_free(unlocked, TargetSet::music_root(), &cancel)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(CheckAbort::Cancelled | CheckAbort::TakenBack) => return Ok(()),
+                    }
+                }
+                if run.stopped() {
+                    return Ok(());
+                }
                 let landed = self
                     .lidarr
                     .try_acquire_album(provider, album_external_id, is_last, requested_by, origin, &[])
@@ -7434,18 +8860,20 @@ impl HeartAcquisitionCoordinator {
                     return Ok(());
                 }
                 let mut failure = None;
-                let walked = self
-                    .direct_downloads
-                    .download_album_with_member(
-                        provider,
-                        album_external_id,
-                        to_direct_source(step),
-                        !is_last,
-                        run.stop(),
-                        requested_by.map(|r| vec![r.to_string()]),
-                        members[index],
-                    )
-                    .await;
+                let walk = self.direct_downloads.download_album_with_member(
+                    provider,
+                    album_external_id,
+                    to_direct_source(step),
+                    !is_last,
+                    run.stop(),
+                    requested_by.map(|r| vec![r.to_string()]),
+                    members[index],
+                );
+                // The songs the person's own sign-in found stay out of the walk (`PERSON_OWNED`).
+                let walked = match &person_owned {
+                    Some(owned) => PERSON_OWNED.scope(Arc::clone(owned), walk).await,
+                    None => walk.await,
+                };
                 // The tracks the walk held wait as held album tracks; the next walk leaves them.
                 if let Some(user) = user {
                     self.file_album_holds(provider, album_external_id, user, origin);
@@ -7678,18 +9106,24 @@ impl HeartAcquisitionCoordinator {
 
     /// An album heart where every song is already in the library: each is favorited
     /// through its row, and so the album too. One missing song and the album goes down the chain,
-    /// where the songs already there are skipped as before.
+    /// where the songs already there are skipped as before. Where only the person's own sign-in can
+    /// say and it has not, the heart is held ([`HeartOwnership::check_album_heart`]).
     async fn album_already_yours(
         &self,
         provider: &str,
         album_external_id: &str,
         requested_by: Option<&str>,
-    ) -> bool {
+    ) -> AlbumKept {
         let Some(owned) = &self.extras.owned else {
-            return false;
+            return AlbumKept::Fetch(None);
         };
-        let Some((album, songs)) = owned.find_whole_album(provider, album_external_id).await else {
-            return false;
+        let (album, songs) = match owned
+            .check_album_heart(provider, album_external_id, requested_by)
+            .await
+        {
+            AlbumHeartCheck::Yours(album, songs) => (album, songs),
+            AlbumHeartCheck::Fetch(person_owned) => return AlbumKept::Fetch(person_owned),
+            AlbumHeartCheck::Held => return AlbumKept::Held,
         };
         let tracked: Vec<&(octo_core::models::domain::Song, OwnedCopy)> = songs
             .iter()
@@ -7736,7 +9170,7 @@ impl HeartAcquisitionCoordinator {
                 String::new()
             }
         );
-        true
+        AlbumKept::Yours
     }
 
     /// Close a row on the library's copy: by its Navidrome id when known, which is
@@ -7968,6 +9402,24 @@ pub(crate) fn waits_for_a_person(record: &HeldAcquisition) -> bool {
         )
 }
 
+/// Whether a hold is still eligible for automatic proof/startup rechecks: excludes busy-imitation
+/// holds (owned by `ImitationWake`) and unproven song holds that have hit `MAX_UNPROVEN_TRIES`.
+pub(crate) fn auto_recheckable_hold(record: &HeldAcquisition) -> bool {
+    if !waits_for_a_person(record) || crate::services::fingerprint::imitation_play::is_busy_hold(record) {
+        return false;
+    }
+    if record.album_track.is_none()
+        && !record.holders.is_empty()
+        && record
+            .holders
+            .iter()
+            .all(|holder| holder.unproven_tries >= MAX_UNPROVEN_TRIES)
+    {
+        return false;
+    }
+    true
+}
+
 /// Whether a played song is a held album track by its names: the same artist, the same core title
 /// and a length within max(7 s, 4%) of the track's. Without both lengths, never.
 fn plays_as(track: &HeldAlbumTrack, artist: Option<&str>, title: Option<&str>, length: Option<i32>) -> bool {
@@ -8021,6 +9473,408 @@ fn to_direct_source(source: HeartDownloadSource) -> DownloadSource {
     }
 }
 
+/// Re-entry runner driving persisted `Request` and `Settle` records from `gate-parked.json` once
+/// their target roots open.
+struct CoordinatorReentryRunner {
+    coordinator: Arc<HeartAcquisitionCoordinator>,
+}
+
+#[async_trait]
+impl ReentryRunner for CoordinatorReentryRunner {
+    async fn reenter_request(&self, record: ParkedRequestRecord, mut unlocked: Unlocked) {
+        #[cfg(test)]
+        {
+            let pause = self.coordinator.reentry_hold.lock().clone();
+            if let Some(pause) = pause {
+                pause.reached.notify_one();
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "test harness hold points; the test body holds no gate guard at these waits"
+                )]
+                let _ = tokio::time::timeout(super::heart_take_back::TEST_WAIT, pause.go.notified()).await;
+            }
+        }
+        let store = self.coordinator.direct_queue.parked_store();
+        let key = record.key();
+        let person_lower = to_lower_invariant(record.person.trim());
+        let song_key = record.song_key();
+        let run_key = ReentryRunKey::Request {
+            song_key: song_key.clone(),
+            person: person_lower.clone(),
+            origin: record.origin,
+        };
+        // Re-check under the book lock whether the record is still present and not taken back;
+        // drop any removed HeartRun only after releasing the book lock.
+        let (proceed, run) = {
+            let book = self.coordinator.book.lock();
+            let run = self.coordinator.take_pending_reentry_run(&run_key);
+            let still_present = store.as_ref().is_none_or(|s| s.has_request_record(&key));
+            let marked =
+                !person_lower.is_empty() && book.marks.contains_key(&(song_key, person_lower.clone()));
+            (still_present && !marked, run)
+        };
+        if !proceed {
+            drop(run);
+            return;
+        }
+        if record.origin == AcquisitionOrigin::SongFinderPick {
+            self.reenter_pick(record, &mut unlocked, run).await;
+            return;
+        }
+        let target = record.target.to_acquisition_target();
+        let requested_by = (!record.person.trim().is_empty()).then_some(record.person.as_str());
+        let lidarr = !record.lidarr_checked;
+        let _ = self
+            .coordinator
+            .acquire_track_for_unlocked(
+                &mut unlocked,
+                &record.provider,
+                &record.external_id,
+                requested_by,
+                Some(record.held_since_utc),
+                &target,
+                record.origin,
+                ChainRestart::GateList,
+                Some(Reentry {
+                    kept: record.kept_arrival,
+                }),
+                lidarr,
+                run,
+            )
+            .await;
+    }
+
+    async fn reenter_settle(&self, record: ParkedSettleRecord, mut unlocked: Unlocked) {
+        use crate::services::family::FamilyPlacement;
+
+        let store = self.coordinator.direct_queue.parked_store();
+        let key = record.key();
+        let person_lower = to_lower_invariant(record.person.trim());
+        let song_key = record.song_key();
+        let run_key = ReentryRunKey::Settle {
+            song_key: song_key.clone(),
+            person: person_lower.clone(),
+            pool_path: record.pool_path.clone(),
+        };
+        let (proceed, run) = {
+            let book = self.coordinator.book.lock();
+            let run = self.coordinator.take_pending_reentry_run(&run_key);
+            let still_present = store.as_ref().is_none_or(|s| s.has_settle_record(&key));
+            let marked =
+                !person_lower.is_empty() && book.marks.contains_key(&(song_key, person_lower.clone()));
+            (still_present && !marked, run)
+        };
+        if !proceed {
+            drop(run);
+            return;
+        }
+        let Some(parts) = self.coordinator.direct_queue.gate_parts() else {
+            drop(run);
+            return;
+        };
+        let mut targets = record.effective_targets();
+        if let Some(root_target) = parts.gate.root_of(Path::new(&record.placed_path)) {
+            targets.insert(root_target);
+        }
+        targets.insert(Target::Pool);
+        let mut cancel = GateCancel::none();
+        if let Some(sig) =
+            self.coordinator
+                .take_back_signal_for(&record.provider, &record.external_id, Some(&record.person))
+        {
+            cancel = cancel.with_taken_back(sig);
+        }
+        // Verify the placed file's identity through gated_fs only while its root is open.
+        let stat = loop {
+            let placed = Path::new(&record.placed_path).to_path_buf();
+            match parts
+                .gate
+                .outer_loop(&mut unlocked, targets, &cancel, &mut (), |_locks, passes, ()| {
+                    let p = placed.clone();
+                    Box::pin(async move {
+                        match gated_fs::stat(passes, &p) {
+                            Ok(stat) => Ok(stat),
+                            Err(err) => Err(Exit::from(err)),
+                        }
+                    })
+                })
+                .await
+            {
+                LoopOutcome::Done(stat) => break stat,
+                LoopOutcome::GateClosed(wait) => {
+                    drop(wait);
+                    if parts
+                        .gate
+                        .await_free(&mut unlocked, targets, &cancel)
+                        .await
+                        .is_err()
+                    {
+                        drop(run);
+                        return;
+                    }
+                }
+                LoopOutcome::GateCancelled => {
+                    drop(run);
+                    return;
+                }
+                LoopOutcome::TakenBack => {
+                    if let Some(store) = &store
+                        && let Some(generation) = store.remove_settle(
+                            &record.provider,
+                            &record.external_id,
+                            &record.person,
+                            &record.pool_path,
+                        )
+                    {
+                        store.flush_through(generation).await;
+                    }
+                    drop(run);
+                    return;
+                }
+                LoopOutcome::JudgedError(err) => {
+                    let is_not_found = err
+                        .downcast_ref::<RootFileError>()
+                        .or_else(|| {
+                            err.downcast_ref::<GatedFsError>()
+                                .and_then(GatedFsError::as_root_file)
+                        })
+                        .is_some_and(RootFileError::is_not_found);
+                    if is_not_found {
+                        info!(
+                            "Placed file {} for {}:{} is gone; dropping parked settle for {}",
+                            record.placed_path, record.provider, record.external_id, record.person
+                        );
+                        if let Some(store) = &store
+                            && let Some(generation) = store.remove_settle(
+                                &record.provider,
+                                &record.external_id,
+                                &record.person,
+                                &record.pool_path,
+                            )
+                        {
+                            store.flush_through(generation).await;
+                        }
+                        drop(run);
+                        return;
+                    }
+                    if matches!(parts.gate.read_answers(targets), ReadAnswers::Open) {
+                        warn!(
+                            "Could not stat {} for parked settle on open root ({err}); dropping settle for {}",
+                            record.placed_path, record.person
+                        );
+                        if let Some(store) = &store
+                            && let Some(generation) = store.remove_settle(
+                                &record.provider,
+                                &record.external_id,
+                                &record.person,
+                                &record.pool_path,
+                            )
+                        {
+                            store.flush_through(generation).await;
+                        }
+                        drop(run);
+                        return;
+                    }
+                    // Closed-root I/O error: keep record and await targets again.
+                    warn!(
+                        "Could not stat {} for parked settle ({err}); keeping record and waiting",
+                        record.placed_path
+                    );
+                    if parts
+                        .gate
+                        .await_free(&mut unlocked, targets, &cancel)
+                        .await
+                        .is_err()
+                    {
+                        drop(run);
+                        return;
+                    }
+                }
+            }
+        };
+        let actual_mtime_ns = stat
+            .modified_system_time()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_nanos()).ok())
+            .unwrap_or(0);
+        let identity_matches = (record.size == 0 && record.mtime_ns == 0)
+            || (stat.len() == record.size && actual_mtime_ns == record.mtime_ns);
+        if !identity_matches {
+            info!(
+                "Placed file {} changed before parked settle for {}; dropping record",
+                record.placed_path, record.person
+            );
+            if let Some(store) = &store
+                && let Some(generation) = store.remove_settle(
+                    &record.provider,
+                    &record.external_id,
+                    &record.person,
+                    &record.pool_path,
+                )
+            {
+                store.flush_through(generation).await;
+            }
+            drop(run);
+            return;
+        }
+        if let SettleOrigin::Request { ref request_id } = record.origin
+            && let Some(check) = self.coordinator.request_approval_check.get()
+            && !check(request_id)
+        {
+            info!(
+                "Family request {request_id} is no longer approved; dropping parked settle for {}",
+                record.person
+            );
+            if let Some(store) = &store
+                && let Some(generation) = store.remove_settle(
+                    &record.provider,
+                    &record.external_id,
+                    &record.person,
+                    &record.pool_path,
+                )
+            {
+                store.flush_through(generation).await;
+            }
+            drop(run);
+            return;
+        }
+        if let Some(family) = self.coordinator.family.get() {
+            let _ = family
+                .pool
+                .settle(
+                    &record.placed_path,
+                    std::slice::from_ref(&record.person),
+                    false,
+                    Some(&key_of(&record.provider, &record.external_id)),
+                )
+                .await;
+        }
+        if let Some(store) = &store
+            && let Some(generation) = store.remove_settle(
+                &record.provider,
+                &record.external_id,
+                &record.person,
+                &record.pool_path,
+            )
+        {
+            store.flush_through(generation).await;
+        }
+        drop(run);
+    }
+}
+
+impl CoordinatorReentryRunner {
+    /// Re-enters a persisted `SongFinderPick` directly with its stored gates and picked copy,
+    /// without calling MusicBrainz again.
+    async fn reenter_pick(
+        &self,
+        record: ParkedRequestRecord,
+        unlocked: &mut Unlocked,
+        run: Option<HeartRun>,
+    ) {
+        let source_override = record.picked_copy.as_ref().map(|pick| {
+            if pick.is_soulseek() {
+                DownloadSource::Soulseek
+            } else {
+                DownloadSource::Lidarr
+            }
+        });
+        let target = record.target.to_acquisition_target();
+        let person = record.person.trim().to_string();
+        let request = AcquisitionRequest::new(
+            &record.provider,
+            &record.external_id,
+            true,
+            false,
+            true,
+            source_override,
+            true,
+            None,
+        )
+        .with_origin(AcquisitionOrigin::SongFinderPick);
+        request.set_arrival_number(record.kept_arrival);
+        let request = Arc::new(request);
+        if !person.is_empty() {
+            request.add_requester(Some(&person));
+            request.record_non_play_asker(&person);
+        }
+        request.add_target(&target);
+        for gate in record.gates {
+            request.add_gate(gate);
+        }
+        if let Some(pick) = record.picked_copy {
+            request.set_picked_copy(person.clone(), Arc::new(pick));
+        }
+        if let Some(run) = run
+            && !person.is_empty()
+        {
+            request.attach_heart_run(&person, run);
+        }
+        let completion = self
+            .coordinator
+            .direct_queue
+            .enqueue_reentered_request(request, record.kept_arrival);
+        let outcome = match self
+            .coordinator
+            .wait_completion_unlocked(unlocked, &completion, None)
+            .await
+        {
+            ChainWait::Outcome(outcome) => outcome,
+            ChainWait::TakenBack => {
+                if let Some(store) = self.coordinator.direct_queue.parked_store()
+                    && let Some(generation) = store.remove_request(
+                        &record.provider,
+                        &record.external_id,
+                        &person,
+                        AcquisitionOrigin::SongFinderPick,
+                    )
+                {
+                    store.flush_through(generation).await;
+                }
+                return;
+            }
+            ChainWait::Cancelled => return,
+        };
+        if let Err(e) = &outcome {
+            if is_gate_cancelled(e) {
+                return;
+            }
+            let reason = match e.downcast_ref::<AcquisitionHeld>() {
+                Some(held) => {
+                    for file in &held.files {
+                        let _ = self
+                            .coordinator
+                            .remove_gated_file(unlocked, Path::new(file))
+                            .await;
+                    }
+                    held.line.clone()
+                }
+                None => e.root_cause().to_string(),
+            };
+            if let Some(tracker) = self.coordinator.tracker()
+                && !person.is_empty()
+            {
+                tracker.fail_wants(
+                    &record.provider,
+                    &record.external_id,
+                    std::slice::from_ref(&person),
+                    Some(&reason),
+                );
+            }
+        }
+        if let Some(store) = self.coordinator.direct_queue.parked_store()
+            && let Some(generation) = store.remove_request(
+                &record.provider,
+                &record.external_id,
+                &person,
+                AcquisitionOrigin::SongFinderPick,
+            )
+        {
+            store.flush_through(generation).await;
+        }
+    }
+}
+
 #[path = "heart_album_runs.rs"]
 mod album_runs;
 
@@ -8059,3 +9913,7 @@ mod imitation_tests;
 #[cfg(test)]
 #[path = "heart_acquisition_replay_tests.rs"]
 mod replay_tests;
+
+#[cfg(test)]
+#[path = "heart_gate_chain_tests.rs"]
+mod gate_chain_tests;

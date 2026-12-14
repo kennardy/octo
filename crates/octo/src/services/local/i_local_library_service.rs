@@ -7,8 +7,9 @@ use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
 
 use super::LocalSongMapping;
-use super::local_library_service::{KeptFile, KeptHeart};
+use super::local_library_service::{KeptFile, KeptHeart, LoadState};
 use super::scan_wait::ScanHold;
+use crate::services::gate::{GateParts, PassSet, RootSignal, Unlocked, root_channel};
 use crate::services::subsonic::navidrome_version::ServerInfo;
 
 /// What [`ILocalLibraryService::parse_song_id`] answers: whether the id is external, its
@@ -22,12 +23,56 @@ pub type ParsedExternalId = (bool, Option<String>, Option<String>, Option<String
 /// Interface for local music library management
 #[async_trait]
 pub trait ILocalLibraryService: Send + Sync {
+    /// The open `library.db` store while Octo serves its own library; None otherwise.
+    fn own_store(&self) -> Option<octo_store::Store> {
+        None
+    }
+
     /// Checks if an external song already exists locally
     async fn get_local_path_for_external_song(
         &self,
         external_provider: &str,
         external_id: &str,
     ) -> Option<String>;
+
+    /// Checks if an external song already exists locally, skipping any mapping whose path matches
+    /// `exclude_path` (e.g. a Lidarr offered import at the same path). Filters in-place in the
+    /// real service without cloning every mapping and checks files off the async runtime thread.
+    async fn get_local_path_for_external_song_excluding(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        exclude_path: Option<&str>,
+    ) -> Option<String> {
+        let Some(exclude_path) = exclude_path.filter(|p| !p.trim().is_empty()) else {
+            return self
+                .get_local_path_for_external_song(external_provider, external_id)
+                .await;
+        };
+        let mut candidates: Vec<LocalSongMapping> = self
+            .get_mappings()
+            .await
+            .into_iter()
+            .filter(|mapping| {
+                mapping.is_song(external_provider, external_id)
+                    && !mapping.local_path.is_empty()
+                    && !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                        &mapping.local_path,
+                        exclude_path,
+                    )
+            })
+            .collect();
+        candidates.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .find(|mapping| std::fs::metadata(&mapping.local_path).is_ok_and(|m| m.is_file()))
+                .map(|mapping| mapping.local_path)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 
     /// The local file of an outside song for one person: a version kept for them (their own gate
     /// passed it, or it is the very audio they heard), else one kept for nobody in particular.
@@ -116,6 +161,59 @@ pub trait ILocalLibraryService: Send + Sync {
         album: Option<&str>,
     ) -> Option<LocalSongMapping>;
 
+    /// The mapping whose tags match after skipping any mapping at `exclude_path`, or `None` when
+    /// there is no match OR more than one. Preserves [`Self::find_mapping_by_tags`]'s unambiguous
+    /// single-file rule while filtering inside the read lock and checking files off-thread.
+    async fn find_mapping_by_tags_excluding(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        exclude_path: Option<&str>,
+    ) -> Option<LocalSongMapping> {
+        let Some(exclude_path) = exclude_path.filter(|p| !p.trim().is_empty()) else {
+            return self.find_mapping_by_tags(artist, title, album).await;
+        };
+        let artist = artist.filter(|a| !octo_core::common::dotnet::is_blank(a))?;
+        let title = title.filter(|t| !octo_core::common::dotnet::is_blank(t))?;
+        let wanted = octo_core::common::SongIdentity::match_key(artist, title);
+        let album_key = album
+            .filter(|a| !octo_core::common::dotnet::is_blank(a))
+            .map(octo_core::common::SongIdentity::key);
+        let candidates: Vec<LocalSongMapping> = self
+            .get_mappings()
+            .await
+            .into_iter()
+            .filter(|mapping| {
+                !mapping.local_path.is_empty()
+                    && !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                        &mapping.local_path,
+                        exclude_path,
+                    )
+                    && octo_core::common::SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
+                    && (album_key.is_none()
+                        || octo_core::common::dotnet::is_blank(&mapping.album)
+                        || album_key.as_deref()
+                            == Some(octo_core::common::SongIdentity::key(&mapping.album).as_str()))
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let matches: Vec<LocalSongMapping> = candidates
+                .into_iter()
+                .filter(|mapping| std::fs::metadata(&mapping.local_path).is_ok_and(|m| m.is_file()))
+                .take(2)
+                .collect();
+            if matches.len() == 1 {
+                matches.into_iter().next()
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Drop the mapping for a path Octo no longer owns, so a re-acquire is not short-circuited by
     /// a file that has just been moved out of the library. Answers the mappings it dropped, so a
     /// song put back can have them again. `Err` when the mappings file could not be written.
@@ -186,5 +284,114 @@ pub trait ILocalLibraryService: Send + Sync {
     /// Which server answers a ping: its type and version. None when nothing answered.
     async fn get_server_info(&self) -> Option<ServerInfo> {
         None
+    }
+
+    /// Cross-root signal reporting whether the mappings file is loading, loaded, or failed.
+    /// Test fakes default to a born-`Loaded` signal so outer loops never stall on them.
+    fn loaded_signal(&self) -> RootSignal<LoadState> {
+        let (_send, signal) = root_channel(LoadState::Loaded);
+        signal
+    }
+
+    /// Waits holding no gated locks until the mappings leave `LoadState::Loading`.
+    /// When the load failed, triggers one single-flight background reload and returns
+    /// `LoadState::Failed` immediately without waiting for that reload.
+    async fn await_loaded(&self, unlocked: &mut Unlocked) -> LoadState {
+        let signal = self.loaded_signal();
+        let state = signal
+            .wait_for(unlocked, |state| *state != LoadState::Loading)
+            .await
+            .unwrap_or_else(|_| signal.current());
+        if state == LoadState::Failed {
+            self.trigger_reload();
+        }
+        state
+    }
+
+    /// Attaches the placement gate bundle and starts the initial mappings load in its own outer
+    /// loop. No-op for services without a mappings file.
+    fn start_initial_load(&self, _gate: GateParts) {}
+
+    /// Starts one background reload when the mappings are in `LoadState::Failed` and no reload is
+    /// already running. No-op for services without a mappings file.
+    fn trigger_reload(&self) {}
+
+    /// [`Self::register_downloaded_song_as`] routing the mappings save through `passes`.
+    async fn register_downloaded_song_with_pass(
+        &self,
+        song: &Song,
+        local_path: &str,
+        heart: Option<KeptHeart>,
+        _passes: &PassSet,
+    ) -> anyhow::Result<()> {
+        self.register_downloaded_song_as(song, local_path, heart).await
+    }
+
+    /// [`Self::forget_mapping`] routing the mappings save through `passes`.
+    async fn forget_mapping_with_pass(
+        &self,
+        local_path: &str,
+        _passes: &PassSet,
+    ) -> anyhow::Result<Vec<LocalSongMapping>> {
+        self.forget_mapping(local_path).await
+    }
+
+    /// [`Self::forget_mapping_keyed`] routing the mappings save through `passes`.
+    async fn forget_mapping_keyed_with_pass(&self, key: &str, _passes: &PassSet) -> anyhow::Result<bool> {
+        self.forget_mapping_keyed(key).await
+    }
+
+    /// [`Self::restore_mappings`] routing existence stats and the mappings save through `passes`.
+    async fn restore_mappings_with_pass(
+        &self,
+        mappings: &[LocalSongMapping],
+        local_path: &str,
+        _passes: &PassSet,
+    ) -> anyhow::Result<()> {
+        self.restore_mappings(mappings, local_path).await
+    }
+
+    /// [`Self::update_local_path`] routing the mappings save through `passes`.
+    async fn update_local_path_with_pass(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        passes: &PassSet,
+    ) -> anyhow::Result<usize> {
+        self.update_local_paths_with_pass(&[(old_path.to_string(), new_path.to_string())], passes)
+            .await
+    }
+
+    /// [`Self::update_local_paths`] routing the mappings save through `passes`.
+    async fn update_local_paths_with_pass(
+        &self,
+        moves: &[(String, String)],
+        _passes: &PassSet,
+    ) -> anyhow::Result<usize> {
+        self.update_local_paths(moves).await
+    }
+
+    /// [`Self::find_mapping_by_tags`] routing candidate existence stats through `passes`.
+    async fn find_mapping_by_tags_with_pass(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        _passes: &PassSet,
+    ) -> anyhow::Result<Option<LocalSongMapping>> {
+        Ok(self.find_mapping_by_tags(artist, title, album).await)
+    }
+
+    /// [`Self::get_local_path_for_external_song_as`] routing file existence stats through `passes`.
+    async fn get_local_path_for_external_song_with_pass(
+        &self,
+        user: Option<&str>,
+        external_provider: &str,
+        external_id: &str,
+        _passes: &PassSet,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .get_local_path_for_external_song_as(user, external_provider, external_id)
+            .await)
     }
 }

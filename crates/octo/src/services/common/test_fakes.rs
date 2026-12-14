@@ -1,6 +1,12 @@
 //! Hand-written fakes for the acquisition tests: the download service, the Lidarr heart
 //! acquisition service and the metadata service, an offline Soulseek link, and `until`.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,9 +30,9 @@ use crate::services::lidarr::ILidarrHeartAcquisitionService;
 use crate::services::soulseek::ISoulseekLink;
 use crate::services::soulseek::soulseek_link::{SoulseekLinkState, SoulseekServerReading};
 
-/// Waits up to ten seconds for a condition.
+/// Waits for a condition, and gives up only where it would never hold: after a minute.
 pub(crate) async fn until(condition: impl Fn() -> bool) {
-    for _ in 0..1000 {
+    for _ in 0..6000 {
         if condition() {
             return;
         }

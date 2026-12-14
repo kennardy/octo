@@ -11,13 +11,13 @@ use tracing::{debug, warn};
 
 use super::album_ownership::LibraryAlbumIndex;
 use super::album_rule::AlbumLevel;
-use super::navidrome_playlist_api::NavidromePlaylistApi;
 use super::navidrome_song_walk::{
     PageSink, READER_RETRY_AFTER_DEEP, ReadAll, WalkStep, read_all_over, read_all_over_pages,
 };
 use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
+use crate::services::library::library_api::LibraryApi;
 
 /// One page of the library, with how many rows Navidrome's page held; None when Navidrome could
 /// not be read. Tests answer from a list.
@@ -114,6 +114,10 @@ struct Inner {
     refresh_hooks: Mutex<Vec<RefreshHook>>,
     /// The run of observing, and the number of the last still read whose observing ended.
     observe: Mutex<ObserveState>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+    )]
     observed: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     hooks: Mutex<ObserveHooks>,
@@ -152,7 +156,7 @@ impl LibrarySnapshot {
     pub const RETRY_AFTER_DEEP: TimeDelta = READER_RETRY_AFTER_DEEP;
 
     /// The library read through Navidrome's native song list, as the admin.
-    pub fn new(navidrome: Arc<NavidromePlaylistApi>) -> Self {
+    pub fn new(navidrome: Arc<dyn LibraryApi>) -> Self {
         Self::with_reader(read_all_over(navidrome), Clock::system())
     }
 
@@ -176,6 +180,10 @@ impl LibrarySnapshot {
                 whole_observers: Mutex::new(Vec::new()),
                 refresh_hooks: Mutex::new(Vec::new()),
                 observe: Mutex::new(ObserveState::default()),
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+                )]
                 observed: tokio::sync::watch::Sender::new(0),
                 #[cfg(test)]
                 hooks: Mutex::new(ObserveHooks::default()),
@@ -422,6 +430,10 @@ impl LibrarySnapshot {
 
     /// Waits until the observing of the still read numbered `generation`, or of a later one, has
     /// ended.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the snapshot's observers, whose music-root stats run through the seam's watchdog and read a timeout as Unsure, so the wait ends within one watchdog"
+    )]
     async fn observed(&self, generation: u64) {
         let mut seen = self.inner.observed.subscribe();
         let _ = seen.wait_for(|seen| *seen >= generation).await;
@@ -697,6 +709,12 @@ async fn observe_runs(inner: Arc<Inner>, first: Observation) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
+
     use super::*;
     use crate::services::family::library_index::scope_for_tests;
     use crate::services::library::navidrome_song_walk::{FailureKind, SongSort, WalkEnd, WalkFailure};

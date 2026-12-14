@@ -81,7 +81,7 @@ impl Respond for LandingNavidrome {
 }
 
 struct Landing {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     _directory: tempfile::TempDir,
@@ -109,6 +109,7 @@ impl Landing {
         state
             .settings
             .set_raw("Library:DownloadPath", Some(&directory.path().to_string_lossy()));
+        state.music_folder.set_for_tests(directory.path());
         Landing {
             app: app(&state),
             state,

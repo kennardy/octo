@@ -86,9 +86,19 @@ pub enum ExplicitMark {
 }
 
 impl ExplicitMark {
-    /// OpenSubsonic's `explicitStatus` (`explicit`, `clean`, or anything else for none).
-    pub fn from_status(status: &str) -> Self {
+    /// Normalizes both abbreviated `library.db` codes (`"e"`, `"c"`) and OpenSubsonic words
+    /// (`"explicit"`, `"clean"`) into canonical OpenSubsonic strings (`"explicit"`, `"clean"`, or `""`).
+    pub fn normalize_status(status: &str) -> &'static str {
         match status.trim().to_ascii_lowercase().as_str() {
+            "e" | "explicit" => "explicit",
+            "c" | "clean" => "clean",
+            _ => "",
+        }
+    }
+
+    /// OpenSubsonic's `explicitStatus` (`explicit`/`e`, `clean`/`c`, or anything else for none).
+    pub fn from_status(status: &str) -> Self {
+        match Self::normalize_status(status) {
             "explicit" => ExplicitMark::Explicit,
             "clean" => ExplicitMark::Clean,
             _ => ExplicitMark::Unrated,
@@ -1158,6 +1168,11 @@ pub fn log_unknown(state: &AppState, caller: &FamilyCaller, endpoint: &str) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     use super::*;
     use octo_core::family::abilities::{Abilities, Preset, StreamCap};
     use octo_core::family::quality::{DeviceQualityMode, QualityPreference, StreamQuality};

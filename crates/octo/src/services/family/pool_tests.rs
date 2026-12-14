@@ -7,6 +7,8 @@ use octo_core::models::domain::Song;
 use serde_json::json;
 
 use super::*;
+use crate::services::common::base_download_service::PLACEMENT;
+use crate::services::family::SharedLibraries;
 use crate::services::family::family_playlist_store::FamilyPlaylistEntry;
 use crate::services::family::test_support::{World, eventually, navidrome_with_songs, song_row, write_file};
 
@@ -342,6 +344,7 @@ async fn upgrade_repoints_every_link() {
         album: "Album".into(),
         refs: Vec::new(),
         transcoded_from: None,
+        copied_for: Vec::new(),
     });
     let alex_old = world.pool.link(&mp3, "alex").await.expect("linked");
     let sam_old = world.pool.link(&mp3, "sam").await.expect("linked");
@@ -1067,7 +1070,7 @@ fn tagged_flac(path: &str, artist: &str, album: &str, title: &str) {
     file.set_performers(&[artist.to_string()]);
     file.set_album(Some(album));
     file.set_title(Some(title));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// The names in `folder`, sorted.
@@ -1153,7 +1156,7 @@ async fn promote_joins_the_album_folder_by_another_name() {
     tagged_flac(&pooled, "Artist", "Album", "Song");
     let mut numbered = octo_media::tags::TagFile::open(Path::new(&pooled)).expect("opens");
     numbered.set_track(1);
-    numbered.save().expect("saved");
+    numbered.save_fixture().expect("saved");
     world.pool.link(&pooled, "alex").await.expect("linked");
 
     let shared = world.pool.promote(&pooled).await.expect("moved");
@@ -1242,7 +1245,7 @@ fn wall_flac(path: &str, title: &str, track: u32, disc: u32) {
     file.set_track(track);
     file.set_disc(disc);
     file.set_disc_count(2);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// A pool song of disc 2 promoted into a shared album whose disc 1 lies loose and is the
@@ -1456,7 +1459,7 @@ async fn promote_names_an_octo_song_from_its_saved_values_while_its_tags_hold() 
         let mut file = octo_media::tags::TagFile::open(Path::new(&pooled)).expect("opens");
         file.set_track(track);
         file.set_year(0);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         let saved = LayoutValues {
             artist: "Fleetwood Mac".into(),
             track_artist: "Fleetwood Mac".into(),
@@ -1543,19 +1546,60 @@ fn holds_no_record(records: &Path) -> bool {
     })
 }
 
+async fn pass_for_dir(root: &Path) -> PassSet {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::test_kit::TestGate;
+
+    let pool = root.join(".unused-pool");
+    let tg = TestGate::new(root, &pool);
+    let mut unlocked = tg.mint_unlocked();
+    match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    }
+}
+
+async fn move_with_in_test(
+    root: &Path,
+    staging: &Path,
+    from: &Path,
+    to: &Path,
+    staged_for: Staged,
+    rename: impl Fn(&PassSet, &Path, &Path) -> Result<(), GatedFsError>,
+) -> Result<(), GatedFsError> {
+    let passes = pass_for_dir(root).await;
+    move_with_pass(&passes, staging, from, to, staged_for, rename)
+}
+
 /// A pool file moved across disks takes its name only once the whole copy stands beside it, and
 /// the file it came from goes last.
-#[test]
-fn a_pool_move_across_disks_takes_its_name_only_once_whole() {
+#[tokio::test]
+async fn a_pool_move_across_disks_takes_its_name_only_once_whole() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let from = dir.path().join("Artist/Album/01 Song.mp3");
     write_file(&from.to_string_lossy(), 10);
     let to = dir.path().join("elsewhere/Artist/Album/01 Song.mp3");
     let staging = dir.path().join(".octo-incoming");
 
-    move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    })
+    move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await
     .expect("moved");
 
     assert_eq!(std::fs::read(&to).expect("there").len(), 10);
@@ -1601,6 +1645,34 @@ fn files_named_like(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
 /// A pool move across disks whose source the disk refuses to remove is an error, and its copy is
 /// taken back, so a caller that takes the error as nothing moved is right: the next recovery
 /// leaves exactly one copy, where the song was.
+async fn recover_in_test(staging: &Path, music_root: &Path, pool_root: Option<&Path>) {
+    use crate::services::common::base_download_service::recover_replacements;
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::locks::LocksRef;
+    use crate::services::gate::test_kit::TestGate;
+
+    let fallback_pool = music_root.join(".unused-pool");
+    let pool = pool_root.unwrap_or(&fallback_pool);
+    let targets = if pool_root.is_some() {
+        TargetSet::both()
+    } else {
+        TargetSet::music_root()
+    };
+    let tg = TestGate::new(music_root, pool);
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, targets, &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected test pass, got {other:?}"),
+    };
+    let locks = LocksRef::from_unlocked(&unlocked);
+    let _placing = PLACEMENT.placing(locks).await;
+    recover_replacements(staging, &passes).expect("recovery succeeded");
+}
+
 #[tokio::test]
 async fn a_pool_move_whose_source_cannot_go_fails_and_leaves_one_copy() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1610,11 +1682,23 @@ async fn a_pool_move_whose_source_cannot_go_fails_and_leaves_one_copy() {
     let staging = dir.path().join(".octo-incoming");
     PLACEMENT.refuse_removals(&[&from]);
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     PLACEMENT.allow_all();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_err(), "the move fails");
     assert_eq!(
@@ -1639,9 +1723,21 @@ async fn a_pool_move_it_cannot_take_back_is_finished_by_recovery() {
     let records = staging.join("replacing");
     PLACEMENT.refuse_removals(&[&from, &to]);
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     PLACEMENT.allow_all();
 
     assert!(moved.is_ok(), "the copy is the song's: {moved:?}");
@@ -1649,7 +1745,7 @@ async fn a_pool_move_it_cannot_take_back_is_finished_by_recovery() {
     assert!(!holds_no_record(&records), "its record stays");
     PLACEMENT.take_settling();
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     let folder = to.parent().expect("a folder").to_string_lossy().into_owned();
     assert_eq!(
@@ -1671,8 +1767,8 @@ async fn a_pool_move_it_cannot_take_back_is_finished_by_recovery() {
 /// A pool move across disks writes its record, marks it whole and marks it moved each with the
 /// records folder flushed, before the move goes on: a power cut never takes back what a record
 /// said once the move acted on it.
-#[test]
-fn a_pool_moves_record_and_its_marks_last_before_the_move_goes_on() {
+#[tokio::test]
+async fn a_pool_moves_record_and_its_marks_last_before_the_move_goes_on() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let from = dir.path().join("Artist/Album/01 Song.mp3");
     write_file(&from.to_string_lossy(), 10);
@@ -1681,9 +1777,21 @@ fn a_pool_moves_record_and_its_marks_last_before_the_move_goes_on() {
     PLACEMENT.refuse_removals(&[&from, &to]);
     PLACEMENT.take_settling();
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     let log = PLACEMENT.take_settling();
     PLACEMENT.allow_all();
 
@@ -1719,12 +1827,24 @@ async fn a_take_back_whose_folder_cannot_be_flushed_keeps_its_record() {
     let records = staging.join("replacing");
     PLACEMENT.refuse_flushes(&[&to]);
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     let kept = !holds_no_record(&records);
     PLACEMENT.allow_all();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_err(), "the move fails");
     assert!(kept, "its record stays while the take-back may not last");
@@ -1748,12 +1868,17 @@ async fn a_members_copy_move_whose_source_cannot_go_is_done() {
     let staging = dir.path().join(".octo-incoming");
     PLACEMENT.refuse_removals(&[&from]);
 
-    let moved = move_with(&staging, &from, &to, Staged::Move, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(dir.path(), &staging, &from, &to, Staged::Move, |_, from, _| {
+        Err(GatedFsError::UnrootedIo {
+            op: "rename",
+            path: from.to_path_buf(),
+            source: io::Error::from(io::ErrorKind::CrossesDevices),
+        })
+    })
+    .await;
     PLACEMENT.allow_all();
     let waits = from.is_file();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_ok(), "{moved:?}");
     assert!(waits, "its source waits for the next recovery");
@@ -1774,14 +1899,14 @@ async fn a_members_copy_move_stopped_after_its_rename_keeps_its_new_place() {
     write_file(&from.to_string_lossy(), 10);
     let to = dir.path().join("alex/Artist/Album (2004)/01 Song.mp3");
     let staging = dir.path().join(".octo-incoming");
-    let (_, mut record) = PLACEMENT
-        .copy_under_way(&staging, &to, Some(&from), false)
-        .expect("recorded");
-    record.mark_whole().expect("marked whole");
+    let passes = pass_for_dir(dir.path()).await;
+    let (_, mut record) =
+        copy_under_way_with_pass(&passes, &staging, &to, Some(&from), false).expect("recorded");
+    record.mark_whole_with_pass(&passes).expect("marked whole");
     write_file(&to.to_string_lossy(), 10);
     record.keep();
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert_eq!(
         files_named_like(dir.path(), "01 Song.mp3"),
@@ -1804,11 +1929,23 @@ async fn a_pool_move_whose_record_cannot_say_moved_fails_and_is_taken_back() {
     PLACEMENT.refuse_removals(&[&from, &to]);
     PLACEMENT.refuse_moved_marks();
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     PLACEMENT.allow_all();
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(&staging, dir.path(), None).await;
 
     assert!(moved.is_err(), "the move fails");
     assert_eq!(
@@ -1844,7 +1981,12 @@ async fn a_pool_move_stopped_before_its_source_went_is_taken_back() {
     });
     std::fs::write(records.join("sss.json"), record.to_string()).expect("written");
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(
+        &staging,
+        Path::new(&world.music()),
+        Some(Path::new(&world.members())),
+    )
+    .await;
 
     assert!(!Path::new(&to).exists(), "the copy is taken back");
     assert!(
@@ -1887,7 +2029,12 @@ async fn a_pool_move_whose_source_is_gone_gives_its_copy_the_name() {
     let record = json!({ "original": to, "staged": staged, "source": from, "size": 10, "whole": true });
     std::fs::write(records.join("ooo.json"), record.to_string()).expect("written");
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(
+        &staging,
+        Path::new(&world.music()),
+        Some(Path::new(&world.members())),
+    )
+    .await;
 
     assert_eq!(
         std::fs::read(&to).ok().map(|bytes| bytes.len()),
@@ -1913,7 +2060,12 @@ async fn a_stray_pool_copy_is_removed_by_recovery() {
     let record = json!({ "original": link, "staged": stray });
     std::fs::write(records.join("hhh.json"), record.to_string()).expect("written");
 
-    drop(PLACEMENT.placing(&staging).await);
+    recover_in_test(
+        &staging,
+        Path::new(&world.music()),
+        Some(Path::new(&world.members())),
+    )
+    .await;
 
     assert!(!Path::new(&stray).exists(), "the unfinished copy is gone");
     assert_eq!(
@@ -2327,4 +2479,1029 @@ async fn a_late_disk_with_an_old_marker_is_taken_at_the_next_placement() {
     let text = std::fs::read_to_string(format!("{root}/{POOL_MARKER}")).expect("the marker");
     assert!(text.lines().any(|line| line.starts_with("token: ")), "{text}");
     assert!(world.pool.pool_ready());
+}
+
+fn wire_test_gate(world: &World) -> octo_gate_ticket::Guarded<crate::services::gate::test_kit::TestGate> {
+    use crate::services::gate::test_kit::TestGate;
+
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    tg
+}
+
+#[tokio::test]
+async fn wait_for_path_deadline_extends_across_pool_outage() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let world = World::new(None);
+    let shared = world.music();
+    let pool = FamilyPool::with_timing(
+        PoolParts {
+            settings: world.settings.clone(),
+            store: Arc::new(FamilyPoolStore::in_memory()),
+            family: world.family.clone(),
+            index: world.index.clone(),
+            library: world.library.clone(),
+            playlists: world.playlists.clone(),
+            stars: world.stars.clone(),
+            shared_root: Box::new(move || shared.clone()),
+        },
+        PoolTiming {
+            poll: Duration::from_millis(10),
+            max_wait: Duration::from_millis(40),
+        },
+    );
+    let tg = TestGate::new(world.music(), world.members());
+    pool.set_gate_parts(tg.parts());
+
+    // Close the pool root so the deadline clock pauses while it is unavailable.
+    tg.checker.set_wait(Target::Pool, "pool offline", false);
+    let mut u_seed = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_seed, Target::Pool, &GateCancel::none())
+        .await;
+
+    let path = format!("{}/alex/{SONG}", world.members());
+    let pool_bg = Arc::clone(&pool);
+    let path_bg = path.clone();
+    let mut u_wait = tg.mint_unlocked();
+    let waiter = tokio::spawn(async move {
+        pool_bg
+            .wait_for_path_unlocked(&mut u_wait, &path_bg, Some(10), &GateCancel::none())
+            .await
+    });
+
+    // Sleep longer than base max_wait while Pool is closed: the wait must NOT expire yet.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert!(
+        !waiter.is_finished(),
+        "wait_for_path must pause deadline while Pool is closed"
+    );
+
+    // Reopen Pool and publish the song in the index: waiter resolves with the song.
+    let navidrome = navidrome_with_songs(json!([song_row(
+        "alex-1",
+        10,
+        &format!("{}/alex", world.members()),
+        SONG,
+        100
+    )]))
+    .await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("refreshed");
+    tg.checker.set_pass(Target::Pool);
+    let mut u_open = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_open, Target::Pool, &GateCancel::none())
+        .await;
+
+    let found = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .expect("resolved in time")
+        .expect("task joined");
+    assert!(found.is_some(), "song found after pool reopened");
+}
+
+#[tokio::test]
+async fn promote_and_link_retry_after_stale_pass_is_idempotent() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 20);
+    let mut u = tg.mint_unlocked();
+
+    // Link twice (simulating a retry): single ref, link present, zero duplicates.
+    match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(link)) => assert!(is_link(&link)),
+        other => panic!("expected link success, got {other:?}"),
+    }
+    match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(_)) => {}
+        other => panic!("expected idempotent link success, got {other:?}"),
+    }
+    assert_eq!(world.pool.store().get(&pooled).expect("recorded").refs, ["alex"]);
+
+    // Close MusicRoot before promote: file and record remain untouched.
+    tg.checker.set_wait(Target::MusicRoot, "music offline", false);
+    match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::MusicRoot),
+        other => panic!("expected GateClosed(MusicRoot), got {other:?}"),
+    }
+    assert!(Path::new(&pooled).is_file());
+    assert_eq!(world.pool.store().get(&pooled).expect("kept").refs, ["alex"]);
+
+    // Reopen MusicRoot and retry promote: moves cleanly into shared library.
+    tg.checker.set_pass(Target::MusicRoot);
+    match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(shared)) => {
+            assert!(Path::new(&shared).is_file());
+            assert!(!Path::new(&pooled).exists());
+            assert!(world.pool.store().get(&pooled).is_none());
+        }
+        other => panic!("expected promote success, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn promote_refuses_when_either_music_root_or_pool_is_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 16);
+    let mut u = tg.mint_unlocked();
+
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed(Pool), got {other:?}"),
+    }
+    assert!(Path::new(&pooled).is_file());
+
+    tg.checker.set_pass(Target::Pool);
+    tg.checker.set_wait(Target::MusicRoot, "music closed", false);
+    match world
+        .pool
+        .for_owner_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::MusicRoot),
+        other => panic!("expected GateClosed(MusicRoot), got {other:?}"),
+    }
+    assert!(Path::new(&pooled).is_file());
+}
+
+#[tokio::test]
+async fn mid_run_closed_disk_judges_holding_nothing_and_returns_gate_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    // Point link at a non-existent pool file while Pool root transitions to closed: outer loop
+    // judges holding nothing and returns GateClosed.
+    let missing = format!("{}/{SONG}", world.pool.pool_root_path());
+    tg.checker.set_wait(Target::Pool, "pool went offline", false);
+    let mut u = tg.mint_unlocked();
+    match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &missing, "alex")
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => {
+            assert_eq!(wait.target, Target::Pool);
+            assert_eq!(wait.line, "pool went offline");
+        }
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    // Claims and naming lock are completely free after GateClosed.
+    let lref = crate::services::gate::locks::LocksRef::from_unlocked(&u);
+    assert!(lref.try_pool_claim(&[&missing]).is_some());
+    assert!(lref.try_naming_lock().is_some());
+}
+
+#[tokio::test]
+async fn copy_shared_for_retries_cleanly_after_gate_reopens() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let shared = format!("{}/{SONG}", world.music());
+    write_file(&shared, 24);
+    let mut u = tg.mint_unlocked();
+
+    tg.checker.set_wait(Target::Pool, "pool offline", false);
+    match world
+        .pool
+        .copy_shared_for_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &shared,
+            "alex",
+            Some("k:1"),
+            Some(&song()),
+        )
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().list().is_empty());
+
+    tg.checker.set_pass(Target::Pool);
+    let link = match world
+        .pool
+        .copy_shared_for_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &shared,
+            "alex",
+            Some("k:1"),
+            Some(&song()),
+        )
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(link)) => link,
+        other => panic!("expected copy success, got {other:?}"),
+    };
+    assert!(is_link(&link));
+    assert_eq!(world.pool.store().list().len(), 1);
+}
+
+#[tokio::test]
+async fn let_go_while_pool_closed_returns_gate_closed_and_cleans_once_open() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 18);
+    let mut u = tg.mint_unlocked();
+
+    let link = match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(link)) => link,
+        other => panic!("expected link, got {other:?}"),
+    };
+    assert!(is_link(&link));
+
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .let_go_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().has_ref(&pooled, "alex"));
+
+    tg.checker.set_pass(Target::Pool);
+    match world
+        .pool
+        .let_go_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(()) => {}
+        other => panic!("expected let_go Done, got {other:?}"),
+    }
+    assert!(!is_link(&link));
+    assert!(world.pool.store().get(&pooled).is_none());
+}
+
+#[tokio::test]
+async fn sweep_dangling_and_gc_keep_records_when_pool_gate_is_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 12);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+    std::fs::remove_file(&pooled).expect("removed by hand");
+
+    tg.checker.set_wait(Target::Pool, "pool unmounted", false);
+    let mut u = tg.mint_unlocked();
+    match world
+        .pool
+        .sweep_dangling_unlocked(&mut u, &GateCancel::none())
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected sweep GateClosed, got {other:?}"),
+    }
+    assert_eq!(world.pool.store().get(&pooled).expect("kept").refs, ["alex"]);
+
+    match world.pool.gc_unlocked(&mut u, &GateCancel::none(), &pooled).await {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected gc GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&pooled).is_some());
+}
+
+#[tokio::test]
+async fn relayout_held_routes_through_gate_and_preserves_store_when_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let old = world.pool_file(SONG, 14);
+    let new = format!(
+        "{}/Artist/Album (Deluxe)/01 Song.mp3",
+        world.pool.pool_root_path()
+    );
+    world.pool.link(&old, "alex").await.expect("linked");
+    let held = world.pool.try_hold(&[&old, &new]).expect("held");
+    let mut u = tg.mint_unlocked();
+
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .relayout_held_unlocked(&mut u, &GateCancel::none(), &held, &old, &new, None)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected relayout GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&old).is_some());
+    assert!(world.pool.store().get(&new).is_none());
+
+    tg.checker.set_pass(Target::Pool);
+    match world
+        .pool
+        .relayout_held_unlocked(&mut u, &GateCancel::none(), &held, &old, &new, None)
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(RelayoutOutcome::Moved)) => {}
+        other => panic!("expected relayout Moved, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&old).is_none());
+    assert!(world.pool.store().get(&new).is_some());
+}
+
+#[tokio::test]
+async fn promote_and_gc_propagate_mapping_gate_errors() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 16);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+    world
+        .library
+        .register_downloaded_song(&song(), &pooled)
+        .await
+        .expect("mapped");
+
+    let mut u = tg.mint_unlocked();
+    let promoted = match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(path)) => path,
+        other => panic!("expected promote success, got {other:?}"),
+    };
+    let mappings = world.library.get_mappings().await;
+    assert!(
+        mappings.iter().any(|m| m.local_path == promoted),
+        "mapping moved to promoted path"
+    );
+
+    // Unlink + gc removes the file and forgets its mapping cleanly under passes.
+    let second = world.pool_file("Artist/Album/02 Other.mp3", 16);
+    world.pool.link(&second, "alex").await.expect("linked");
+    world
+        .library
+        .register_downloaded_song(&song(), &second)
+        .await
+        .expect("mapped");
+    tg.checker.set_pass(Target::MusicRoot);
+    world.pool.unlink(&second, "alex").await.expect("unlinked");
+    let mappings_after = world.library.get_mappings().await;
+    assert!(
+        !mappings_after.iter().any(|m| m.local_path == second),
+        "gc forgot mapping through forget_mapping_with_pass"
+    );
+}
+
+#[tokio::test]
+async fn settle_link_errors_judge_once_for_closed_pool_and_healthy_disk() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 20);
+    let mut u = tg.mint_unlocked();
+
+    // Pool closed: settle_unlocked parks with GateClosed and leaves zero partial refs.
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .settle_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &pooled,
+            &["alex".to_string(), "sam".to_string()],
+            false,
+            None,
+        )
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&pooled).is_none());
+
+    // Healthy disk with one valid member and one unknown member: settles valid member and logs
+    // the unknown member once without re-running the outer loop.
+    tg.checker.set_pass(Target::Pool);
+    let checks_before = tg.checker.checks_for(Target::Pool);
+    match world
+        .pool
+        .settle_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &pooled,
+            &["alex".to_string(), "nobody".to_string()],
+            false,
+            None,
+        )
+        .await
+    {
+        PoolMoveOutcome::Done(path) => assert_eq!(path, pooled),
+        other => panic!("expected Done on healthy disk, got {other:?}"),
+    }
+    assert!(world.pool.store().has_ref(&pooled, "alex"));
+    assert_eq!(
+        tg.checker.checks_for(Target::Pool) - checks_before,
+        1,
+        "healthy disk settles in one check with zero retry loop"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_for_edit_moves_sole_owner_and_copies_shared_owner_preserving_mtime() {
+    use std::time::{Duration, SystemTime};
+
+    let world = World::new(None);
+    // Multi-owner pooled song: Alex and Sam both link to it, with a lyrics sidecar.
+    let shared_pooled = world.pool_file(SONG, 12);
+    let shared_lrc = shared_pooled.replace(".mp3", ".lrc");
+    write_file(&shared_lrc, 8);
+    let pinned_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&shared_pooled)
+        .and_then(|f| f.set_modified(pinned_time))
+        .expect("set mtime");
+    let alex_link = world
+        .pool
+        .link(&shared_pooled, "alex")
+        .await
+        .expect("alex linked");
+    let sam_link = world.pool.link(&shared_pooled, "sam").await.expect("sam linked");
+    assert_eq!(
+        world.pool.is_pooled_for("alex", &alex_link).as_deref(),
+        Some(shared_pooled.as_str())
+    );
+    assert_eq!(
+        world.pool.pooled_owner_of(&sam_link),
+        Some(("sam".to_string(), shared_pooled.clone()))
+    );
+
+    // Detaching Alex copies atomically to Alex's folder, preserves mtime, and leaves .pool + Sam intact.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&shared_pooled, "alex")
+            .await
+            .expect("detached")
+    );
+    assert!(!is_link(&alex_link), "Alex's file is now a real file");
+    assert_eq!(std::fs::read(&alex_link).expect("alex bytes").len(), 12);
+    let alex_mtime = std::fs::metadata(&alex_link)
+        .and_then(|m| m.modified())
+        .expect("alex mtime");
+    assert_eq!(alex_mtime, pinned_time, "copy_staged preserves mtime");
+    assert!(Path::new(&shared_pooled).is_file(), "pool copy stays for Sam");
+    assert!(is_link(&sam_link), "Sam stays linked");
+    assert_eq!(
+        world.pool.store().get(&shared_pooled).expect("refs").refs,
+        ["sam"]
+    );
+    assert!(
+        world.pool.is_pooled_for("alex", &alex_link).is_none(),
+        "detached file is no longer pooled for Alex"
+    );
+
+    // Detaching Sam (now sole owner) moves the file + .lrc out of .pool and removes the store record.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&shared_pooled, "sam")
+            .await
+            .expect("sole detach")
+    );
+    assert!(!is_link(&sam_link), "Sam's file is now a real file");
+    assert_eq!(std::fs::read(&sam_link).expect("sam bytes").len(), 12);
+    assert!(!Path::new(&shared_pooled).exists(), "pool file moved out");
+    assert!(!Path::new(&shared_lrc).exists(), "pool lyrics moved out");
+    let sam_lrc = sam_link.replace(".mp3", ".lrc");
+    assert!(Path::new(&sam_lrc).is_file() && !is_link(&sam_lrc));
+    assert!(world.pool.store().get(&shared_pooled).is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_detach_for_edit_preserves_shared_song_and_sibling_album_covers() {
+    let world = World::new(None);
+    let shared_song = "Artist/Album/01 Shared.mp3";
+    let alex_only_song = "Artist/Album/02 AlexOnly.mp3";
+    let sam_only_song = "Artist/Album/03 SamOnly.mp3";
+
+    let p_shared = world.pool_file(shared_song, 16);
+    let p_alex = world.pool_file(alex_only_song, 14);
+    let p_sam = world.pool_file(sam_only_song, 18);
+    let pool_cover = Path::new(&p_shared)
+        .parent()
+        .expect("album dir")
+        .join("cover.jpg");
+    std::fs::write(&pool_cover, b"cover-bytes").expect("pool cover");
+
+    let alex_shared = world.pool.link(&p_shared, "alex").await.expect("alex shared");
+    let sam_shared = world.pool.link(&p_shared, "sam").await.expect("sam shared");
+    let alex_sole = world.pool.link(&p_alex, "alex").await.expect("alex sole");
+    let sam_sole = world.pool.link(&p_sam, "sam").await.expect("sam sole");
+
+    // Both members detach the shared song concurrently: one copies, the second moves as sole owner.
+    let (r_alex, r_sam) = tokio::join!(
+        world.pool.detach_for_edit(&p_shared, "alex"),
+        world.pool.detach_for_edit(&p_shared, "sam"),
+    );
+    assert!(r_alex.expect("alex detach"));
+    assert!(r_sam.expect("sam detach"));
+    assert!(!is_link(&alex_shared) && std::fs::read(&alex_shared).expect("alex").len() == 16);
+    assert!(!is_link(&sam_shared) && std::fs::read(&sam_shared).expect("sam").len() == 16);
+    assert!(world.pool.store().get(&p_shared).is_none());
+
+    // Both members detach their own sole-owner tracks in the same album folder concurrently.
+    // Pause Alex deterministically right after `move_pool_file` while Sam finishes completely:
+    // Sam sees zero audio files left in `.pool/Artist/Album` and deletes `pool_cover`, so Alex
+    // must have materialized `alex_cover` BEFORE moving `p_alex` out of the pool.
+    let (reached, release) = world.pool.pause_detach_after_move(&p_alex);
+    let alex_task = tokio::spawn({
+        let pool = world.pool.clone();
+        let p_alex = p_alex.clone();
+        async move { pool.detach_for_edit(&p_alex, "alex").await }
+    });
+    tokio::task::spawn_blocking(move || reached.recv_timeout(std::time::Duration::from_secs(5)))
+        .await
+        .expect("pause waiter joined")
+        .expect("alex reached after-move pause");
+    let r_sam_sole = world.pool.detach_for_edit(&p_sam, "sam").await;
+    assert!(r_sam_sole.expect("sam sole"));
+    assert!(
+        !pool_cover.exists(),
+        "Sam cleaned up the now-lonely pool cover while Alex was paused after move_pool_file"
+    );
+    let _ = release.send(());
+    let r_alex_sole = alex_task.await.expect("alex task joined");
+    assert!(r_alex_sole.expect("alex sole"));
+    assert!(!is_link(&alex_sole) && std::fs::read(&alex_sole).expect("alex sole").len() == 14);
+    assert!(!is_link(&sam_sole) && std::fs::read(&sam_sole).expect("sam sole").len() == 18);
+    let alex_cover = Path::new(&alex_sole).parent().expect("dir").join("cover.jpg");
+    let sam_cover = Path::new(&sam_sole).parent().expect("dir").join("cover.jpg");
+    assert!(
+        alex_cover.is_file() && !is_link(&alex_cover.to_string_lossy()),
+        "Alex must have a materialized cover, not a dangling symlink"
+    );
+    assert!(
+        sam_cover.is_file() && !is_link(&sam_cover.to_string_lossy()),
+        "Sam must have a materialized cover, not a dangling symlink"
+    );
+    assert_eq!(std::fs::read(&alex_cover).expect("alex cover"), b"cover-bytes");
+    assert_eq!(std::fs::read(&sam_cover).expect("sam cover"), b"cover-bytes");
+    assert!(
+        !pool_cover.exists(),
+        "lonely pool cover cleaned up after both detaches"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sweep_dangling_never_deletes_real_file_after_mid_detach_crash() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 16);
+    let original = std::fs::read(&pooled).expect("original pool bytes");
+    world.library.map("test", "1", &pooled);
+    let link = world.pool.link(&pooled, "alex").await.expect("linked");
+    // Keep another song in `.pool/` so the pool folder and marker are plainly present.
+    world.pool_file("Other/Album/01 Other.mp3", 5);
+
+    // Simulate a crash right after `move_pool_file` replaced Alex's symlink with the real audio
+    // file, before `pool.store.remove(&pooled)` ran: store still lists Alex, `.pool/` file is
+    // gone, and Alex's path holds the real song.
+    std::fs::remove_file(&link).expect("remove symlink");
+    std::fs::rename(&pooled, &link).expect("move pool file onto member path");
+    assert!(!Path::new(&pooled).exists());
+    assert!(!is_link(&link) && Path::new(&link).is_file());
+    assert_eq!(
+        world.pool.store().get(&pooled).expect("stale record").refs,
+        ["alex"]
+    );
+
+    // Two dangling sweeps past SWEEP_SPACING clear the stale store record without touching Alex's
+    // real song on disk.
+    assert_eq!(world.pool.sweep_dangling().await, 0, "first miss records time");
+    world.later(11);
+    assert_eq!(world.pool.sweep_dangling().await, 1, "stale record swept");
+    assert!(
+        !is_link(&link) && Path::new(&link).is_file(),
+        "Alex's real song must survive a post-crash dangling sweep"
+    );
+    assert_eq!(std::fs::read(&link).expect("song bytes intact"), original);
+    assert!(
+        world.pool.store().get(&pooled).is_none(),
+        "stale pool record was cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn copy_mode_unlink_quarantines_regular_file_instead_of_permanently_deleting() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 12);
+    let member_file = world.pool.link(&pooled, "alex").await.expect("linked");
+    world.pool.link(&pooled, "sam").await.expect("sam linked");
+    let mut record = world.pool.store().get(&pooled).expect("pool record");
+    record.title = "Midnight City".into();
+    record.artist = "M83".into();
+    record.album = "Hurry Up".into();
+    world.pool.store().upsert(record);
+    world.pool.fall_back_to_copies().await;
+    assert_eq!(world.pool.mode(), LinkMode::Copy);
+    assert!(!is_link(&member_file) && Path::new(&member_file).is_file());
+
+    world.pool.unlink(&pooled, "alex").await.expect("unlinked");
+    assert!(
+        !Path::new(&member_file).exists(),
+        "copy-mode member file removed from library"
+    );
+    let trash_root = format!("{}/.octo-trash", world.members());
+    let trashed: Vec<_> = walkdir(&trash_root)
+        .into_iter()
+        .filter(|p| p.ends_with("01 Song.mp3"))
+        .collect();
+    assert_eq!(
+        trashed.len(),
+        1,
+        "copy-mode member file went to quarantine instead of permanent unlink"
+    );
+    let note_path = format!(
+        "{}{}",
+        trashed[0],
+        crate::services::library::library_action_quarantine::LibraryActionQuarantine::MANIFEST_SUFFIX
+    );
+    let note_raw = std::fs::read_to_string(&note_path).expect("read manifest");
+    let note: crate::services::library::library_action_quarantine::QuarantineManifest =
+        serde_json::from_str(&note_raw).expect("parse manifest");
+    assert_eq!(note.title, "Midnight City");
+    assert_eq!(note.artist, "M83");
+    assert_eq!(note.album, "Hurry Up");
+}
+
+#[tokio::test]
+async fn copy_mode_promote_deletes_member_duplicate_without_creating_trash_row() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 12);
+    let member_file = world.pool.link(&pooled, "alex").await.expect("linked");
+    world.pool.fall_back_to_copies().await;
+    assert_eq!(world.pool.mode(), LinkMode::Copy);
+    assert!(!is_link(&member_file) && Path::new(&member_file).is_file());
+
+    let shared = world.pool.promote(&pooled).await.expect("promoted");
+    assert!(
+        Path::new(&shared).is_file(),
+        "promoted file exists in shared library"
+    );
+    assert!(
+        !Path::new(&member_file).exists(),
+        "duplicate copy-mode member file deleted outright on promote"
+    );
+    let trash_root = format!("{}/.octo-trash", world.members());
+    let trashed: Vec<_> = walkdir(&trash_root)
+        .into_iter()
+        .filter(|p| p.ends_with("01 Song.mp3"))
+        .collect();
+    assert!(
+        trashed.is_empty(),
+        "copy-mode promote must not add a redundant trash row: {trashed:?}"
+    );
+}
+
+/// Every song under the members folder's trash that came out of `user`'s own folder.
+fn trashed_from(world: &World, user: &str) -> Vec<String> {
+    walkdir(&format!("{}/.octo-trash", world.members()))
+        .into_iter()
+        .filter(|path| path.ends_with(".mp3") && path.contains(&format!("/{user}/")))
+        .collect()
+}
+
+/// Alex's and Sam's library hold `SONG` with its lyrics and cover, and Alex's link did not show, so
+/// a copy Octo made stands in its place. Links still work. Answers the pool file and that copy.
+async fn unshown_for_alex(world: &World) -> (String, String) {
+    let pooled = world.pool_file(SONG, 12);
+    write_file(&pooled.replace(".mp3", ".lrc"), 3);
+    write_file(&in_pool(world, "Artist/Album/cover.jpg"), 4);
+    let mut record = unrecorded_file(&pooled, 12, Vec::new());
+    record.title = "Midnight City".into();
+    record.artist = "M83".into();
+    record.album = "Hurry Up".into();
+    world.pool.record(record);
+    let copy = world.pool.link(&pooled, "alex").await.expect("linked");
+    world.pool.link(&pooled, "sam").await.expect("linked");
+    assert!(world.pool.copy_unshown_link("Alex", &copy).await);
+    assert!(!is_link(&copy) && Path::new(&copy).is_file());
+    assert_eq!(world.pool.mode(), LinkMode::Symlink);
+    assert_eq!(copies_of(world, &pooled), ["alex"]);
+    (pooled, copy)
+}
+
+fn copies_of(world: &World, pooled: &str) -> Vec<String> {
+    world
+        .pool
+        .store()
+        .get(pooled)
+        .map(|file| file.copied_for)
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_leaving_members_copy_of_an_unshown_link_goes_to_the_trash() {
+    for choice in [FilesChoice::Delete, FilesChoice::Keep, FilesChoice::Promote] {
+        for sam_stays in [true, false] {
+            let world = World::new(None);
+            let (pooled, _) = unshown_for_alex(&world).await;
+            if !sam_stays {
+                world.pool.unlink(&pooled, "sam").await.expect("sam let go");
+            }
+            world.pool.release_member("alex", choice).await.expect("released");
+
+            assert!(
+                walkdir(&world.pool.member_root("alex")).is_empty(),
+                "{choice:?}, sam stays {sam_stays}: {:?}",
+                walkdir(&world.pool.member_root("alex"))
+            );
+            let trashed = trashed_from(&world, "alex");
+            assert_eq!(trashed.len(), 1, "{choice:?}: {trashed:?}");
+            assert_eq!(std::fs::read(&trashed[0]).expect("recoverable").len(), 12);
+            let note = std::fs::read_to_string(format!(
+                "{}{}",
+                trashed[0],
+                crate::services::library::library_action_quarantine::LibraryActionQuarantine::MANIFEST_SUFFIX
+            ))
+            .expect("a note");
+            for said in ["Midnight City", "M83", "Hurry Up"] {
+                assert!(note.contains(said), "{said}: {note}");
+            }
+            assert!(copies_of(&world, &pooled).is_empty());
+            assert_eq!(Path::new(&pooled).is_file(), sam_stays, "{choice:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_member_removing_a_song_takes_the_copy_of_its_unshown_link_too() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    assert!(
+        world
+            .pool
+            .unlink_if_present(&pooled, "alex")
+            .await
+            .expect("removed")
+    );
+    assert!(!Path::new(&copy).exists());
+    assert!(walkdir(&world.pool.member_root("alex")).is_empty());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
+    assert_eq!(world.pool.store().get(&pooled).expect("sam has it").refs, ["sam"]);
+
+    let late = World::new(None);
+    let (pooled, _) = unshown_for_alex(&late).await;
+    late.pool.let_go(&pooled, "alex").await;
+    assert!(walkdir(&late.pool.member_root("alex")).is_empty());
+    assert_eq!(trashed_from(&late, "alex").len(), 1);
+}
+
+/// A real file Octo never made stays, whether it was there before the member was given the song
+/// or took the place of their link, and whatever lets go of the song.
+#[tokio::test]
+async fn a_members_own_file_at_a_songs_place_is_never_taken_for_octos() {
+    for before in [true, false] {
+        for way in ["leave", "remove", "promote"] {
+            let world = World::new(None);
+            let pooled = world.pool_file(SONG, 12);
+            let place = world.pool.link_path(&pooled, "alex").expect("a place");
+            if before {
+                write_file(&place, 5);
+                world.pool.link(&pooled, "alex").await.expect("given");
+            } else {
+                world.pool.link(&pooled, "alex").await.expect("linked");
+                std::fs::remove_file(&place).expect("link gone");
+                write_file(&place, 5);
+                world.pool.link(&pooled, "alex").await.expect("given again");
+            }
+            assert!(copies_of(&world, &pooled).is_empty());
+            match way {
+                "leave" => {
+                    world
+                        .pool
+                        .release_member("alex", FilesChoice::Delete)
+                        .await
+                        .expect("released");
+                }
+                "remove" => world.pool.unlink(&pooled, "alex").await.expect("removed"),
+                _ => {
+                    world.pool.promote(&pooled).await.expect("promoted");
+                }
+            }
+            assert_eq!(
+                std::fs::read(&place).expect("their own file stays").len(),
+                5,
+                "{way}, there before {before}"
+            );
+            assert!(trashed_from(&world, "alex").is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn promote_leaves_no_copy_of_an_unshown_link_behind() {
+    let world = World::new(None);
+    let (pooled, _) = unshown_for_alex(&world).await;
+    let shared = world.pool.promote(&pooled).await.expect("promoted");
+    assert_eq!(std::fs::read(&shared).expect("there").len(), 12);
+    for user in ["alex", "sam"] {
+        assert!(walkdir(&world.pool.member_root(user)).is_empty(), "{user}");
+    }
+    assert_eq!(trashed_from(&world, "alex").len(), 1, "recoverable");
+    assert!(trashed_from(&world, "sam").is_empty(), "a link is not trash");
+    assert!(world.pool.store().list().is_empty());
+}
+
+#[tokio::test]
+async fn a_better_file_leaves_no_copy_of_an_unshown_link_behind() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    let better = world.pool_file(&SONG.replace(".mp3", ".flac"), 20);
+    let mut moved = world.pool.repoint(&pooled, &better).await;
+    moved.sort_unstable();
+    assert_eq!(moved, ["alex", "sam"]);
+    assert!(!Path::new(&copy).exists());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
+    assert!(is_link(&world.pool.link_path(&better, "alex").expect("a place")));
+    assert!(copies_of(&world, &better).is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_mark_goes_once_octo_puts_a_link_back() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    world.pool.link(&pooled, "alex").await.expect("nothing to do");
+    assert_eq!(
+        copies_of(&world, &pooled),
+        ["alex"],
+        "the copy still stands there"
+    );
+    std::fs::remove_file(&copy).expect("deleted by hand");
+    world.pool.link(&pooled, "alex").await.expect("linked again");
+    assert!(is_link(&copy));
+    assert!(copies_of(&world, &pooled).is_empty());
+}
+
+#[tokio::test]
+async fn relayout_takes_a_copy_mark_along_and_drops_it_where_it_makes_a_link() {
+    for copy_there in [true, false] {
+        let world = World::new(None);
+        let (old, copy) = unshown_for_alex(&world).await;
+        if !copy_there {
+            std::fs::remove_file(&copy).expect("deleted by hand");
+        }
+        let new = in_pool(&world, "Artist/Album (2004)/01 - Song.mp3");
+        assert_eq!(
+            world.pool.relayout(&old, &new).await.expect("moved"),
+            RelayoutOutcome::Moved
+        );
+        let place = world.pool.link_path(&new, "alex").expect("a place");
+        assert_eq!(is_link(&place), !copy_there);
+        assert_eq!(copies_of(&world, &new).is_empty(), !copy_there);
+        world.pool.unlink(&new, "alex").await.expect("removed");
+        assert!(walkdir(&world.pool.member_root("alex")).is_empty());
+        assert_eq!(trashed_from(&world, "alex").len(), usize::from(copy_there));
+    }
+}
+
+/// An edit makes the copy the member's own song, so nothing takes it later.
+#[tokio::test]
+async fn an_edit_makes_the_copy_of_an_unshown_link_the_members_own() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&pooled, "alex")
+            .await
+            .expect("detached")
+    );
+    let record = world.pool.store().get(&pooled).expect("sam has it");
+    assert_eq!(record.refs, ["sam"]);
+    assert!(record.copied_for.is_empty());
+    world
+        .pool
+        .release_member("alex", FilesChoice::Delete)
+        .await
+        .expect("released");
+    assert_eq!(std::fs::read(&copy).expect("theirs now").len(), 12);
+    assert!(trashed_from(&world, "alex").is_empty());
+}
+
+/// The links probe can fail at one start and work at the next. The copies made in between are
+/// Octo's all the same.
+#[tokio::test]
+async fn copies_made_while_links_did_not_work_are_octos_once_they_work_again() {
+    let world = World::new(None);
+    *world.pool.mode.write() = LinkMode::Copy;
+    let pooled = world.pool_file(SONG, 12);
+    let copy = world.pool.link(&pooled, "alex").await.expect("copied");
+    assert!(!is_link(&copy) && Path::new(&copy).is_file());
+    assert_eq!(world.pool.probe_links().links, LinkMode::Symlink);
+    world.pool.unlink(&pooled, "alex").await.expect("removed");
+    assert!(!Path::new(&copy).exists());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
+}
+
+#[tokio::test]
+async fn a_copy_of_an_unshown_link_is_octos_after_a_restart() {
+    let world = World::new(None);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let file = dir.path().join("family-pool.json");
+    let pool = pool_over(&world, std::sync::Arc::new(FamilyPoolStore::new(Some(&file))));
+    let pooled = world.pool_file(SONG, 12);
+    let copy = pool.link(&pooled, "alex").await.expect("linked");
+    assert!(pool.copy_unshown_link("alex", &copy).await);
+
+    let restarted = pool_over(&world, std::sync::Arc::new(FamilyPoolStore::new(Some(&file))));
+    assert_eq!(restarted.mode(), LinkMode::Symlink);
+    restarted
+        .release_member("alex", FilesChoice::Delete)
+        .await
+        .expect("released");
+    assert!(!Path::new(&copy).exists());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_for_edit_completes_cleanly_even_when_caller_future_is_dropped() {
+    use std::time::Duration;
+
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 20);
+    let alex_link = world.pool.link(&pooled, "alex").await.expect("alex");
+    let sam_link = world.pool.link(&pooled, "sam").await.expect("sam");
+
+    world.pool.slow_copies(Duration::from_millis(80));
+    {
+        let mut fut = Box::pin(world.pool.detach_for_edit(&pooled, "alex"));
+        let _ = tokio::time::timeout(Duration::from_millis(15), &mut fut).await;
+        // Caller drops `fut` while `on_disk` is running.
+    }
+    world.pool.slow_copies(Duration::ZERO);
+    // Sam's detach waits for Alex's claim to finish cleanly, then moves the sole remaining copy.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&pooled, "sam")
+            .await
+            .expect("sam detach after dropped alex future")
+    );
+    assert!(!is_link(&alex_link) && std::fs::read(&alex_link).expect("alex").len() == 20);
+    assert!(!is_link(&sam_link) && std::fs::read(&sam_link).expect("sam").len() == 20);
+    assert!(!Path::new(&pooled).exists());
+    assert!(world.pool.store().get(&pooled).is_none());
 }

@@ -28,6 +28,8 @@ use tracing::{error, info, warn};
 use super::lyrics_choices::LyricsChoiceService;
 use super::lyrics_sidecar_writer::{LyricsJob, LyricsSidecarWriter, LyricsWrite, LyricsWriteOutcome};
 use super::lyrics_undo_journal::LyricsUndoJournal;
+use crate::services::common::MusicFolder;
+use crate::services::gate::{Locks, PlacementGate};
 use crate::services::library::library_walk;
 use crate::services::local::ILocalLibraryService;
 use crate::services::state_file;
@@ -158,6 +160,24 @@ impl std::error::Error for Cancelled {}
 /// by (None when it never was), and the error.
 type Processed = (Option<LyricsWrite>, Option<LyricsJob>, Option<String>);
 
+/// What one Find lyrics batch did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LyricsBatch {
+    /// Songs looked at.
+    pub looked: usize,
+    /// Songs that got lyrics, written or upgraded.
+    pub found: usize,
+}
+
+/// Lets the worker's `pending` flag go when a Find lyrics batch ends, however it ends.
+struct PendingHeld<'a>(&'a AtomicBool);
+
+impl Drop for PendingHeld<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// "Find lyrics for the library": walks the songs that have no lyrics file and no lyrics in
 /// their tags, and saves lyrics for each one the sources have (LYRICS_SAVE_TO says where). With
 /// the upgrade box ticked, songs whose lyrics are weaker than the sources would choose are looked
@@ -171,8 +191,8 @@ pub struct LyricsLibraryWorker {
     pub(super) store: Arc<LyricsLibraryStore>,
     pub(super) writer: Arc<LyricsSidecarWriter>,
     pub(super) settings: Arc<SettingsStore>,
-    /// Only asked for Octo's downloads.
-    library: Arc<dyn ILocalLibraryService>,
+    /// Asked for Octo's downloads, and for Octo's own song list in Octo mode.
+    pub(super) library: Arc<dyn ILocalLibraryService>,
     pub(super) music_root: Box<dyn Fn() -> String + Send + Sync>,
     /// For Navidrome's song list, which a scan reads instead of every file; None (the tests)
     /// reads each file.
@@ -185,6 +205,10 @@ pub struct LyricsLibraryWorker {
     pub(super) cancel_requested: AtomicBool,
     pending: AtomicBool,
     sender: mpsc::Sender<LyricsLibraryRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<LyricsLibraryRequest>>,
 }
 
@@ -196,10 +220,7 @@ impl LyricsLibraryWorker {
     /// rest of the library into the same wall; it can be resumed later.
     pub const BUSY_IN_A_ROW_LIMIT: i32 = 10;
 
-    const AUDIO_EXTENSIONS: [&'static str; 15] = [
-        ".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aiff", ".aif",
-        ".ape", ".wv", ".dsf",
-    ];
+    const AUDIO_EXTENSIONS: [&'static str; 22] = octo_core::common::layout::AUDIO_EXTENSIONS;
 
     /// `music_root` is the song path resolver's music root, read at each whole-library run.
     pub fn new(
@@ -212,6 +233,10 @@ impl LyricsLibraryWorker {
     ) -> Self {
         // Capacity 1, and a request past it is dropped (`DropWrite`): `pending` keeps a second
         // one from ever being written while one waits.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
@@ -282,6 +307,50 @@ impl LyricsLibraryWorker {
         self.cancel_requested.store(true, Ordering::SeqCst);
     }
 
+    /// Lyrics for these songs (absolute paths) now, outside any walk, saved where a walk saves
+    /// them. None while a walk runs or is about to: the batch holds the `pending` flag a walk
+    /// takes, so the two never write at once. Stops early on `stopping` or a run-ending error,
+    /// answering what it did.
+    pub async fn find_for(&self, paths: &[String], stopping: &CancellationToken) -> Option<LyricsBatch> {
+        if self.store.read(|run| run.status == LyricsLibraryStatus::Running)
+            || self
+                .pending
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return None;
+        }
+        let _held = PendingHeld(&self.pending);
+        let mut batch = LyricsBatch::default();
+        for path in paths {
+            if stopping.is_cancelled() {
+                break;
+            }
+            let (write, looked, _failure) = match self.process(path, false, stopping).await {
+                Ok(processed) => processed,
+                Err(error) => {
+                    warn!("Find lyrics stopped at {path}: {error:#}");
+                    break;
+                }
+            };
+            batch.looked += 1;
+            let outcome = write.as_ref().map(|write| write.outcome);
+            if matches!(
+                outcome,
+                Some(LyricsWriteOutcome::Written | LyricsWriteOutcome::Upgraded)
+            ) {
+                batch.found += 1;
+            }
+            if looked.is_some()
+                && outcome != Some(LyricsWriteOutcome::AlreadyThere)
+                && self.pause(stopping).await.is_err()
+            {
+                break;
+            }
+        }
+        Some(batch)
+    }
+
     /// Merges the undo journal's entries written over Octo's own text, on the blocking pool.
     pub(super) async fn compact_journal(&self) {
         let journal = self.journal.clone();
@@ -301,6 +370,10 @@ impl LyricsLibraryWorker {
         let mut queue = self.receiver.lock().await;
         self.compact_journal().await;
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let request = tokio::select! {
                 request = queue.recv() => request,
                 () = stopping.cancelled() => break,
@@ -365,7 +438,10 @@ impl LyricsLibraryWorker {
             );
         } else {
             let whole = self.settings.current().metadata.write_lyrics_beside_all_songs;
-            queue = self.enumerate(whole).await;
+            queue = tokio::select! {
+                queue = self.enumerate(whole) => queue,
+                () = stopping.cancelled() => return Err(Cancelled.into()),
+            };
             // A new run keeps what an earlier one left for review.
             let review = self.store.read(|run| run.review.clone());
             self.store.replace(LyricsLibraryRun {
@@ -570,10 +646,27 @@ impl LyricsLibraryWorker {
         ))
     }
 
+    /// Waits for the initial mappings load to leave `Loading` holding no gated locks so an
+    /// Octo-downloads lyrics run never mistakes an unloaded mappings file for an empty list.
+    async fn await_mappings_loaded(&self) {
+        let gate = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            MusicFolder::new(&self.settings),
+            Locks::new(),
+            CancellationToken::new(),
+        )
+        .gate;
+        gate.run_root(|mut unlocked| async move {
+            self.library.await_loaded(&mut unlocked).await;
+        })
+        .await;
+    }
+
     /// The songs a run walks, in ordinal order: Octo's downloads (from `.mappings.json`, those
     /// still on disk, once each ignoring case), or every audio file under the music folder.
     pub(super) async fn enumerate(&self, whole_library: bool) -> Vec<String> {
         if !whole_library {
+            self.await_mappings_loaded().await;
             let mut seen = HashSet::new();
             let mut paths: Vec<String> = self
                 .library

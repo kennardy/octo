@@ -28,7 +28,7 @@ fn facts(
 
 /// Octo with every service at a closed port, so the status answer comes at once, and `deploy`
 /// set as startup would.
-fn state_with(deploy: Option<DeployFacts>) -> AppState {
+fn state_with(deploy: Option<DeployFacts>) -> octo_gate_ticket::Guarded<AppState> {
     let closed = format!("http://{}", refused_address());
     let state = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
@@ -73,7 +73,7 @@ async fn without_a_port_of_its_own_the_dashboard_is_not_split() {
 #[tokio::test]
 async fn no_request_host_reaches_the_app_address() {
     let state = state_with(Some(facts(InstallKind::Docker, Some(5274), 8080, 5275)));
-    let router = app(state);
+    let router = app((*state).clone());
     let plain = get(&router, "/api/admin/status").await.json();
     assert_eq!(plain["appAddress"]["appPort"], 5274);
     let headers = [
@@ -115,10 +115,10 @@ async fn the_signed_out_status_carries_none_of_the_admin_fields() {
         .deploy
         .set(facts(InstallKind::Docker, Some(5274), 8080, 5275))
         .expect("facts are set once");
-    let body = get(&app(state), "/api/admin/status").await.json();
+    let body = get(&app((*state).clone()), "/api/admin/status").await.json();
     let mut keys: Vec<&String> = body.as_object().expect("an object").keys().collect();
     keys.sort();
-    assert_eq!(keys, ["octo", "services", "signedIn", "time"]);
+    assert_eq!(keys, ["octo", "serverMode", "services", "signedIn", "time"]);
     for (name, service) in body["services"].as_object().expect("services") {
         let mut fields: Vec<&String> = service.as_object().expect("a service").keys().collect();
         fields.sort();
@@ -209,7 +209,8 @@ async fn a_changed_admin_port_setting_shows_nothing_until_a_restart() {
 #[tokio::test]
 async fn every_sender_names_the_install_kind() {
     for kind in [InstallKind::Native, InstallKind::Docker, InstallKind::Other] {
-        let router = app(state_with(Some(facts(kind, None, 8080, 0))));
+        let state = state_with(Some(facts(kind, None, 8080, 0)));
+        let router = app((*state).clone());
         let word = kind.as_str();
         assert_eq!(get(&router, "/api/admin/status").await.json()["install"], word);
         assert_eq!(
@@ -226,7 +227,8 @@ async fn every_sender_names_the_install_kind() {
 /// T-R1o. Fails without the change because the status answer has no `version`.
 #[tokio::test]
 async fn the_status_version_is_the_build_version() {
-    let router = app(state_with(None));
+    let state = state_with(None);
+    let router = app((*state).clone());
     let body = get(&router, "/api/admin/status").await.json();
     assert_eq!(body["version"], octo_core::VERSION);
     assert_eq!(

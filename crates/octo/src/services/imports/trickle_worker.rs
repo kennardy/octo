@@ -25,7 +25,9 @@ use crate::services::common::acquisition_tracker::{
     AcquisitionEnd, AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, key_of,
 };
 use crate::services::common::{HeartAcquisitionCoordinator, TrackAcquisitionQueue};
+use crate::services::gate::Target;
 use crate::services::library::LibraryOwnership;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
 use crate::services::spotiflac::SpotiflacClient;
 
@@ -85,6 +87,11 @@ pub mod trickle_states {
     pub const WAITING_FOR_MORNYE: &str = "waitingForMornye";
     /// MusicBrainz is not answering and every waiting song has an ISRC it has to check.
     pub const WAITING_FOR_MUSIC_DATABASE: &str = "waitingForMusicDatabase";
+    /// Downloads are parked waiting for the music folder to come back.
+    pub const WAITING_FOR_MUSIC_FOLDER: &str = "waitingForMusicFolder";
+    /// Outside music is Stream only or Off: this server saves nothing it finds online, so the
+    /// trickle waits.
+    pub const SAVES_OFF: &str = "savesOff";
 
     /// The trickle's state in the words a person reads, the dashboard and the apps alike.
     /// Running reads "Fetching" while a song downloads.
@@ -100,6 +107,8 @@ pub mod trickle_states {
             WAITING_FOR_MORNYE_CHECK => "Waiting for Mornye's check",
             WAITING_FOR_MORNYE => "Waiting for Mornye",
             WAITING_FOR_MUSIC_DATABASE => "Waiting for MusicBrainz",
+            WAITING_FOR_MUSIC_FOLDER => "Waiting for the music folder",
+            SAVES_OFF => crate::services::outside_music::SAVES_OFF_WAITING,
             _ => "Working on it",
         }
     }
@@ -213,6 +222,7 @@ pub struct TrickleSeams {
     pub owned: OwnedSeam,
     pub start: StartSeam,
     pub row: RowSeam,
+    pub music_folder_parked: BusySeam,
     pub people_downloading: BusySeam,
     pub soulseek_out: SoulseekOutSeam,
     /// Mornye is the step's only source and it is not answering or cannot download.
@@ -233,6 +243,7 @@ impl Default for TrickleSeams {
                 Box::pin(async { Err(anyhow::anyhow!("Downloads are not set up on this server.")) })
             }),
             row: Arc::new(|_, _| None),
+            music_folder_parked: Arc::new(|| false),
             people_downloading: Arc::new(|| false),
             soulseek_out: Arc::new(|| Box::pin(async { false })),
             mornye_down: Arc::new(|| Box::pin(async { false })),
@@ -330,15 +341,17 @@ impl TrickleWorker {
         let row_tracker = tracker.clone();
         let out_settings = settings.clone();
         let held_matcher = matcher.clone();
+        let parked_downloads = downloads.clone();
         let seams = TrickleSeams {
             owned: Arc::new(move |job| {
                 let (owned, matcher, queue) = (owned.clone(), matcher.clone(), look_queue.clone());
                 Box::pin(async move {
+                    let catalog_seconds = job.as_track().catalog_seconds();
                     let by_name = owned
                         .find(
                             Some(&job.artist),
                             Some(&job.title),
-                            job.seconds,
+                            catalog_seconds,
                             job.album.as_deref(),
                         )
                         .await
@@ -364,21 +377,39 @@ impl TrickleWorker {
                     // A family member's songs go to their own library; one whose library is full
                     // (or who only saves songs) gets nothing until that changes.
                     let target = hearts.import_target(&job.owner).map_err(TrickleHeld)?;
+                    let video_pick = if job.video_id.is_some() {
+                        SoulseekRouting::VIDEO_IMPORTED
+                    } else {
+                        0
+                    };
+                    let listed = job
+                        .video_length_only
+                        .then_some(job.seconds)
+                        .flatten()
+                        .filter(|s| *s > 0);
+                    let catalog_seconds = job.as_track().catalog_seconds();
                     let external_id = ids.register(SoulseekRouting {
                         kind: RoutingKind::Song,
+                        you_tube_id: job.video_id.clone(),
+                        video_pick,
                         artist: Some(job.artist.clone()),
                         title: Some(job.title.clone()),
                         album: job.album.clone(),
-                        duration: job.seconds,
+                        duration: catalog_seconds,
+                        stream_seconds: listed,
+                        stream_seconds_from: listed.map(|_| octo_core::soulseek::SecondsFrom::Listed),
                         isrc: job.isrc.clone(),
                         ..Default::default()
                     });
-                    // The import's source row names the track's length.
-                    ids.remember_catalog(
-                        &external_id,
-                        job.seconds,
-                        octo_core::soulseek::catalog_length::CatalogSource::Import,
-                    );
+                    // Only record catalog length when the source row carries a true track length,
+                    // not a YouTube video's upload length (which may include intros or skits).
+                    if !job.video_length_only {
+                        ids.remember_catalog(
+                            &external_id,
+                            job.seconds,
+                            octo_core::soulseek::catalog_length::CatalogSource::Import,
+                        );
+                    }
                     let provider = SoulseekMetadataService::PROVIDER_NAME;
                     let key = key_of(provider, &external_id);
                     queue.update(&job.owner, &job.key, |j| j.acquisition_key = Some(key.clone()));
@@ -403,6 +434,7 @@ impl TrickleWorker {
                             None,
                             &target,
                             AcquisitionOrigin::Import,
+                            None,
                         )
                         .await
                     {
@@ -420,6 +452,11 @@ impl TrickleWorker {
                     .for_user(owner)
                     .into_iter()
                     .find(|row| key_of(&row.provider, &row.external_id) == key)
+            }),
+            music_folder_parked: Arc::new(move || {
+                parked_downloads
+                    .gate_parts()
+                    .is_some_and(|parts| parts.gate.parked(Target::MusicRoot) > 0)
             }),
             people_downloading: Arc::new(move || !downloads.is_idle()),
             soulseek_out: Arc::new(move || {
@@ -528,10 +565,18 @@ impl TrickleWorker {
                     per_hour,
                 };
             }
+            if outside_saves(&self.settings.current()).is_err() {
+                return TrickleStatus {
+                    state: trickle_states::SAVES_OFF,
+                    next_utc: None,
+                    per_hour,
+                };
+            }
             let waiting = *self.waiting_for.lock();
             if matches!(
                 waiting,
-                trickle_states::YIELDING
+                trickle_states::WAITING_FOR_MUSIC_FOLDER
+                    | trickle_states::YIELDING
                     | trickle_states::WAITING_FOR_SOULSEEK
                     | trickle_states::WAITING_FOR_MORNYE
                     | trickle_states::WAITING_FOR_MORNYE_CHECK
@@ -588,7 +633,14 @@ impl TrickleWorker {
         if per_hour == 0 {
             return false;
         }
+        if outside_saves(&self.settings.current()).is_err() {
+            return false;
+        }
         if self.next_start(per_hour).is_some_and(|next| next > self.now()) {
+            return false;
+        }
+        if (seams.music_folder_parked)() {
+            *self.waiting_for.lock() = trickle_states::WAITING_FOR_MUSIC_FOLDER;
             return false;
         }
         if (seams.people_downloading)() {
@@ -721,6 +773,10 @@ impl TrickleWorker {
             if let Some(later) = e.downcast_ref::<TrickleCheckLater>() {
                 self.queue
                     .put_back(&job.owner, &job.key, &later.detail, later.turn_back);
+                info!(
+                    "Trickle: '{} - {}' for {} waits ({}); back in the queue.",
+                    job.artist, job.title, job.owner, later.detail
+                );
                 *self.current.lock() = None;
                 return;
             }

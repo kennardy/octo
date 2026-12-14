@@ -3,6 +3,12 @@
 //! OpenSubsonic transcoding endpoints. Sources are real audio ffmpeg makes; with
 //! `OCTO_TESTS_NEED_FFMPEG=1` a missing ffmpeg fails a test instead of skipping it.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
@@ -36,6 +42,7 @@ use crate::services::prefetch::converted_copies::{
     ConvertedCopies, FfmpegRunner, Runner, RunningJob, Timings,
 };
 use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview};
+use crate::services::test_audio::make_audio;
 
 const VIDEO: &str = "AAAAAAAAAA1";
 const OTHER_VIDEO: &str = "BBBBBBBBBB2";
@@ -47,33 +54,18 @@ const PHONE: &str = "Octo/1.13.0 (Android)";
 
 // ---- Audio ------------------------------------------------------------------------------
 
-/// Audio ffmpeg makes from the lavfi `source` with `args`, or None without ffmpeg (with
-/// `OCTO_TESTS_NEED_FFMPEG=1` a missing ffmpeg fails instead).
+/// Audio ffmpeg makes from the lavfi `source` with `args`, or None where it cannot be made.
 fn made(source: &str, args: &[&str], extension: &str) -> Option<Vec<u8>> {
-    let dir = tempfile::tempdir().ok()?;
+    let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join(format!("a.{extension}"));
-    let ran = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", source])
-        .args(args)
-        .arg(&out)
-        .status();
-    match ran {
-        Ok(status) if status.success() => std::fs::read(&out).ok(),
-        _ if std::env::var("OCTO_TESTS_NEED_FFMPEG").is_ok_and(|v| v == "1") => {
-            panic!("ffmpeg is needed for this test")
-        }
-        _ => None,
-    }
+    make_audio(source, args, &out).then(|| std::fs::read(&out).expect("made"))
 }
 
 macro_rules! made_or_skip {
     ($source:expr, $args:expr, $extension:expr) => {
         match made($source, $args, $extension) {
             Some(bytes) => bytes,
-            None => {
-                eprintln!("skipped: ffmpeg is not on the PATH");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -180,6 +172,7 @@ struct TestRunner {
     short: bool,
     broken: bool,
     seeks_hang: bool,
+    seeks_fail_midway: bool,
     first_seek_silent: bool,
 }
 
@@ -238,6 +231,14 @@ impl Runner for TestRunner {
         }
         if !build {
             let number = self.seeks.fetch_add(1, Ordering::SeqCst);
+            if self.seeks_fail_midway {
+                return Ok(RunningJob {
+                    stdin: None,
+                    stdout: Box::new(std::io::Cursor::new(vec![0xFFu8; 4096])),
+                    done: Box::pin(async { Ok(false) }),
+                    kill: Box::new(|| {}),
+                });
+            }
             if self.seeks_hang || (self.first_seek_silent && number == 0) {
                 let sound = if self.seeks_hang {
                     vec![0xFFu8; 4096]
@@ -431,7 +432,7 @@ struct Setup {
 }
 
 struct World {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     downloads: Arc<FakeStreams>,
     library: Arc<FakeLibrary>,
     runner: Arc<TestRunner>,
@@ -1737,4 +1738,44 @@ async fn an_outside_song_gets_a_real_transcode_decision_and_stream() {
     )
     .await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_time_seek_that_fails_midway_ends_the_body_with_an_error() {
+    let m4a = made_or_skip!(&steps(4), M4A, "m4a");
+    let w = world(Setup {
+        copies: vec![(VIDEO, m4a)],
+        runner: TestRunner {
+            seeks_fail_midway: true,
+            ..TestRunner::open()
+        },
+        ..Default::default()
+    })
+    .await;
+    w.facts("140", None, None);
+    let response = w
+        .open(&format!("format=mp3&maxBitRate=128&timeOffset=2&{SIGNED}"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut saw_bytes = 0usize;
+    let mut saw_error = false;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Some(data) = frame.data_ref() {
+                    saw_bytes += data.len();
+                }
+            }
+            Err(_) => {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_bytes > 0, "first sound was streamed before ffmpeg failed");
+    assert!(
+        saw_error,
+        "a failed seek must end the body with an error, never a clean EOF"
+    );
 }

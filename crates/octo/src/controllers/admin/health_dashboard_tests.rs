@@ -36,7 +36,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 struct Setup {
     _dir: tempfile::TempDir,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     token: String,
 }
@@ -251,7 +251,7 @@ async fn on_default_settings_a_version_replace_runs_with_the_dashboard_policy() 
 struct Live {
     _dir: tempfile::TempDir,
     _navidrome: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     keep: PathBuf,
     gone: PathBuf,

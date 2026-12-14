@@ -214,6 +214,8 @@ pub struct LastFmService {
 
 /// The largest number of `track.getSimilar` answers kept at once.
 const SIMILAR_CACHE_MOST: usize = 4_000;
+/// The largest number of radio cache answers kept at once.
+const RADIO_CACHE_MOST: usize = 4_000;
 
 impl LastFmService {
     pub const BASE_URL: &'static str = "https://ws.audioscrobbler.com/2.0/";
@@ -728,6 +730,12 @@ impl LastFmService {
         artist: &str,
         limit: i32,
     ) -> anyhow::Result<(Vec<SimilarTrack>, bool)> {
+        let (artist_cap, per_artist_cap) = if limit > 50 {
+            (10usize, 15usize)
+        } else {
+            (5usize, 10usize)
+        };
+
         // Get similar artists
         let artist_url = format!(
             "{}?method=artist.getsimilar&artist={}&api_key={}&format=json&limit=10",
@@ -741,7 +749,7 @@ impl LastFmService {
         if let Some(similar) = try_get_property(&artist_doc, "similarartists")?
             && let Some(array) = try_get_property(similar, "artist")?
         {
-            for a in enumerate_array(array)?.iter().take(5) {
+            for a in enumerate_array(array)?.iter().take(artist_cap) {
                 if let Some(name) = get_string(get_property(a, "name")?)?.filter(|n| !n.is_empty()) {
                     similar_artists.push(name.to_string());
                 }
@@ -750,35 +758,53 @@ impl LastFmService {
 
         info!("Found {} similar artists for {artist}", similar_artists.len());
 
-        // Get top tracks from each similar artist
-        let mut tracks = Vec::new();
-        let mut complete = true;
-        for similar_artist in &similar_artists {
-            let top_tracks_url = format!(
-                "{}?method=artist.gettoptracks&artist={}&api_key={}&format=json&limit=10",
-                self.base_url,
-                dotnet::escape_data_string(similar_artist),
-                self.last_fm().api_key
-            );
-            let top = self.get(&top_tracks_url).await?;
-            if did_not_answer(&top) {
-                complete = false;
-                continue;
-            }
-            if !top.is_success() {
-                continue;
-            }
-            let top_doc = top.json()?;
-            if let Some(top_tracks) = try_get_property(&top_doc, "toptracks")?
-                && let Some(array) = try_get_property(top_tracks, "track")?
-            {
-                for track in enumerate_array(array)?.iter().take(10) {
-                    let track_name = get_string(get_property(track, "name")?)?.unwrap_or("");
-                    if !track_name.is_empty() {
-                        tracks.push(SimilarTrack::new(similar_artist.as_str(), track_name, 0.5));
+        // Fetch each similar artist's top tracks with bounded per-request concurrency, preserving
+        // deterministic artist order via join_all.
+        let api_key = self.last_fm().api_key;
+        let gate = Semaphore::new(4);
+        let fetched = futures::future::join_all(similar_artists.iter().map(|similar_artist| {
+            let gate = &gate;
+            let api_key = &api_key;
+            async move {
+                let _permit = gate.acquire().await.expect("the gate is never closed");
+                let top_tracks_url = format!(
+                    "{}?method=artist.gettoptracks&artist={}&api_key={}&format=json&limit={per_artist_cap}",
+                    self.base_url,
+                    dotnet::escape_data_string(similar_artist),
+                    api_key
+                );
+                let top = self.get(&top_tracks_url).await?;
+                if did_not_answer(&top) {
+                    return Ok::<(Vec<SimilarTrack>, bool), anyhow::Error>((Vec::new(), false));
+                }
+                if !top.is_success() {
+                    return Ok((Vec::new(), true));
+                }
+                let top_doc = top.json()?;
+                let mut artist_tracks = Vec::new();
+                if let Some(top_tracks) = try_get_property(&top_doc, "toptracks")?
+                    && let Some(array) = try_get_property(top_tracks, "track")?
+                {
+                    for track in enumerate_array(array)?.iter().take(per_artist_cap) {
+                        let track_name = get_string(get_property(track, "name")?)?.unwrap_or("");
+                        if !track_name.is_empty() {
+                            artist_tracks.push(SimilarTrack::new(similar_artist.as_str(), track_name, 0.5));
+                        }
                     }
                 }
+                Ok((artist_tracks, true))
             }
+        }))
+        .await;
+
+        let mut tracks = Vec::new();
+        let mut complete = true;
+        for outcome in fetched {
+            let (artist_tracks, answered) = outcome?;
+            if !answered {
+                complete = false;
+            }
+            tracks.extend(artist_tracks);
         }
 
         info!("Found {} top tracks from similar artists", tracks.len());
@@ -1062,12 +1088,31 @@ impl LastFmService {
         Ok(value)
     }
 
-    /// Keeps an answer until the radio cache's lifetime is up, sweeping out the expired ones.
+    /// Keeps an answer until the radio cache's lifetime is up, sweeping out the expired ones
+    /// and evicting the soonest-expiring entry when at capacity.
     fn keep(&self, key: String, value: RadioValue) {
         let now = Utc::now();
         let mut cache = self.radio_cache.lock();
         cache.retain(|_, (expiry, _)| *expiry > now);
+        if !cache.contains_key(&key) {
+            while cache.len() >= RADIO_CACHE_MOST {
+                let Some(soonest) = cache
+                    .iter()
+                    .min_by_key(|(_, (expiry, _))| *expiry)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&soonest);
+            }
+        }
         cache.insert(key, (self.cache_expiry(), value));
+    }
+
+    /// One web-service answer for `method` with `parameters`, through the same key checks, gate
+    /// and refusal marks as every other call: None when it is not asked or not answered.
+    pub async fn ask_document(&self, method: &str, parameters: &[(&str, &str)]) -> Option<Value> {
+        self.get_document(method, parameters).await
     }
 
     async fn get_document(&self, method: &str, parameters: &[(&str, &str)]) -> Option<Value> {

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::Utc;
@@ -19,7 +19,7 @@ use octo_core::fingerprint::heart_gate::{
     AcquisitionOrigin, HeardRecord, HeardSource, NATIVE_CLIENT, PlayedMark,
 };
 use octo_core::models::radio::{LastFmRadioStation, LastFmRadioStationKind};
-use octo_core::settings::{AppSettings, HeartDownloadSource, NoticeKind};
+use octo_core::settings::{AppSettings, HeartDownloadSource, NoticeKind, ServerMode};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use octo_media::cover::{CoverGlyph, CoverSeed, ListCover, list_kinds};
 use octo_subsonic::SubsonicCredential;
@@ -43,17 +43,26 @@ use crate::http::routes::RouteSet;
 use crate::http::static_files::{RangeOutcome, parse_range};
 use crate::middleware::client_address::ClientAddress;
 use crate::middleware::family_gate::sighting;
+use crate::services::common::AcquisitionTarget;
+use crate::services::common::base_download_service::DownloadGateClosed;
 use crate::services::common::heart_acquisition_coordinator::track_base_key;
 use crate::services::common::listening_plays::ListeningPlays;
-use crate::services::common::track_acquisition_queue::{Completion, PlayOutcome};
+use crate::services::common::track_acquisition_queue::{
+    Completion, CompletionLevel, PlayOutcome, QueueGateClosed,
+};
 use crate::services::cover_art::local_cover_cache::{CoverPicture, Fetched, NotKept};
 use crate::services::family::device_registry::detected_device_id;
 use crate::services::family::{FamilyCaller, audio_gate, family_caller};
 use crate::services::fingerprint::music_brainz_client::heart_song;
+use crate::services::gate::file_lock::{FileKey, file_locks, streams};
+use crate::services::gate::{GateCancel, PlayAnswer, PlayResolved, TargetSet, Unlocked};
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::i_download_service::StreamPlay;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::library::GeneratedPlaylist;
+use crate::services::library_server::media::{guarded_range, suffix_of};
+use crate::services::manage::item_pictures;
+use crate::services::outside_music::outside_saves;
 use crate::services::prefetch::convert_rules::{Ask, AskOf, GateClient};
 use crate::services::prefetch::held_files::{Candidate, Held, ServeInputs};
 use crate::services::prefetch::{Capture, FpcalcClass, Source, from_start, sample_cap, sample_id_of};
@@ -91,8 +100,8 @@ pub fn routes() -> RouteSet {
 // ---------------------------------------------------------------------------------------
 
 /// Downloads on-the-fly if needed, or streams directly in Stream mode.
-pub async fn stream(State(state): State<AppState>, req: Request) -> AppResult {
-    serve_stream(state, req, true, None).await
+pub async fn stream(State(state): State<AppState>, mut unlocked: Unlocked, req: Request) -> AppResult {
+    serve_stream(state, &mut unlocked, req, true, None).await
 }
 
 /// `stream`'s answer. `player_stream`: the request is a player's stream, so one from the first
@@ -101,6 +110,7 @@ pub async fn stream(State(state): State<AppState>, req: Request) -> AppResult {
 /// decoded, in place of the request's own.
 async fn serve_stream(
     state: AppState,
+    unlocked: &mut Unlocked,
     req: Request,
     player_stream: bool,
     forced: Option<(String, AskOf)>,
@@ -130,7 +140,30 @@ async fn serve_stream(
         ));
     }
 
-    let (is_external, provider, external_id) = state.local_library.parse_song_id(&id);
+    let (mut is_external, mut provider, mut external_id) = state.local_library.parse_song_id(&id);
+    if !is_external
+        && state.external_id_registry.lookup(&id).is_none()
+        && let Ok(Some(ext)) = state.user_data.get_external_track(&id).await
+        && ext.bound_song_id.is_none()
+    {
+        let _ = state
+            .external_id_registry
+            .register(crate::services::library_server::routing_for_external_track(&ext));
+        let reparsed = state.local_library.parse_song_id(&id);
+        is_external = reparsed.0;
+        provider = reparsed.1;
+        external_id = reparsed.2;
+    }
+    if (is_external || crate::middleware::outside_off::is_outside_id(&state, &id))
+        && !state.settings.current().subsonic.outside_music.shows_outside()
+    {
+        return Ok(crate::services::family::audio_gate::subsonic_refusal(
+            &state,
+            &call.parameters,
+            70,
+            crate::services::outside_music::OUTSIDE_OFF,
+        ));
+    }
 
     // Verbose entry log: every stream call gets a single line tagged with
     // the client + id + isExternal + Range + UA + key headers. Diagnostics
@@ -143,15 +176,31 @@ async fn serve_stream(
         "STREAM-IN client={client_name} id={id} isExternal={} range={range_in} ua={ua_in}",
         if is_external { "True" } else { "False" }
     );
-    if player_stream && !is_external {
+    let octo_beats = super::caller_checks::is_true(call.param("octoBeats"));
+    if player_stream && !is_external && !octo_beats {
         note_listening(&state, &call, address, &id).await;
     }
 
     if !is_external {
-        let response = call.proxy.relay_stream(&call.parameters).await;
+        let mut response = call.proxy.relay_stream(&call.parameters).await;
         // Navidrome took the sign-in, so a play of a library song moves the listener's next-up
         // songs on, and the songs fetched ahead along its queue too.
         if response.status().is_success() {
+            let seconds = state
+                .library_index
+                .song(&id)
+                .filter(|song| song.duration > 0)
+                .and_then(|song| i32::try_from(song.duration).ok())
+                .or_else(|| {
+                    response
+                        .headers()
+                        .get("x-content-duration")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|&d| d.is_finite() && d > 0.0)
+                        .map(|d| d.round() as i32)
+                });
+            set_duration_headers(response.headers_mut(), seconds);
             play_started(&state, &call, caller.as_ref(), address, &id, player_stream, start);
         }
         return Ok(response);
@@ -171,7 +220,7 @@ async fn serve_stream(
     let endpoint = if player_stream { "stream" } else { "download" };
     let outside = media_convert::read_outside(&state, &call, &request, &id, endpoint, forced, arrived);
     let _ = call.outside.set(outside);
-    if player_stream {
+    if player_stream && !octo_beats {
         note_listening(&state, &call, address, &id).await;
     }
 
@@ -198,7 +247,10 @@ async fn serve_stream(
     let listener = signed_in_user(&state, &call).await.unwrap_or_default();
     let video = play_video(&state, &external_id, &request);
     let inputs = stream_inputs(&state, &call, caller.as_ref(), &listener, video.as_deref());
-    let candidate = state.held_files().candidate(&inputs, &provider, &external_id);
+    let candidate = state
+        .held_files()
+        .candidate_blocking(&inputs, &provider, &external_id)
+        .await;
     let owned = inputs.octo_app && !inputs.prefetch_on && !inputs.lossless && candidate.is_some();
     if inputs.octo_app && (inputs.prefetch_on || owned) {
         let play = OctoPlay {
@@ -246,6 +298,7 @@ async fn serve_stream(
 
     match play_external(
         &state,
+        unlocked,
         &call,
         &request,
         caller.as_ref(),
@@ -803,7 +856,9 @@ async fn start_play_acquisition(
     }
     let who = signed_in_user(state, call).await.map_err(anyhow::Error::new)?;
     if first_byte {
-        state.heart_acquisition_coordinator.queue_play_from(
+        let octo_play = call.param_opt("octoPlay");
+        let octo_beats = super::caller_checks::is_true(call.param("octoBeats"));
+        state.heart_acquisition_coordinator.queue_play_from_stream(
             &ListeningPlays::player_key(&who, play.address, call.param("c")),
             play.provider,
             play.external_id,
@@ -811,6 +866,8 @@ async fn start_play_acquisition(
             Some(play.id),
             Some(&who),
             heard,
+            octo_play,
+            octo_beats,
         );
     }
     if lossless && let Some(target) = state.family_write_gate.play_target(Some(&who)) {
@@ -850,16 +907,21 @@ fn queue_lossless_play(
 /// size. Navidrome has never heard of an outside song, so for one of those the GET path runs
 /// here and its answer goes back with the body swapped out, which also closes the source. Any
 /// other id is Navidrome's to answer. `is_first_byte_request` never counts a HEAD as a play.
-async fn audio_head(State(state): State<AppState>, req: Request) -> AppResult {
+async fn audio_head(State(state): State<AppState>, unlocked: Unlocked, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
-    let id = SubsonicCall::from_parts(&state, &parts, Default::default())
-        .param("id")
-        .to_string();
+    let call = SubsonicCall::from_parts(&state, &parts, Default::default());
+    let id = call.param("id").to_string();
+    let is_download = parts.uri.path().to_ascii_lowercase().contains("download");
     let req = Request::from_parts(parts, body);
     if !state.local_library.parse_song_id(&id).0 {
+        if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
+            && let Some(resp) = call.proxy.relay_head(&call.parameters, is_download).await
+        {
+            return Ok(resp);
+        }
         return Ok(catch_all::catch_all(State(state), req).await);
     }
-    let mut reply = stream(State(state), req).await?;
+    let mut reply = stream(State(state), unlocked, req).await?;
     // An answer that names no length (a stand-in not built yet) keeps naming none: an empty body
     // of unknown size, so no length of 0 is made up for it.
     *reply.body_mut() = if reply.headers().contains_key(header::CONTENT_LENGTH) {
@@ -877,16 +939,28 @@ async fn audio_head(State(state): State<AppState>, req: Request) -> AppResult {
 /// An outside song downloads exactly as it streams: the bytes Octo relays, or the copy it
 /// waits for, are the only file it has. A library song goes to Navidrome's own `download`
 /// through the faithful relay.
-pub async fn download(State(state): State<AppState>, req: Request) -> AppResult {
+pub async fn download(State(state): State<AppState>, mut unlocked: Unlocked, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return Ok(refused),
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let outside = state.local_library.parse_song_id(call.param("id")).0;
+    if outside && let Err(refused) = outside_saves(&state.settings.current()) {
+        let code = if refused.0.shows_outside() { 50 } else { 70 };
+        return Ok(state
+            .subsonic_response_builder
+            .create_error(&call.format(), code, refused.words())
+            .into_response());
+    }
     let req = Request::from_parts(parts, Body::from(body));
     if outside {
-        serve_stream(state, req, false, None).await
+        serve_stream(state, &mut unlocked, req, false, None).await
+    } else if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
+        && let Some(resp) = call.proxy.relay_download(&call.parameters).await
+    {
+        Ok(resp)
     } else {
         Ok(catch_all::catch_all(State(state), req).await)
     }
@@ -895,8 +969,10 @@ pub async fn download(State(state): State<AppState>, req: Request) -> AppResult 
 /// Queues the play, waits for a lossless copy when asked to, else serves the preview. An error
 /// here is the 500 `{"error":"Failed to stream: ..."}`. (A client that hangs up drops this
 /// future, and gets nothing.)
+#[allow(clippy::too_many_arguments)]
 async fn play_external(
     state: &AppState,
+    unlocked: &mut Unlocked,
     call: &SubsonicCall,
     request: &StreamPlay,
     caller: Option<&FamilyCaller>,
@@ -920,7 +996,9 @@ async fn play_external(
             return Ok::<(), anyhow::Error>(());
         }
         let who = signed_in_user(state, call).await.map_err(anyhow::Error::new)?;
-        state.heart_acquisition_coordinator.queue_play_from(
+        let octo_play = call.param_opt("octoPlay");
+        let octo_beats = super::caller_checks::is_true(call.param("octoBeats"));
+        state.heart_acquisition_coordinator.queue_play_from_stream(
             &ListeningPlays::player_key(&who, address, call.param("c")),
             provider,
             external_id,
@@ -928,6 +1006,8 @@ async fn play_external(
             Some(id),
             Some(&who),
             heard,
+            octo_play,
+            octo_beats,
         );
         Ok(())
     };
@@ -939,9 +1019,11 @@ async fn play_external(
             let acquisition = queue_lossless_play(state, &target, provider, external_id, &who);
             let (response, heard) = serve_acquired(
                 state,
+                unlocked,
                 call,
                 request,
                 caller,
+                &target,
                 acquisition,
                 provider,
                 external_id,
@@ -981,19 +1063,81 @@ fn lossless_failure_words(message: &str) -> String {
     format!("Could not fetch a lossless copy: {said}")
 }
 
-/// Waits for a queued acquisition and serves the file, with what the play heard. Wherever the
-/// play would serve nothing lossless (a copy the gate could not prove, a bounded wait that ran
-/// out) the preview stands in as a whole FLAC file, so the
-/// listing's promise holds and no lossy bytes go out under it.
-///
-/// Abandoning the WAIT leaves the transfer running, so a client that gives up costs it
-/// nothing.
+/// Placement targets a lossless play needs for `target`.
+fn play_targets(target: &AcquisitionTarget) -> TargetSet {
+    match target {
+        AcquisitionTarget::Shared => TargetSet::music_root(),
+        AcquisitionTarget::Member(_) => TargetSet::both(),
+    }
+}
+
+/// Whether an acquisition failure reports that its target folder is unavailable.
+fn is_gate_closed_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<QueueGateClosed>().is_some()
+            || cause.downcast_ref::<DownloadGateClosed>().is_some()
+    })
+}
+
+/// Serves the play's stand-in immediately when the target folder is unavailable or the
+/// acquisition parked on a closed folder. A gate wait is always fallback-eligible even when
+/// `lossless_wait_timeout_seconds` is 0.
 #[allow(clippy::too_many_arguments)]
-async fn serve_acquired(
+async fn serve_gate_fallback(
     state: &AppState,
     call: &SubsonicCall,
     request: &StreamPlay,
+    provider: &str,
+    external_id: &str,
+    id: &str,
+    format: &str,
+    allow_preview_fallback: bool,
+    reason: &str,
+) -> anyhow::Result<(Response, Option<HeardRecord>)> {
+    info!(
+        "Lossless wait ended early for {id} ({reason}); the stand-in plays while the folder is unavailable"
+    );
+    if let Some(served) = flac_stand_in(state, call, request, provider, external_id).await? {
+        return Ok(served);
+    }
+    if allow_preview_fallback
+        && let Some(preview) = direct_stream(state, call, request, provider, external_id, id).await?
+    {
+        return Ok(preview);
+    }
+    Ok((
+        state
+            .subsonic_response_builder
+            .create_error(format, 70, &lossless_failure_words(reason))
+            .into_response(),
+        None,
+    ))
+}
+
+enum AcquiredWait {
+    Ready(String),
+    GateClosed(String),
+    Failed {
+        message: String,
+        timed_out: bool,
+        unproven: bool,
+    },
+}
+
+/// Waits for a queued acquisition and serves the file, with what the play heard. Wherever the
+/// play would serve nothing lossless (a copy the gate could not prove, a bounded wait that ran
+/// out, or an unavailable folder) the preview stands in as a whole FLAC file when possible, or
+/// falls back to the preview stream so playback starts without hanging.
+///
+/// Abandoning the wait leaves the transfer running, so a client that gives up costs it nothing.
+#[allow(clippy::too_many_arguments)]
+async fn serve_acquired(
+    state: &AppState,
+    unlocked: &mut Unlocked,
+    call: &SubsonicCall,
+    request: &StreamPlay,
     caller: Option<&FamilyCaller>,
+    target: &AcquisitionTarget,
     acquisition: Completion,
     provider: &str,
     external_id: &str,
@@ -1001,6 +1145,46 @@ async fn serve_acquired(
     format: &str,
     allow_preview_fallback: bool,
 ) -> anyhow::Result<(Response, Option<HeardRecord>)> {
+    let play_cancel = GateCancel::none();
+    let targets = play_targets(target);
+    let mut play_wait = match state
+        .placement_gate
+        .play_check(unlocked, targets, &play_cancel)
+        .await
+    {
+        PlayAnswer::Pass => None,
+        PlayAnswer::Wait { line, .. } => {
+            return serve_gate_fallback(
+                state,
+                call,
+                request,
+                provider,
+                external_id,
+                id,
+                format,
+                allow_preview_fallback,
+                &line,
+            )
+            .await;
+        }
+        PlayAnswer::NotYet(wait) => Some(wait),
+    };
+
+    if let CompletionLevel::Parked { target: parked_on } = acquisition.level() {
+        return serve_gate_fallback(
+            state,
+            call,
+            request,
+            provider,
+            external_id,
+            id,
+            format,
+            allow_preview_fallback,
+            &format!("{parked_on} is unavailable"),
+        )
+        .await;
+    }
+
     // Above 0, the wait is bounded and the preview stands in while the fetch keeps
     // running in the background; the next play of this id serves the landed file.
     let timeout = state
@@ -1011,21 +1195,95 @@ async fn serve_acquired(
         .max(0);
     let fallback = allow_preview_fallback && timeout > 0;
 
-    let outcome = if fallback {
-        match tokio::time::timeout(Duration::from_secs(timeout as u64), acquisition.wait()).await {
-            Ok(outcome) => outcome.map_err(|e| (e.to_string(), false, not_proven(&e))),
-            Err(_) => Err(("The operation has timed out.".to_string(), true, false)),
+    let level_signal = acquisition.level_signal();
+    let (inner_unlocked, beside) = unlocked.beside();
+    let outcome_fut = acquisition.wait_unlocked(inner_unlocked);
+    tokio::pin!(outcome_fut);
+    let deadline_fut = octo_gate_ticket::sleep("lossless-wait", Duration::from_secs(timeout as u64));
+    tokio::pin!(deadline_fut);
+    let mut play_wait_fut = play_wait.take().map(|wait| Box::pin(wait.answer(&play_cancel)));
+    let mut parked_active = true;
+
+    let waited = loop {
+        let parked_fut = async {
+            level_signal
+                .wait_for_beside(&beside, |level| matches!(level, CompletionLevel::Parked { .. }))
+                .await
+        };
+        tokio::pin!(parked_fut);
+
+        tokio::select! {
+            biased;
+            outcome = &mut outcome_fut => {
+                break match outcome {
+                    Ok(path) => AcquiredWait::Ready(path),
+                    Err(e) if is_gate_closed_error(&e) => AcquiredWait::GateClosed(e.to_string()),
+                    Err(e) => AcquiredWait::Failed {
+                        message: e.to_string(),
+                        timed_out: false,
+                        unproven: not_proven(&e),
+                    },
+                };
+            }
+            parked = &mut parked_fut, if parked_active => {
+                match parked {
+                    Ok(CompletionLevel::Parked { target: parked_on }) => {
+                        break AcquiredWait::GateClosed(format!("{parked_on} is unavailable"));
+                    }
+                    Ok(CompletionLevel::Running) => {}
+                    Err(_) => {
+                        parked_active = false;
+                    }
+                }
+            }
+            resolved = async {
+                match play_wait_fut.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if play_wait_fut.is_some() => {
+                play_wait_fut = None;
+                match resolved {
+                    PlayResolved::Pass => {}
+                    PlayResolved::Wait { line, .. } => {
+                        break AcquiredWait::GateClosed(line);
+                    }
+                    PlayResolved::Cancelled => {
+                        break AcquiredWait::GateClosed("Placement check cancelled".to_string());
+                    }
+                }
+            }
+            _ = &mut deadline_fut, if fallback => {
+                break AcquiredWait::Failed {
+                    message: "The operation has timed out.".to_string(),
+                    timed_out: true,
+                    unproven: false,
+                };
+            }
         }
-    } else {
-        acquisition
-            .wait()
-            .await
-            .map_err(|e| (e.to_string(), false, not_proven(&e)))
     };
 
-    let path = match outcome {
-        Ok(path) => path,
-        Err((message, timed_out, unproven)) => {
+    let path = match waited {
+        AcquiredWait::Ready(path) => path,
+        AcquiredWait::GateClosed(reason) => {
+            return serve_gate_fallback(
+                state,
+                call,
+                request,
+                provider,
+                external_id,
+                id,
+                format,
+                allow_preview_fallback,
+                &reason,
+            )
+            .await;
+        }
+        AcquiredWait::Failed {
+            message,
+            timed_out,
+            unproven,
+        } => {
             if fallback || unproven {
                 let reason = if timed_out {
                     format!("timeout {timeout}s")
@@ -1133,6 +1391,9 @@ async fn flac_stand_in(
             Funnel::AsIs => {
                 return direct_stream(state, call, request, provider, external_id, &outside.id).await;
             }
+            Funnel::AsIsOpened(direct) => {
+                return finish_direct_stream(state, call, provider, external_id, &outside.id, direct).await;
+            }
             Funnel::Today => {}
         }
     }
@@ -1146,6 +1407,13 @@ async fn flac_stand_in(
         {
             let mut response = serve_file(call, &built.to_string_lossy()).await?;
             name_video(&mut response, pinned.as_deref());
+            let seconds = crate::services::fingerprint::heard_length::served_seconds(
+                registry,
+                external_id,
+                None,
+                pinned.as_deref(),
+            );
+            set_duration_headers(response.headers_mut(), seconds);
             return Ok(Some((response, None)));
         }
         let mut response = Response::new(Body::empty());
@@ -1157,19 +1425,14 @@ async fn flac_stand_in(
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(Some((response, None)));
     }
-    let (video, total) = match pinned {
-        Some(video) => (video, confirmed),
+    let (video, total, opened) = match pinned {
+        Some(video) => (video, confirmed, None),
         None => {
-            // Nothing pinned yet: the stream a play would get names the video.
+            // Nothing pinned yet: open the stream once and reuse it to seed the preview copy
+            // instead of probing bytes=0-1 and reopening a second stream.
             let probe = state
                 .download_service
-                .get_direct_stream(
-                    provider,
-                    external_id,
-                    Some("bytes=0-1"),
-                    None,
-                    &CancellationToken::new(),
-                )
+                .get_direct_stream(provider, external_id, None, None, &CancellationToken::new())
                 .await?;
             let Some(probe) = probe else {
                 return Ok(None);
@@ -1179,13 +1442,18 @@ async fn flac_stand_in(
                 probe.content_length,
                 probe.content_range.as_deref(),
             );
-            let Some(video) = probe.video_id else {
+            let Some(video) = probe.video_id.clone() else {
                 return Ok(None);
             };
-            (video, total)
+            let seeded = whole_preview_of(probe);
+            (video, total, seeded)
         }
     };
-    let Some(flac) = state.preview_copies.flac_stand_in(&video, total).await else {
+    let Some(flac) = state
+        .preview_copies
+        .flac_stand_in_with(&video, total, opened)
+        .await
+    else {
         warn!("No FLAC stand-in could be made of {video}");
         return Ok(None);
     };
@@ -1243,6 +1511,9 @@ async fn flac_stand_in(
     }
     let mut response = serve_file(call, &flac.to_string_lossy()).await?;
     name_video(&mut response, Some(&video));
+    let seconds =
+        crate::services::fingerprint::heard_length::served_seconds(registry, external_id, None, Some(&video));
+    set_duration_headers(response.headers_mut(), seconds);
     Ok(Some((response, heard)))
 }
 
@@ -1265,7 +1536,7 @@ pub(crate) fn stand_in_video(
         && let Some(routing) = &routing
         && let Some(left) = registry.apply_choice_at_start(routing)
     {
-        state.preview_copies.drop_copy(&left);
+        state.preview_copies.drop_copy_background(&left);
     }
     let bound = match decision {
         PlayStart::Continue | PlayStart::Peek => binding,
@@ -1342,9 +1613,13 @@ async fn direct_stream(
 ) -> anyhow::Result<Option<(Response, Option<HeardRecord>)>> {
     // A client that asked for a format or a smaller copy is answered first, before the range
     // check below, which reads the source's size, not the copy's.
-    match media_convert::converted_stream(state, call, provider, external_id, false).await? {
+    let preopened = match media_convert::converted_stream(state, call, provider, external_id, false).await? {
         Funnel::Answer(response, heard) => return Ok(Some((response, heard))),
-        Funnel::AsIs | Funnel::Today => {}
+        Funnel::AsIsOpened(direct) => Some(direct),
+        Funnel::AsIs | Funnel::Today => None,
+    };
+    if let Some(direct) = preopened {
+        return finish_direct_stream(state, call, provider, external_id, id, direct).await;
     }
     // Forward the client's Range header up the chain so the shim can
     // ask googlevideo for the requested byte range and we can return
@@ -1391,14 +1666,25 @@ async fn direct_stream(
     else {
         return Ok(None);
     };
+    finish_direct_stream(state, call, provider, external_id, id, direct).await
+}
 
+async fn finish_direct_stream(
+    state: &AppState,
+    call: &SubsonicCall,
+    provider: &str,
+    external_id: &str,
+    id: &str,
+    direct: DirectStreamInfo,
+) -> anyhow::Result<Option<(Response, Option<HeardRecord>)>> {
     info!(
         "Direct streaming track {id} ({}, status={})",
         direct.quality.as_deref().unwrap_or(""),
         direct.status_code
     );
     // The shim measures a played song's loudness while it plays; its completion reaches this
-    // song's routing through the video it played.
+    // song's routing through the video it played. Play binding, LiveGuard, note_play and
+    // finish_play were already applied inside `get_direct_stream(..., Some(request), ...)`.
     let played = matches!(direct.status_code, 200 | 206);
     if played && let Some(video) = direct.video_id.as_deref() {
         // The shim measures a video it streams, so every answered request wakes the feed for it.
@@ -1447,17 +1733,72 @@ async fn direct_stream(
         heard = Some(record);
     }
 
+    let fallback_seconds = direct.seconds.or_else(|| {
+        crate::services::fingerprint::heard_length::served_seconds(
+            &state.external_id_registry,
+            external_id,
+            None,
+            direct.video_id.as_deref(),
+        )
+    });
     // Manual stream copy: the network stream isn't seekable, so the upstream's status code +
     // Content-Range are forwarded verbatim and the bytes copied to the response body.
     let direct = DirectStreamInfo {
         audio_stream: body,
+        seconds: fallback_seconds,
         ..direct
     };
     Ok(Some((stream_response(direct), heard)))
 }
 
-/// A stream's answer as it came: its status, length, type and range, `Accept-Ranges`, and the
-/// video it was made from (`X-Octo-Video`).
+/// Converts a full (HTTP 200, known positive length) [`DirectStreamInfo`] into a [`WholePreview`]
+/// so `PreviewCopies` can seed a fill without opening a duplicate stream to the shim.
+pub(super) fn whole_preview_of(
+    direct: DirectStreamInfo,
+) -> Option<crate::services::prefetch::preview_copies::WholePreview> {
+    if direct.status_code != 200 {
+        return None;
+    }
+    let total = direct.content_length.filter(|&n| n > 0)?;
+    let length = direct.seconds.filter(|&s| s > 0).map_or_else(
+        crate::services::prefetch::preview_copies::CopyLength::default,
+        |s| crate::services::prefetch::preview_copies::CopyLength {
+            seconds: Some(s),
+            from: Some(octo_core::soulseek::SecondsFrom::Stream),
+            itag: direct.itag.map(|i| i.to_string()),
+        },
+    );
+    Some(crate::services::prefetch::preview_copies::WholePreview {
+        content_type: direct.content_type,
+        total,
+        length,
+        body: direct.audio_stream,
+    })
+}
+
+/// Adds truthful duration headers (`X-Octo-Duration-Ms`, `X-Content-Duration`, `X-Octo-Seconds`)
+/// when a positive track duration in seconds is known, without overwriting upstream values.
+pub(super) fn set_duration_headers(headers: &mut HeaderMap, seconds: Option<i32>) {
+    let Some(seconds) = seconds.filter(|&s| s > 0) else {
+        return;
+    };
+    let ms = u64::from(seconds as u32) * 1000;
+    let ms_name = HeaderName::from_static("x-octo-duration-ms");
+    if !headers.contains_key(&ms_name) {
+        headers.insert(ms_name, HeaderValue::from(ms));
+    }
+    let content_name = HeaderName::from_static("x-content-duration");
+    if !headers.contains_key(&content_name) {
+        headers.insert(content_name, HeaderValue::from(seconds));
+    }
+    let sec_name = HeaderName::from_static("x-octo-seconds");
+    if !headers.contains_key(&sec_name) {
+        headers.insert(sec_name, HeaderValue::from(seconds));
+    }
+}
+
+/// A stream's answer as it came: its status, length, type and range, `Accept-Ranges`, the video
+/// it was made from (`X-Octo-Video`), and its known duration headers.
 pub(super) fn stream_response(direct: DirectStreamInfo) -> Response {
     let mut response = Response::new(Body::from_stream(direct.audio_stream));
     *response.status_mut() = StatusCode::from_u16(direct.status_code).unwrap_or(StatusCode::OK);
@@ -1469,12 +1810,18 @@ pub(super) fn stream_response(direct: DirectStreamInfo) -> Response {
     if let Ok(content_type) = HeaderValue::from_str(&direct.content_type) {
         headers.insert(header::CONTENT_TYPE, content_type);
     }
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let ranges = if direct.content_length.is_some() {
+        "bytes"
+    } else {
+        "none"
+    };
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static(ranges));
     if let Some(range) = direct.content_range.filter(|r| !r.is_empty())
         && let Ok(range) = HeaderValue::from_str(&range)
     {
         headers.insert(header::CONTENT_RANGE, range);
     }
+    set_duration_headers(headers, direct.seconds);
     response
 }
 
@@ -1490,11 +1837,37 @@ fn range_not_satisfiable(size: u64) -> Response {
     response
 }
 
-/// The file, typed by its extension, with single-range support and no ETag or Last-Modified.
-pub(super) async fn serve_file(call: &SubsonicCall, path: &str) -> Result<Response, AppError> {
+/// The file, typed by its extension, with single-range support and no ETag or Last-Modified. The
+/// file counts as streamed until the body is dropped, and its tag bytes are read under the file's
+/// shared lock, so a tag write in place waits for the response.
+pub(crate) async fn serve_file(call: &SubsonicCall, path: &str) -> Result<Response, AppError> {
     let file = tokio::fs::File::open(path).await?;
-    let length = file.metadata().await?.len();
-    serve_handle(call, file, length, content_type_for_file(path)).await
+    let key = FileKey::of_path(Path::new(path), &file.metadata().await?);
+    // Counted before the length is read, so a write that resizes the file in place either waits
+    // for this response or has already finished.
+    let stream = streams().begin(key);
+    let length = {
+        let _held = file_locks().shared(key).await;
+        file.metadata().await?.len()
+    };
+    let Some(asked) = asked_range(call, length) else {
+        return Ok(range_not_satisfiable(length));
+    };
+    let body = guarded_range(
+        file,
+        key,
+        stream,
+        asked.from,
+        asked.from + asked.count,
+        length,
+        suffix_of(Path::new(path)),
+    )
+    .await?;
+    Ok(ranged_response(
+        Body::from_stream(body),
+        asked,
+        content_type_for_file(path),
+    ))
 }
 
 /// An opened file of `length` bytes as `content_type`, with single-range support and no ETag or
@@ -1505,6 +1878,27 @@ pub(super) async fn serve_handle(
     length: u64,
     content_type: &str,
 ) -> Result<Response, AppError> {
+    let Some(asked) = asked_range(call, length) else {
+        return Ok(range_not_satisfiable(length));
+    };
+    if asked.from > 0 {
+        file.seek(SeekFrom::Start(asked.from)).await?;
+    }
+    let body = Body::from_stream(ReaderStream::with_capacity(file.take(asked.count), 64 * 1024));
+    Ok(ranged_response(body, asked, content_type))
+}
+
+/// The bytes a request asks of a file.
+struct Asked {
+    status: StatusCode,
+    from: u64,
+    count: u64,
+    content_range: Option<String>,
+}
+
+/// The single range a request asks of a file of `length` bytes; `None` for one the file cannot
+/// give.
+fn asked_range(call: &SubsonicCall, length: u64) -> Option<Asked> {
     // An If-Range the file cannot be checked against (it has no validators) sends it whole.
     let range = call
         .headers()
@@ -1513,39 +1907,42 @@ pub(super) async fn serve_handle(
         .filter(|_| !call.headers().contains_key(header::IF_RANGE))
         .map(|v| parse_range(v, length))
         .unwrap_or(RangeOutcome::Whole);
-
-    let (status, from, count, content_range) = match range {
-        RangeOutcome::Whole => (StatusCode::OK, 0, length, None),
-        RangeOutcome::Partial(from, to) => (
-            StatusCode::PARTIAL_CONTENT,
+    match range {
+        RangeOutcome::Whole => Some(Asked {
+            status: StatusCode::OK,
+            from: 0,
+            count: length,
+            content_range: None,
+        }),
+        RangeOutcome::Partial(from, to) => Some(Asked {
+            status: StatusCode::PARTIAL_CONTENT,
             from,
-            to - from + 1,
-            Some(format!("bytes {from}-{to}/{length}")),
-        ),
-        RangeOutcome::Unsatisfiable => return Ok(range_not_satisfiable(length)),
-    };
-
-    if from > 0 {
-        file.seek(SeekFrom::Start(from)).await?;
+            count: to - from + 1,
+            content_range: Some(format!("bytes {from}-{to}/{length}")),
+        }),
+        RangeOutcome::Unsatisfiable => None,
     }
-    let body = Body::from_stream(ReaderStream::new(file.take(count)));
+}
+
+/// `body` as the answer to `asked`, typed `content_type`.
+fn ranged_response(body: Body, asked: Asked, content_type: &str) -> Response {
     let mut response = Response::new(body);
-    *response.status_mut() = status;
+    *response.status_mut() = asked.status;
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(count));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(asked.count));
     let content_type =
         HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Some(range) = content_range.and_then(|r| HeaderValue::from_str(&r).ok()) {
+    if let Some(range) = asked.content_range.and_then(|r| HeaderValue::from_str(&r).ok()) {
         headers.insert(header::CONTENT_RANGE, range);
     }
-    Ok(response)
+    response
 }
 
 /// `GetContentType`: the audio type of a file by its extension; `application/octet-stream` for
 /// one it does not know.
-pub(super) fn content_type_for_file(path: &str) -> &'static str {
+pub(crate) fn content_type_for_file(path: &str) -> &'static str {
     let extension = Path::new(path)
         .extension()
         .map(|e| dotnet::to_lower_invariant(&e.to_string_lossy()))
@@ -1554,7 +1951,13 @@ pub(super) fn content_type_for_file(path: &str) -> &'static str {
         "mp3" => "audio/mpeg",
         "flac" => "audio/flac",
         "ogg" | "oga" | "opus" => "audio/ogg",
-        "m4a" | "mp4" => "audio/mp4",
+        "m4a" | "mp4" | "m4b" | "alac" => "audio/mp4",
+        "wma" => "audio/x-ms-wma",
+        "mka" => "audio/x-matroska",
+        "mpc" => "audio/x-musepack",
+        "dsf" => "audio/x-dsf",
+        "shn" => "audio/x-shn",
+        "tak" => "audio/tak",
         "wav" => "audio/wav",
         "aac" => "audio/aac",
         "aiff" | "aif" => "audio/aiff",
@@ -1749,9 +2152,27 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
     // client keeps the badge, the only sign it gets that a song came from Octo's search.
     // With the badge turned off, every client gets the plain picture; a missing cover is still
     // the drawn placeholder for apps that do not draw their own.
-    let plain = draws_its_own_marks(&call);
+    let plain = wants_plain_cover(&call);
     let unbadged = plain || !state.settings.current().subsonic.cover_badge;
     let badged_key = state.cover_art_service.badged_key(&id);
+    if state.external_id_registry.lookup(&id).is_none()
+        && let Ok(Some(ext)) = state.user_data.get_external_track(&id).await
+        && ext.bound_song_id.is_none()
+    {
+        let _ = state
+            .external_id_registry
+            .register(crate::services::library_server::routing_for_external_track(&ext));
+    }
+    if !state.settings.current().subsonic.outside_music.shows_outside()
+        && crate::middleware::outside_off::is_outside_id(&state, &id)
+    {
+        return Ok(crate::services::family::audio_gate::subsonic_refusal(
+            &state,
+            &call.parameters,
+            70,
+            crate::services::outside_music::OUTSIDE_OFF,
+        ));
+    }
     if let Some(routing) = state.external_id_registry.lookup(&id) {
         if !unbadged && let Some(kept) = state.cover_art_service.kept_badged(&badged_key) {
             return Ok(file(kept, "image/jpeg"));
@@ -1845,6 +2266,21 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
         return Ok(missing_cover(&state, plain).await);
     }
 
+    // Local library: in Octo mode, use the local cover cache (with full `Last-Modified`, `ETag`,
+    // and `If-None-Match` 304 support) for sized requests, falling back to `LibraryServer` for
+    // unsized/square/uncached requests and an undated stand-in when artwork is missing.
+    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
+        match cached_library_cover(&state, &call, &id).await {
+            Ok(picture) => return Ok(cached_cover_response(&call.incoming.headers, &picture)),
+            Err(NotKept::Unreachable) => return Ok(serve_placeholder(&state, false).await),
+            Err(NotKept::Ask) => {}
+        }
+        if let Some(response) = call.proxy.relay_cover_art(&call.parameters).await {
+            return Ok(response);
+        }
+        return Ok(serve_placeholder(&state, false).await);
+    }
+
     // Local library: from the cover cache when it can answer, else proxied to Navidrome
     // unchanged.
     match cached_library_cover(&state, &call, &id).await {
@@ -1924,6 +2360,11 @@ async fn cached_library_cover(
     if !cache.is_on() || super::caller_checks::is_true(call.param("square")) {
         return Err(NotKept::Ask);
     }
+    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
+        && item_pictures::is_for_some_only(state.user_data.store().data_dir(), id.to_string()).await
+    {
+        return Err(NotKept::Ask);
+    }
     let credential = SubsonicCredential::from(&call.parameters);
     match state
         .credential_check
@@ -1938,6 +2379,63 @@ async fn cached_library_cover(
     cache
         .cover(id, size, move |side| fetch_library_cover(proxy, parameters, side))
         .await
+}
+
+/// Builds a cover art HTTP response from a `LocalCoverCache` hit with strong `ETag`,
+/// `Last-Modified`, `Cache-Control`, and `304 Not Modified` handling for `If-None-Match`.
+fn cached_cover_response(headers: &axum::http::HeaderMap, picture: &CoverPicture) -> Response {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(picture.bytes.as_slice());
+    let etag = format!(
+        "\"{:x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\"",
+        picture.bytes.len(),
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+        digest[6],
+        digest[7]
+    );
+    let last_modified = httpdate::fmt_http_date(picture.last_modified);
+
+    if crate::services::library_server::etag_matches_if_none_match(headers, &etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        let out = resp.headers_mut();
+        if let Ok(val) = HeaderValue::from_str(&last_modified) {
+            out.insert(header::LAST_MODIFIED, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            out.insert(header::ETAG, val);
+        }
+        out.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        return resp;
+    }
+
+    let mut resp = Response::new(Body::from(picture.bytes.as_ref().clone()));
+    *resp.status_mut() = StatusCode::OK;
+    let out = resp.headers_mut();
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(picture.content_type),
+    );
+    if let Ok(val) = HeaderValue::from_str(&last_modified) {
+        out.insert(header::LAST_MODIFIED, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, val);
+    }
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
 }
 
 /// A library cover from Navidrome at `side`, as the cover cache keeps it.
@@ -2361,6 +2859,15 @@ pub(crate) fn draws_its_own_marks_in(parameters: &octo_subsonic::Parameters) -> 
         .eq_ignore_ascii_case("Octo")
 }
 
+pub(crate) fn wants_plain_cover(call: &SubsonicCall) -> bool {
+    wants_plain_cover_in(&call.parameters)
+}
+
+pub(crate) fn wants_plain_cover_in(parameters: &octo_subsonic::Parameters) -> bool {
+    let client = parameters.get("c").map_or("", String::as_str).trim();
+    client.eq_ignore_ascii_case("Octo") || client.eq_ignore_ascii_case("OctoWeb")
+}
+
 /// Returns a 200 response with the Octo placeholder JPEG. Used in every code path that
 /// previously returned 404: Subsonic clients (Arpeggio especially) drop play-queue entries
 /// whose cover-art request fails, so we always serve something rather than fail.
@@ -2395,6 +2902,25 @@ pub async fn get_transcode_decision(State(state): State<AppState>, req: Request)
     if is_external {
         debug!("getTranscodeDecision: Octo decides for external id {media_id}");
         return Ok(media_convert::transcode_decision(&state, &call, &media_id));
+    }
+
+    if state.settings.startup_mode().mode() == ServerMode::Octo {
+        return match call
+            .proxy
+            .relay_raw("rest/getTranscodeDecision.view", &call.parameters)
+            .await
+        {
+            Ok(raw) => Ok(catch_all::write_raw_relay(
+                raw,
+                &call.format(),
+                &state.subsonic_response_builder,
+            )),
+            Err(crate::services::subsonic::RelayError::Http(message)) => {
+                debug!("getTranscodeDecision octo relay failed ({message}); returning direct-play");
+                Ok(direct_play_response(&state))
+            }
+            Err(other) => Err(other.into()),
+        };
     }
 
     match call
@@ -2435,15 +2961,25 @@ pub(super) fn direct_play_response(state: &AppState) -> Response {
 /// OpenSubsonic `getTranscodeStream`. For an outside song the `transcodeParams` Octo's decision
 /// made are read back into an ask and the song is answered as `stream` answers it; any other id
 /// is Navidrome's.
-pub async fn get_transcode_stream(State(state): State<AppState>, req: Request) -> AppResult {
+pub async fn get_transcode_stream(
+    State(state): State<AppState>,
+    mut unlocked: Unlocked,
+    req: Request,
+) -> AppResult {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return Ok(refused),
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let media_id = call.param("mediaId").to_string();
     let req = Request::from_parts(parts, Body::from(body));
     if !state.local_library.parse_song_id(&media_id).0 {
+        if state.settings.startup_mode().mode() == ServerMode::Octo
+            && let Some(resp) = call.proxy.relay_transcode_stream(&call.parameters).await
+        {
+            return Ok(resp);
+        }
         return Ok(catch_all::catch_all(State(state), req).await);
     }
     let Some(ask) = media_convert::ask_from_params(call.param("transcodeParams"), call.param("offset"))
@@ -2453,7 +2989,7 @@ pub async fn get_transcode_stream(State(state): State<AppState>, req: Request) -
             &json!({ "error": "transcodeParams is not one Octo made" }),
         ));
     };
-    serve_stream(state, req, true, Some((media_id, ask))).await
+    serve_stream(state, &mut unlocked, req, true, Some((media_id, ask))).await
 }
 
 #[cfg(test)]
@@ -2487,6 +3023,10 @@ mod tests {
             ("/m/a.opus", "audio/ogg"),
             ("/m/a.m4a", "audio/mp4"),
             ("/m/a.mp4", "audio/mp4"),
+            ("/m/a.m4b", "audio/mp4"),
+            ("/m/a.wma", "audio/x-ms-wma"),
+            ("/m/a.mka", "audio/x-matroska"),
+            ("/m/a.mpc", "audio/x-musepack"),
             ("/m/a.wav", "audio/wav"),
             ("/m/a.aac", "audio/aac"),
             ("/m/a.aiff", "audio/aiff"),
@@ -2500,5 +3040,28 @@ mod tests {
         ] {
             assert_eq!(content_type_for_file(path), content_type, "{path}");
         }
+    }
+
+    #[test]
+    fn stream_response_sets_accept_ranges_from_known_length() {
+        let make = |content_length: Option<u64>| DirectStreamInfo {
+            audio_stream: Box::pin(futures::stream::empty()),
+            content_type: "audio/mpeg".into(),
+            content_length,
+            quality: None,
+            status_code: 200,
+            content_range: None,
+            video_id: None,
+            itag: None,
+            seconds: Some(180),
+        };
+
+        let known = stream_response(make(Some(4096)));
+        assert_eq!(known.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(known.headers()[header::CONTENT_LENGTH], "4096");
+
+        let unknown = stream_response(make(None));
+        assert_eq!(unknown.headers()[header::ACCEPT_RANGES], "none");
+        assert!(unknown.headers().get(header::CONTENT_LENGTH).is_none());
     }
 }

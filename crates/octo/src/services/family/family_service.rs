@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::family::abilities::RequestQuality;
 use octo_core::family::abilities::{Abilities, Preset, Role};
+use octo_core::family::abilities::{AddToLibrary, RequestQuality};
 use octo_core::family::codes::{hidden_password, token};
 use octo_core::family::device::{DEVICE_NAME_LIMIT, Device, NetworkPlace};
 use octo_core::family::quality::DeviceQualityMode;
@@ -392,8 +392,22 @@ impl FamilyHooks {
             IndexUnrated, LiveRequests, PersonalSongs, PersonalStorage, PoolFiles, PoolFolders,
             RulePlaylists, TrackerStreams,
         };
+        let octo_accounts = Arc::new(
+            super::octo_accounts::OctoMemberAccounts::new(
+                state.accounts.clone(),
+                state.own_library.clone(),
+                state.music_folder.clone(),
+                octo_core::common::Clock::system(),
+            )
+            .with_user_data(state.user_data.clone()),
+        );
+        let mode_accounts: Arc<dyn MemberAccounts> = Arc::new(super::octo_accounts::ModeMemberAccounts::new(
+            state.settings.clone(),
+            state.navidrome_admin.clone(),
+            octo_accounts,
+        ));
         FamilyHooks {
-            accounts: state.navidrome_admin.clone(),
+            accounts: mode_accounts,
             folders: Arc::new(PoolFolders {
                 personal: state.personal_library.clone(),
             }),
@@ -794,6 +808,10 @@ impl FamilyService {
         if abilities.storage_limit_bytes().is_none() {
             shown["storageLimitGb"] = json!(0);
         }
+        let outside_music = state.settings.current().subsonic.outside_music;
+        if !outside_music.saves_outside() {
+            shown["addToLibrary"] = json!(AddToLibrary::SaveOnly);
+        }
         json!({
             "username": member.as_ref().map_or(user.to_string(), |m| m.username.clone()),
             "displayName": member.as_ref().map_or(user.to_string(), |m| m.shown_name().to_string()),
@@ -805,6 +823,7 @@ impl FamilyService {
             "place": place,
             "deviceId": if member.is_some() { device_id } else { None },
             "quality": quality_json(&preference, &abilities),
+            "outsideMusic": outside_music,
         })
     }
 
@@ -962,6 +981,7 @@ impl FamilyService {
                         "path": library.path,
                         "personal": owner.is_some() || under_members(&library.path, &members_path),
                         "owner": owner,
+                        "adminsOnly": library.admins_only,
                     })
                 })
                 .collect(),
@@ -971,7 +991,7 @@ impl FamilyService {
     // --- members ---------------------------------------------------------------------------
 
     /// The shared (non-personal) libraries out of `libraries`.
-    fn shared_library_ids(state: &AppState, libraries: &[NdLibrary]) -> Vec<i64> {
+    fn shared_of(state: &AppState, libraries: &[NdLibrary]) -> Vec<NdLibrary> {
         let personal: Vec<i64> = state
             .family_store
             .members()
@@ -982,12 +1002,12 @@ impl FamilyService {
         libraries
             .iter()
             .filter(|l| !personal.contains(&l.id) && !under_members(&l.path, &members_path))
-            .map(|l| l.id)
+            .cloned()
             .collect()
     }
 
     /// The libraries a member sees: their shared choice plus their own.
-    fn member_library_ids(shared: &[i64], member: &Member) -> Vec<i64> {
+    fn member_library_ids(shared: &[NdLibrary], member: &Member) -> Vec<i64> {
         let mut ids = member.shared_libraries.resolve(shared);
         if let Some(own) = member.personal_library_id
             && !ids.contains(&own)
@@ -1118,6 +1138,13 @@ impl FamilyService {
                         hooks.folders.remove_if_empty(&username).await;
                         let words = e.body().unwrap_or("").to_ascii_lowercase();
                         return Err(match &e {
+                            limit if crate::services::own_library::libraries::is_limit_refusal(limit) => {
+                                FamilyError::Conflict(
+                                    crate::services::own_library::libraries::member_limit_words(
+                                        &display_name,
+                                    ),
+                                )
+                            }
                             AdminError::Status { status, .. }
                                 if (400..500).contains(status)
                                     && ["exist", "directory", "path", "not found", "no such"]
@@ -1150,9 +1177,9 @@ impl FamilyService {
             suspended: false,
             ntfy_topic: String::new(),
         };
-        let shared = Self::shared_library_ids(state, &libraries)
+        let shared = Self::shared_of(state, &libraries)
             .into_iter()
-            .filter(|id| *id != library_id)
+            .filter(|library| library.id != library_id)
             .collect::<Vec<_>>();
         let ids = Self::member_library_ids(&shared, &member);
         if let Err(e) = hooks.accounts.set_user_libraries(&user_id, &ids).await {
@@ -1242,7 +1269,7 @@ impl FamilyService {
         if libraries_changed {
             let hooks = self.hooks(state);
             let libraries = hooks.accounts.libraries().await?;
-            let shared = Self::shared_library_ids(state, &libraries);
+            let shared = Self::shared_of(state, &libraries);
             let ids = Self::member_library_ids(&shared, &member);
             if ids.is_empty() {
                 return Err(FamilyError::Invalid(
@@ -1259,6 +1286,8 @@ impl FamilyService {
         }
         if member.suspended {
             state.browse_sessions.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
+            self.handover.end_user(&member.username);
         }
         state.family_store.upsert_member(member.clone());
         // What they may add may have changed: the holds they wait in are tried again.
@@ -1320,7 +1349,7 @@ impl FamilyService {
             let libraries = hooks.accounts.libraries().await?;
             let ids = member
                 .shared_libraries
-                .resolve(&Self::shared_library_ids(state, &libraries));
+                .resolve(&Self::shared_of(state, &libraries));
             if ids.is_empty() {
                 return Err(FamilyError::Conflict(format!(
                     "{} sees no shared library, so their account would have nothing to play. Give them one first.",
@@ -1341,7 +1370,9 @@ impl FamilyService {
         }
         if let Some(library) = member.personal_library_id {
             match hooks.accounts.delete_library(library).await {
-                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {}
+                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {
+                    state.library_index.forget_library(library);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1374,11 +1405,27 @@ impl FamilyService {
         drop(repairs);
         state.family_request_service.close_member(&member.username).await;
         state.family_saved.remove_user(&member.username);
+        self.handover.end_user(&member.username);
         if kept.is_some() {
             // Only Family page sign-ins belong to the family; any other of theirs stays.
             state.browse_sessions.revoke_family_user(&member.username);
         } else {
             state.browse_sessions.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
+            state.generated_playlists.forget_person(&member.username);
+            state.listen_brainz.clear_trouble(&member.username);
+            if let Err(err) = crate::controllers::family::account::save_member_listen_brainz_token(
+                state,
+                &member.username,
+                None,
+            )
+            .await
+            {
+                warn!(
+                    "FAMILY could not remove ListenBrainz token for deleted member {}: {err}",
+                    member.username
+                );
+            }
         }
         self.applied_libraries
             .lock()
@@ -1458,7 +1505,7 @@ impl FamilyService {
         member.navidrome_password = sealed;
         state.family_store.upsert_member(member.clone());
         if let Ok(libraries) = hooks.accounts.libraries().await {
-            let shared = Self::shared_library_ids(state, &libraries);
+            let shared = Self::shared_of(state, &libraries);
             let ids = Self::member_library_ids(&shared, &member);
             if !ids.is_empty() {
                 hooks
@@ -1479,7 +1526,7 @@ impl FamilyService {
     pub async fn sync_libraries(&self, state: &AppState) -> FamilyResult<usize> {
         let hooks = self.hooks(state);
         let libraries = hooks.accounts.libraries().await?;
-        let shared = Self::shared_library_ids(state, &libraries);
+        let shared = Self::shared_of(state, &libraries);
         let mut changed = 0;
         for member in state.family_store.members() {
             if member.navidrome_user_id.trim().is_empty() {
@@ -1503,6 +1550,59 @@ impl FamilyService {
             }
         }
         Ok(changed)
+    }
+
+    /// Has the next sync set every member's libraries again, whatever they were last given.
+    pub fn forget_applied_libraries(&self) {
+        self.applied_libraries.lock().clear();
+    }
+
+    /// Brings every member's libraries up to date after library `id` was added, for `everyone`
+    /// or for admins only. One for everyone is also named for the members whose shared libraries
+    /// are picked one by one, as the dashboard promises.
+    pub async fn library_added(&self, state: &AppState, id: i64, everyone: bool) -> FamilyResult<usize> {
+        if everyone {
+            self.edit_named_libraries(state, |ids| {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            });
+        }
+        self.forget_applied_libraries();
+        self.sync_libraries(state).await
+    }
+
+    /// Takes removed library `id` out of every member's picks, so a later library with the same
+    /// id is not theirs, and brings their libraries up to date.
+    pub async fn library_removed(&self, state: &AppState, id: i64) -> FamilyResult<usize> {
+        self.edit_named_libraries(state, |ids| ids.retain(|named| *named != id));
+        self.forget_applied_libraries();
+        self.sync_libraries(state).await
+    }
+
+    /// Every shared library id a member's picks name, there now or not.
+    pub fn named_library_ids(state: &AppState) -> Vec<i64> {
+        state
+            .family_store
+            .members()
+            .into_iter()
+            .flat_map(|member| match member.shared_libraries {
+                SharedLibraries::All => Vec::new(),
+                SharedLibraries::Ids(ids) => ids,
+            })
+            .collect()
+    }
+
+    fn edit_named_libraries(&self, state: &AppState, edit: impl Fn(&mut Vec<i64>)) {
+        for mut member in state.family_store.members() {
+            if let SharedLibraries::Ids(ids) = &mut member.shared_libraries {
+                let before = ids.clone();
+                edit(ids);
+                if *ids != before {
+                    state.family_store.upsert_member(member);
+                }
+            }
+        }
     }
 
     // --- joining and signing in ------------------------------------------------------------
@@ -1867,10 +1967,10 @@ pub const LIBRARY_SYNC_EVERY: std::time::Duration = std::time::Duration::from_se
 /// members' libraries in step with the shared libraries Navidrome has.
 /// Holds the state weakly, so a dropped state ends it.
 pub async fn run_family_work(
-    state: std::sync::Weak<crate::app::AppInner>,
+    state: crate::app::WeakAppState,
     token: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let Some(first) = state.upgrade().map(AppState::from_inner) else {
+    let Some(first) = state.upgrade() else {
         return Ok(());
     };
     let mut devices = first.family_devices.subscribe();
@@ -1888,37 +1988,43 @@ pub async fn run_family_work(
     drop(first);
     let mut sync = tokio::time::interval(LIBRARY_SYNC_EVERY);
     loop {
-        tokio::select! {
-            () = token.cancelled() => return Ok(()),
-            changed = requests.recv() => match changed {
-                Ok(event) => {
-                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                    if state.settings.current().family.enabled {
-                        FamilyService::announce(&state, &event);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "an event feed to the apps; a request's own wait is its Completion"
+        )]
+        {
+            tokio::select! {
+                () = token.cancelled() => return Ok(()),
+                changed = requests.recv() => match changed {
+                    Ok(event) => {
+                        let Some(state) = state.upgrade() else { return Ok(()) };
+                        if state.settings.current().family.enabled {
+                            FamilyService::announce(&state, &event);
+                        }
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    tracing::warn!("FAMILY {missed} request notices were not sent: too many at once");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            seen = devices.recv() => match seen {
-                Ok(device) => {
-                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                    if state.settings.current().family.enabled {
-                        FamilyService::device_seen(&state, &device);
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!("FAMILY {missed} request notices were not sent: too many at once");
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            _ = sync.tick() => {
-                let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
-                if state.settings.current().family.enabled
-                    && state.navidrome_identity.has_admin_identity()
-                    && let Err(e) = state.family.sync_libraries(&state).await
-                {
-                    tracing::debug!("FAMILY members' libraries were not checked: {e}");
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                seen = devices.recv() => match seen {
+                    Ok(device) => {
+                        let Some(state) = state.upgrade() else { return Ok(()) };
+                        if state.settings.current().family.enabled {
+                            FamilyService::device_seen(&state, &device);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                _ = sync.tick() => {
+                    let Some(state) = state.upgrade() else { return Ok(()) };
+                    if state.settings.current().family.enabled
+                        && state.navidrome_identity.has_admin_identity()
+                        && let Err(e) = state.family.sync_libraries(&state).await
+                    {
+                        tracing::debug!("FAMILY members' libraries were not checked: {e}");
+                    }
                 }
             }
         }

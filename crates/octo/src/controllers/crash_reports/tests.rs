@@ -36,7 +36,7 @@ const LIST: &str = "/api/admin/crash-reports";
 
 struct Crash {
     app: App,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     nd: MockServer,
     clock: Arc<Mutex<DateTime<Utc>>>,
     dir: tempfile::TempDir,
@@ -185,7 +185,7 @@ async fn crash_with(
     assert!(state.family_vault.create_key_if_missing().expect("a key"));
     state.family_store.set_owner("winters");
     state.family_store.upsert_member(member(&state, "alex", false));
-    let router = app(state.clone());
+    let router = app((*state).clone());
     Crash {
         app: router,
         state,
@@ -667,10 +667,16 @@ async fn crash_reports_download_checks_id() {
     let braced = sig_url(SIG_A, &format!("/reports/%7B{id}%7D"));
     assert_eq!(get(&c.app, &braced).await.status, StatusCode::OK);
 
-    for bad in ["not-a-uuid", "..", "0000", "index.json"] {
+    for bad in ["not-a-uuid", "0000", "index.json"] {
         let reply = get(&c.app, &sig_url(SIG_A, &format!("/reports/{bad}"))).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{bad}");
     }
+    let dots = get(&c.app, &sig_url(SIG_A, "/reports/..")).await;
+    assert_eq!(
+        dots.status,
+        StatusCode::BAD_REQUEST,
+        "a dot segment never reaches the handler"
+    );
     let other = get(&c.app, &sig_url(SIG_A, &format!("/reports/{}", uuid(0xb2)))).await;
     assert_eq!(other.status, StatusCode::NOT_FOUND, "another group's report");
     let unknown = get(&c.app, &sig_url("ffffffffffffffff", &format!("/reports/{id}"))).await;
@@ -927,6 +933,33 @@ fn crash_reports_hostname_and_os_release_readers() {
     assert_eq!(os_release_id("ID_LIKE=debian\nNAME=x\n"), None);
     assert_eq!(os_release_id("ID=\n"), None);
     assert_eq!(os_release_id(""), None);
+}
+
+#[tokio::test]
+async fn folder_inputs_redacts_both_active_and_pending_music_folders() {
+    let c = crash_with(
+        |settings| settings.subsonic.auto_detect_download_path = false,
+        None,
+        |_| {},
+    )
+    .await;
+    let active = c.state.music_folder.current_string();
+    let pending = c
+        .dir
+        .path()
+        .join("pending-restart")
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(active, pending);
+    c.state.settings.set_raw("Library:DownloadPath", Some(&pending));
+
+    let inputs = folder_inputs(&c.state);
+    assert_eq!(inputs.effective_download, active);
+    assert_eq!(inputs.raw_download, pending);
+
+    let folders = crate::services::crash_reports::needles::upload_folders(&inputs);
+    assert!(folders.iter().any(|folder| folder == &active), "{folders:?}");
+    assert!(folders.iter().any(|folder| folder == &pending), "{folders:?}");
 }
 
 /// T-R6f, crash reports. An upload holding the code is stored masked, and a report stored

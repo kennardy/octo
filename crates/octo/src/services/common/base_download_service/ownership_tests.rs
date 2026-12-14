@@ -104,43 +104,68 @@ fn resolve_to_files(root: &std::path::Path) -> ResolveFn {
     })
 }
 
+/// The four songs most walks here take, each `(key, title, seconds)`.
+const NWTS: [(&str, &str, i32); 4] = [
+    ("t1", "Intro", 90),
+    ("t2", "Hold On", 200),
+    ("t3", "Started", 180),
+    ("t4", "Too Much", 260),
+];
+
+/// The same album with a fifth song.
+const NWTS_FIVE: [(&str, &str, i32); 5] = [
+    ("t1", "Intro", 90),
+    ("t2", "Hold On", 200),
+    ("t3", "Started", 180),
+    ("t4", "Too Much", 260),
+    ("t5", "Connect", 295),
+];
+
 fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: bool) -> Owned {
+    build_owned_with(&NWTS, library, source, better_quality, None, None)
+}
+
+/// [`build_owned`] over the tracks given, downloading as many at once as `concurrency` allows
+/// (one at a time when `None`), with `local` as the library Octo keeps its download records in.
+fn build_owned_with(
+    tracks: &[(&str, &str, i32)],
+    library: Vec<Candidate>,
+    source: DownloadSource,
+    better_quality: bool,
+    concurrency: Option<Arc<DownloadConcurrency>>,
+    local: Option<Arc<FakeLocalLibrary>>,
+) -> Owned {
     let root = tempfile::tempdir().expect("a temp dir");
     // Each track minted from the catalog's row of it, which names its length.
     let registry = Arc::new(ExternalIdRegistry::in_memory());
     let mut ids = HashMap::new();
-    let songs: Vec<Song> = [
-        ("t1", "Intro", 90),
-        ("t2", "Hold On", 200),
-        ("t3", "Started", 180),
-        ("t4", "Too Much", 260),
-    ]
-    .iter()
-    .enumerate()
-    .map(|(i, (track, title, seconds))| {
-        let id = registry.register(SoulseekRouting {
-            kind: RoutingKind::Song,
-            artist: Some("Drake".into()),
-            title: Some(title.to_string()),
-            album: Some("NWTS".into()),
-            duration: Some(*seconds),
-            catalog_seconds: Some(*seconds),
-            catalog_seconds_from: Some(CatalogSource::Deezer),
-            ..Default::default()
-        });
-        ids.insert(track.to_string(), id.clone());
-        Song {
-            external_provider: Some("test".into()),
-            external_id: Some(id),
-            title: title.to_string(),
-            artist: "Drake".into(),
-            album: "NWTS".into(),
-            duration: Some(*seconds),
-            track: Some(i as i32 + 1),
-            ..Default::default()
-        }
-    })
-    .collect();
+    let songs: Vec<Song> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, (track, title, seconds))| {
+            let id = registry.register(SoulseekRouting {
+                kind: RoutingKind::Song,
+                artist: Some("Drake".into()),
+                title: Some(title.to_string()),
+                album: Some("NWTS".into()),
+                duration: Some(*seconds),
+                catalog_seconds: Some(*seconds),
+                catalog_seconds_from: Some(CatalogSource::Deezer),
+                ..Default::default()
+            });
+            ids.insert(track.to_string(), id.clone());
+            Song {
+                external_provider: Some("test".into()),
+                external_id: Some(id),
+                title: title.to_string(),
+                artist: "Drake".into(),
+                album: "NWTS".into(),
+                duration: Some(*seconds),
+                track: Some(i as i32 + 1),
+                ..Default::default()
+            }
+        })
+        .collect();
     let metadata = FakeMetadata::default();
     for song in &songs {
         metadata.songs.lock().insert(
@@ -189,9 +214,11 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
         ownership: Some(Arc::new(ownership)),
         upgrade_queue: Some(Arc::clone(&queue)),
         id_registry: Some(registry),
+        concurrency,
         ..Default::default()
     };
-    let harness = build(root.path(), settings, None, Some(Arc::new(metadata)), services);
+    let local = local.map(|local| local as Arc<dyn crate::services::local::ILocalLibraryService>);
+    let harness = build(root.path(), settings, local, Some(Arc::new(metadata)), services);
     // The transfer lands an MP3 in the incoming folder.
     let incoming = root.path().join(".octo-incoming");
     harness.backend.land(move |_, track_id| {
@@ -286,6 +313,88 @@ async fn a_better_quality_search_still_downloads() {
     owned.get("t2", true).await;
 
     assert_eq!(owned.harness.backend.transfers(), 1);
+}
+
+/// Lidarr's import of an album heart lands in the library folder, and Navidrome may scan it
+/// before the pipeline takes it. That file is the import itself, not a copy the library already
+/// had: the download goes on to take it. Taking it for the library's copy left the import
+/// unused, so it was deleted as a second copy, and the song was gone.
+#[tokio::test]
+async fn the_lidarr_import_offered_for_the_song_is_not_a_copy_the_library_had() {
+    let owned = build_owned(
+        vec![mp3("nd-2", "Drake", "Hold On", 200, 320)],
+        DownloadSource::Soulseek,
+        false,
+    );
+    let import = owned.root_file("nd-2.file");
+    *owned.harness.backend.offered.lock() = Some((owned.ids["t2"].clone(), import.clone()));
+
+    let path = owned.get("t2", false).await;
+
+    assert_ne!(path, import);
+    assert_eq!(owned.harness.backend.transfers(), 1);
+
+    // An import offered at another path leaves the library's own copy as it was.
+    let owned_t3 = build_owned(
+        vec![mp3("nd-3", "Drake", "Started", 180, 320)],
+        DownloadSource::Soulseek,
+        false,
+    );
+    *owned_t3.harness.backend.offered.lock() =
+        Some((owned_t3.ids["t3"].clone(), owned_t3.root_file("elsewhere.mp3")));
+    assert_eq!(owned_t3.get("t3", false).await, owned_t3.root_file("nd-3.file"));
+    assert_eq!(owned_t3.harness.backend.transfers(), 0);
+}
+
+/// An earlier download of the song left its record at a path whose file is gone (the album was
+/// deleted), and Lidarr's import for a new heart of it lands at that same path. The record names
+/// the import, not a download Octo already had: the download goes on to take it.
+#[tokio::test]
+async fn an_earlier_download_record_at_the_offered_imports_path_is_not_the_song() {
+    let local = Arc::new(FakeLocalLibrary::default());
+    let owned = build_owned_with(
+        &NWTS,
+        Vec::new(),
+        DownloadSource::Soulseek,
+        false,
+        None,
+        Some(Arc::clone(&local)),
+    );
+    let import = owned.root_file("01 - Hold On.mp3");
+    std::fs::write(&import, [1]).expect("written");
+    local.files.lock().push((owned.ids["t2"].clone(), import.clone()));
+
+    // With no import offered, the record's file is the song, as before.
+    assert_eq!(owned.get("t2", false).await, import);
+    assert_eq!(owned.harness.backend.transfers(), 0);
+
+    *owned.harness.backend.offered.lock() = Some((owned.ids["t2"].clone(), import.clone()));
+    let path = owned.get("t2", false).await;
+
+    assert_ne!(path, import);
+    assert_eq!(owned.harness.backend.transfers(), 1);
+}
+
+/// An owned copy on another album still surfaces when Navidrome has already scanned the higher-
+/// quality Lidarr import at the offered path: excluding the import inside the ownership lookup lets
+/// the next-best genuine copy win instead of returning nothing.
+#[tokio::test]
+async fn an_owned_copy_elsewhere_still_counts_when_the_scanned_import_ranks_first() {
+    let owned = build_owned(
+        vec![
+            flac("nd-import", "Drake", "Hold On", 200),
+            mp3("nd-compilation", "Drake", "Hold On", 200, 320),
+        ],
+        DownloadSource::Soulseek,
+        false,
+    );
+    let import = owned.root_file("nd-import.file");
+    *owned.harness.backend.offered.lock() = Some((owned.ids["t2"].clone(), import));
+
+    let path = owned.get("t2", false).await;
+
+    assert_eq!(path, owned.root_file("nd-compilation.file"));
+    assert_eq!(owned.harness.backend.transfers(), 0);
 }
 
 #[tokio::test]
@@ -565,4 +674,190 @@ async fn a_walk_that_misses_a_track_fails_only_its_askers_want_of_it() {
     assert_eq!(tracker.open_wants("test", "t1"), ["bob"]);
     assert_ne!(tracker.state_of("test", "t1"), Some(AcquisitionState::Failed));
     assert_eq!(*ended.lock(), 0);
+}
+
+/// Hold On and Too Much as the person's own sign-in found them, by each track's external id.
+fn the_persons_two(owned: &Owned) -> PersonOwned {
+    Arc::new(HashMap::from([
+        (owned.ids["t2"].clone(), "nd-2".to_string()),
+        (owned.ids["t4"].clone(), "nd-4".to_string()),
+    ]))
+}
+
+#[tokio::test]
+async fn a_walk_leaves_out_the_songs_the_person_already_has() {
+    // Intro is in another person's folder: the scan account sees it, the person does not.
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        None,
+        None,
+    );
+
+    assert!(
+        PERSON_OWNED
+            .scope(the_persons_two(&owned), owned.album("album-1"))
+            .await
+    );
+    // Intro, Started and Connect: three starts, none for the person's two. Intro starts too:
+    // the per-track check of the scan account's view is off for this walk.
+    assert_eq!(owned.harness.backend.transfers(), 3);
+}
+
+/// Two downloads at once, so the walk runs each track on its own spawned task.
+fn two_at_once() -> Arc<DownloadConcurrency> {
+    let concurrency = Arc::new(DownloadConcurrency::new(Arc::new(SettingsStore::for_tests(
+        AppSettings {
+            soulseek: octo_core::settings::SoulseekSettings {
+                parallel_downloads: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ))));
+    concurrency.prove();
+    concurrency
+}
+
+#[tokio::test]
+async fn a_parallel_walk_still_fetches_a_song_only_another_folder_has() {
+    // Intro is in another person's folder; the lanes run on tasks of their own.
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        Some(two_at_once()),
+        None,
+    );
+
+    assert!(
+        PERSON_OWNED
+            .scope(the_persons_two(&owned), owned.album("album-1"))
+            .await
+    );
+    assert_eq!(owned.harness.backend.transfers(), 3);
+}
+
+#[tokio::test]
+async fn a_parallel_walk_without_the_persons_songs_still_skips_what_the_scan_account_has() {
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        Some(two_at_once()),
+        None,
+    );
+
+    assert!(owned.album("album-1").await);
+    // Intro is skipped by the scan account's view, as it always was.
+    assert_eq!(owned.harness.backend.transfers(), 4);
+}
+
+#[tokio::test]
+async fn without_the_persons_songs_the_walk_skips_as_today() {
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![
+            flac("nd-2", "Drake", "Hold On", 200),
+            flac("nd-4", "Drake", "Too Much", 260),
+        ],
+        DownloadSource::Soulseek,
+        false,
+        None,
+        None,
+    );
+
+    assert!(owned.album("album-1").await);
+    assert_eq!(
+        owned.harness.backend.transfers(),
+        3,
+        "the scan account's view skips its two"
+    );
+    assert_eq!(
+        owned.harness.backend.prepared_for.lock().clone(),
+        vec![vec![
+            "Intro".to_string(),
+            "Started".to_string(),
+            "Connect".to_string()
+        ]],
+        "only the songs the library lacks are looked for by folder"
+    );
+}
+
+#[tokio::test]
+async fn a_walk_with_the_persons_songs_never_shares_a_walk_without_them() {
+    // Intro is in another person's folder: the scan account's walk skips it, the person needs it.
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        None,
+        None,
+    );
+    let mut held = owned.harness.backend.hold_next();
+    let (scan, theirs) = tokio::join!(owned.album("album-1"), async {
+        // The walk without them is on its first song.
+        held.reached().await;
+        let theirs = PERSON_OWNED.scope(the_persons_two(&owned), owned.album("album-1"));
+        tokio::pin!(theirs);
+        // One poll: it finds that walk running and waits on it.
+        assert!(futures::poll!(theirs.as_mut()).is_pending());
+        held.go();
+        theirs.await
+    });
+
+    assert!(scan && theirs);
+    // Four for the walk without them. The walk with them leaves out their two, skips Started and
+    // Connect as already downloaded, and fetches Intro: two walks, not one.
+    assert_eq!(owned.harness.backend.transfers(), 5);
+}
+
+/// An album with two songs of one title, the second one later on the album.
+const SKITS: [(&str, &str, i32); 3] = [("t1", "Skit", 60), ("t2", "Hold On", 200), ("t3", "Skit", 75)];
+
+#[tokio::test]
+async fn a_walk_fetches_the_second_of_two_songs_named_alike_when_the_person_has_the_first() {
+    let owned = build_owned_with(&SKITS, Vec::new(), DownloadSource::Soulseek, false, None, None);
+    let catalog = Album {
+        title: "NWTS".into(),
+        artist: "Drake".into(),
+        songs: SKITS
+            .iter()
+            .map(|(track, title, seconds)| Song {
+                external_id: Some(owned.ids[*track].clone()),
+                title: title.to_string(),
+                artist: "Drake".into(),
+                duration: Some(*seconds),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let listed = vec![serde_json::json!({"id": "nd-1", "title": "Skit", "suffix": "flac", "bitRate": 900})];
+    let crate::services::library::heart_ownership::PersonAlbum::Partly(theirs) =
+        crate::services::manage::wanted_hearts::person_album(catalog, &listed, None)
+    else {
+        panic!("the person has one of the three songs");
+    };
+
+    assert!(
+        PERSON_OWNED
+            .scope(Arc::clone(&theirs), owned.album("album-1"))
+            .await
+    );
+    assert_eq!(
+        owned.harness.backend.transfers(),
+        2,
+        "Hold On and the second Skit"
+    );
+    assert_eq!(
+        *theirs,
+        HashMap::from([(owned.ids["t1"].clone(), "nd-1".to_string())]),
+        "the person's Skit is the first one"
+    );
 }

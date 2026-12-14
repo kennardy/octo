@@ -13,7 +13,8 @@ use chrono::Utc;
 use octo_core::common::dotnet::ordinal_ignore_case_key;
 use octo_core::metadata::{GenreNormalizer, GenreTagAction};
 use octo_core::settings::{GenreSettings, SettingsStore};
-use octo_media::tags::{TagError, TagFile};
+use octo_media::tags::TagError;
+use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -24,9 +25,16 @@ use super::genre_backfill_journal::{GenreBackfillJournal, GenreJournalEntry};
 use super::genre_backfill_state::{
     GenreBackfillChange, GenreBackfillRun, GenreBackfillScope, GenreBackfillStatus, GenreBackfillStore,
 };
+use crate::services::common::MusicFolder;
+use crate::services::gate::library_read::open_tags;
+use crate::services::gate::tag_commit::{CommitError, commit_tags, words};
+use crate::services::gate::{
+    GateCancel, GateParts, GatedFsError, Locks, Park, PassSet, PlacementGate, PointOneOutcome, TargetSet,
+    Unlocked,
+};
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::library_walk;
-use crate::services::library::library_write_gate::LibraryWriteGate;
+use crate::services::library::library_write_gate::{LibraryJob, LibraryWriteGate};
 use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
 use crate::services::local::ILocalLibraryService;
 
@@ -72,15 +80,21 @@ pub struct GenreBackfillWorker {
     store: Arc<GenreBackfillStore>,
     journal: Arc<GenreBackfillJournal>,
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     /// None when there is no local library service (some tests run without one).
     library: Option<Arc<dyn ILocalLibraryService>>,
     cancel_requested: AtomicBool,
+    cancel_token: Mutex<CancellationToken>,
 
     // True from the moment a request is accepted until the worker has finished with it. The
     // store only says Running once enumeration is done, which on a large library is minutes;
     // without this a second request in that window was accepted and ran afterwards, unconfirmed.
     pending: AtomicBool,
     sender: mpsc::Sender<GenreBackfillRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<GenreBackfillRequest>>,
     /// A run that writes takes this gate whole, one library job at a time.
     write_gate: LibraryWriteGate,
@@ -93,6 +107,9 @@ enum FileOutcome {
     Changed(GenreBackfillChange),
     Skipped,
     Failed(String),
+    /// The gate refused the write (a stale pass, or a path that needs another target). Counted
+    /// as failed unless a fresh check of the root lets the one retry through.
+    GateLost(String),
 }
 
 impl GenreBackfillWorker {
@@ -108,15 +125,22 @@ impl GenreBackfillWorker {
         settings: Arc<SettingsStore>,
         library: Option<Arc<dyn ILocalLibraryService>>,
     ) -> Self {
+        let music_folder = MusicFolder::new(&settings);
         // Capacity 1, and a request past it is dropped (`DropWrite`): `pending` keeps a second
         // one from ever being written while one waits.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
             journal,
             settings,
+            music_folder,
             library,
             cancel_requested: AtomicBool::new(false),
+            cancel_token: Mutex::new(CancellationToken::new()),
             pending: AtomicBool::new(false),
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
@@ -133,6 +157,12 @@ impl GenreBackfillWorker {
     /// The gate shared with the other jobs that write the music folder.
     pub fn with_write_gate(mut self, gate: LibraryWriteGate) -> Self {
         self.write_gate = gate;
+        self
+    }
+
+    /// Uses `music_folder` as Octo's shared music root.
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
         self
     }
 
@@ -234,6 +264,110 @@ impl GenreBackfillWorker {
 
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
+        self.cancel_token.lock().cancel();
+    }
+
+    fn gate_parts(&self) -> (GateParts, bool) {
+        if let Some(parts) = self.write_gate.gate_parts() {
+            return (parts, true);
+        }
+        let locks = Locks::with_write_lock(self.write_gate.gated_lock());
+        let parts = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            self.music_folder.clone(),
+            locks,
+            CancellationToken::new(),
+        );
+        (parts, false)
+    }
+
+    fn job_cancel(&self, stopping: &CancellationToken) -> GateCancel {
+        let run_cancel = self.cancel_token.lock().clone();
+        GateCancel::none()
+            .with_run(stopping.clone())
+            .with_wait_stop(run_cancel)
+    }
+
+    /// Takes `Target::MusicRoot` passes holding no write lock, before `begin_job`. The run's
+    /// saves use them, so no save asks for a share of the lock its own job holds. A wired gate
+    /// parks while the root is closed; an unwired one answers no passes then, and the run's
+    /// writes are refused. `Err` when cancelled or shutting down while waiting.
+    async fn job_passes(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        wired: bool,
+        cancel: &GateCancel,
+    ) -> Result<Option<PassSet>, ()> {
+        match gate.point_one(unlocked, TargetSet::music_root(), cancel).await {
+            PointOneOutcome::Pass(pass) => Ok(Some(pass.into_passes())),
+            PointOneOutcome::Closed(_) if !wired => Ok(None),
+            PointOneOutcome::Closed(wait) => {
+                self.store.update(|run| run.reason = Some(wait.line.clone()));
+                let park = Park::new(wait.target, wait.ticket);
+                let aborted = gate.wait_park(unlocked, &park, cancel).await.is_err();
+                drop(park);
+                if aborted {
+                    return Err(());
+                }
+                gate.await_free(unlocked, TargetSet::music_root(), cancel)
+                    .await
+                    .map(Some)
+                    .map_err(|_| ())
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(()),
+        }
+    }
+
+    /// Checks `Target::MusicRoot` holding no write lock after a file write error, and keeps the
+    /// fresh passes the check hands back in `passes` for the saves that follow.
+    ///
+    /// Returns `Some(true)` to retry once after recovery, or after a write the gate refused
+    /// (`gate_lost`) when the root passes again; `Some(false)` when the mount is healthy and the
+    /// error was the file's own (hand it to today's handling without looping); `None` when
+    /// stopped or cancelled.
+    async fn check_after_write_error(
+        &self,
+        job: &mut LibraryJob<'_>,
+        gate: &Arc<PlacementGate>,
+        passes: &mut Option<PassSet>,
+        gate_lost: bool,
+        cancel: &GateCancel,
+    ) -> Option<bool> {
+        let mut paused = job.pause_for_check();
+        match gate
+            .point_one(paused.unlocked(), TargetSet::music_root(), cancel)
+            .await
+        {
+            PointOneOutcome::Pass(pass) => {
+                let fresh = pass.into_passes();
+                paused.resume().await;
+                *passes = Some(fresh);
+                Some(gate_lost)
+            }
+            PointOneOutcome::Closed(wait) => {
+                self.store.update(|run| run.reason = Some(wait.line.clone()));
+                let park = Park::new(wait.target, wait.ticket);
+                let aborted = gate.wait_park(paused.unlocked(), &park, cancel).await.is_err();
+                drop(park);
+                if aborted {
+                    return None;
+                }
+                match gate
+                    .await_free(paused.unlocked(), TargetSet::music_root(), cancel)
+                    .await
+                {
+                    Ok(fresh) => {
+                        paused.resume().await;
+                        *passes = Some(fresh);
+                        self.store.update(|run| run.reason = None);
+                        Some(true)
+                    }
+                    Err(_) => None,
+                }
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => None,
+        }
     }
 
     /// The worker's loop: one request at a time until `stopping`. The journal is compacted
@@ -242,6 +376,10 @@ impl GenreBackfillWorker {
         let mut queue = self.receiver.lock().await;
         self.compact_journal().await;
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let request = tokio::select! {
                 request = queue.recv() => request,
                 () = stopping.cancelled() => break,
@@ -249,38 +387,82 @@ impl GenreBackfillWorker {
             let Some(request) = request else {
                 break;
             };
+            self.cancel_requested.store(false, Ordering::SeqCst);
+            *self.cancel_token.lock() = CancellationToken::new();
             let applies = !request.undo && !request.dry_run;
-            let job = if request.undo || !request.dry_run {
-                match self.write_gate.begin_job(Self::JOB_NAME).await {
-                    Ok(job) => Some(job),
-                    Err(holder) => {
-                        let busy = LibraryWriteGate::busy_message(&holder);
-                        warn!("Genre backfill did not start: {busy}");
-                        self.store.update(|run| run.reason = Some(busy));
-                        self.pending.store(false, Ordering::SeqCst);
-                        continue;
+            let writes = request.undo || !request.dry_run;
+            let (gate_parts, wired) = self.gate_parts();
+            let cancel = self.job_cancel(&stopping);
+            let gate_for_root = Arc::clone(&gate_parts.gate);
+            let gate_for_body = &gate_parts.gate;
+            let this = &*self;
+            let stopping_ref = &stopping;
+            let cancel_ref = &cancel;
+            let ran = gate_for_root
+                .run_root(|mut unlocked| async move {
+                    if let Some(library) = &this.library {
+                        library.await_loaded(&mut unlocked).await;
                     }
-                }
-            } else {
-                None
-            };
-            // Per-item catch is mandatory: one unhandled error here would take the worker
-            // down.
-            let result = if request.undo {
-                self.run_undo(&stopping).await
-            } else {
-                self.run_request(request, &stopping).await
-            };
-            if let Err(failure) = result {
-                error!("Genre backfill failed: {failure:#}");
-                self.store.update(|run| {
-                    run.status = GenreBackfillStatus::Failed;
-                    run.reason = Some(failure.to_string());
-                    run.finished_utc = Some(Utc::now());
-                });
-            }
-            drop(job);
-            if applies {
+                    let found = if writes {
+                        this.job_passes(&mut unlocked, gate_for_body, wired, cancel_ref)
+                            .await
+                    } else {
+                        Ok(None)
+                    };
+                    let Ok(mut passes) = found else {
+                        this.store.update(|run| {
+                            run.status = if stopping_ref.is_cancelled() {
+                                GenreBackfillStatus::Interrupted
+                            } else {
+                                GenreBackfillStatus::Cancelled
+                            };
+                            run.finished_utc = Some(Utc::now());
+                        });
+                        return false;
+                    };
+                    let mut job = if writes {
+                        match this.write_gate.begin_job(&mut unlocked, Self::JOB_NAME).await {
+                            Ok(job) => Some(job),
+                            Err(holder) => {
+                                let busy = LibraryWriteGate::busy_message(&holder);
+                                warn!("Genre backfill did not start: {busy}");
+                                this.store.update(|run| run.reason = Some(busy));
+                                return false;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let wired_gate = wired.then_some(gate_for_body);
+                    // Per-item catch is mandatory: one unhandled error here would take the worker
+                    // down.
+                    let result = if request.undo {
+                        this.run_undo(stopping_ref, job.as_mut(), wired_gate, &mut passes, cancel_ref)
+                            .await
+                    } else {
+                        this.run_request(
+                            request,
+                            stopping_ref,
+                            job.as_mut(),
+                            wired_gate,
+                            &mut passes,
+                            cancel_ref,
+                        )
+                        .await
+                    };
+                    if let Err(failure) = result {
+                        error!("Genre backfill failed: {failure:#}");
+                        this.store.update(|run| {
+                            run.status = GenreBackfillStatus::Failed;
+                            run.reason = Some(failure.to_string());
+                            run.finished_utc = Some(Utc::now());
+                        });
+                    }
+                    drop(job);
+                    true
+                })
+                .await;
+            if ran && applies {
                 self.compact_journal().await;
             }
             self.pending.store(false, Ordering::SeqCst);
@@ -301,6 +483,10 @@ impl GenreBackfillWorker {
         &self,
         request: GenreBackfillRequest,
         stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        wired_gate: Option<&Arc<PlacementGate>>,
+        passes: &mut Option<PassSet>,
+        cancel: &GateCancel,
     ) -> anyhow::Result<()> {
         self.cancel_requested.store(false, Ordering::SeqCst);
 
@@ -374,7 +560,8 @@ impl GenreBackfillWorker {
                 return Ok(());
             }
 
-            let outcome = {
+            let mut retried_gate = false;
+            let outcome = loop {
                 let (path, settings, journal, run_id) = (
                     path.clone(),
                     settings.clone(),
@@ -382,13 +569,50 @@ impl GenreBackfillWorker {
                     run_id.clone(),
                 );
                 let noted = self.edit_written.get().cloned();
-                tokio::task::spawn_blocking(move || {
-                    process_file(&path, &settings, dry_run, &run_id, &journal, noted.as_deref())
+                let child = passes.as_ref().map(PassSet::for_child);
+                let attempt = tokio::task::spawn_blocking(move || {
+                    process_file(
+                        child.as_ref(),
+                        &path,
+                        &settings,
+                        dry_run,
+                        &run_id,
+                        &journal,
+                        noted.as_deref(),
+                    )
                 })
                 .await
-                .unwrap_or_else(|panic| FileOutcome::Failed(panic.to_string()))
+                .unwrap_or_else(|panic| FileOutcome::Failed(panic.to_string()));
+                let gate_lost = matches!(attempt, FileOutcome::GateLost(_)) && !retried_gate;
+                if !dry_run
+                    && matches!(attempt, FileOutcome::Failed(_) | FileOutcome::GateLost(_))
+                    && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
+                {
+                    match self
+                        .check_after_write_error(job_ref, gate, passes, gate_lost, cancel)
+                        .await
+                    {
+                        Some(true) => {
+                            retried_gate |= gate_lost;
+                            continue;
+                        }
+                        Some(false) => break attempt,
+                        None => {
+                            self.store.update(|run| {
+                                run.status = if stopping.is_cancelled() {
+                                    GenreBackfillStatus::Interrupted
+                                } else {
+                                    GenreBackfillStatus::Cancelled
+                                };
+                                run.finished_utc = Some(Utc::now());
+                            });
+                            return Ok(());
+                        }
+                    }
+                }
+                break attempt;
             };
-            let failed = matches!(outcome, FileOutcome::Failed(_));
+            let failed = matches!(outcome, FileOutcome::Failed(_) | FileOutcome::GateLost(_));
 
             self.store.update(|run| {
                 run.cursor = count(index) + 1;
@@ -405,7 +629,7 @@ impl GenreBackfillWorker {
                         }
                     }
                     FileOutcome::Skipped => run.skipped += 1,
-                    FileOutcome::Failed(error) => {
+                    FileOutcome::Failed(error) | FileOutcome::GateLost(error) => {
                         run.failed += 1;
                         run.errors.push(format!("{path}: {error}"));
                     }
@@ -468,12 +692,20 @@ impl GenreBackfillWorker {
     }
 
     /// Undo: puts every journaled file's genre frame back.
-    async fn run_undo(&self, stopping: &CancellationToken) -> anyhow::Result<()> {
+    async fn run_undo(
+        &self,
+        stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        wired_gate: Option<&Arc<PlacementGate>>,
+        passes: &mut Option<PassSet>,
+        cancel: &GateCancel,
+    ) -> anyhow::Result<()> {
         self.cancel_requested.store(false, Ordering::SeqCst);
 
         let entries = self.journal.read_all();
+        let run_id = new_run_id();
         self.store.replace(GenreBackfillRun {
-            run_id: new_run_id(),
+            run_id: run_id.clone(),
             status: GenreBackfillStatus::Running,
             scope: GenreBackfillScope::WholeLibrary,
             dry_run: false,
@@ -503,19 +735,50 @@ impl GenreBackfillWorker {
                 outcomes.insert(index, None);
                 self.store.update(|run| run.skipped += 1);
             } else {
-                let (path, before) = (entry.path.clone(), entry.before.clone());
-                let written = tokio::task::spawn_blocking(move || -> Result<(), TagError> {
-                    let mut file = TagFile::open(&path)?;
-                    let time_before = time_of(Path::new(&path));
-                    file.set_genres(&before);
-                    file.save()?;
-                    // The tag library has closed the file: its time is set before anything else.
-                    Stamper::default().stamp(StampTarget::Path, Path::new(&path), time_before);
-                    Ok(())
-                })
-                .await
-                .map_err(|panic| panic.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()));
+                let mut retried_gate = false;
+                let written = loop {
+                    let (path, before, run_id) = (entry.path.clone(), entry.before.clone(), run_id.clone());
+                    let child = passes.as_ref().map(PassSet::for_child);
+                    let attempt = tokio::task::spawn_blocking(move || -> Result<(), CommitError> {
+                        let passes = child.ok_or_else(|| {
+                            CommitError::NotSafe("no music folder passes for this run".into())
+                        })?;
+                        let time_before = time_of(Path::new(&path));
+                        commit_tags(&passes, &run_id, Path::new(&path), &mut |file| {
+                            file.set_genres(&before);
+                            Ok(())
+                        })?;
+                        // The funnel has closed the file: its time is set before anything else.
+                        Stamper::default().stamp(StampTarget::Path, Path::new(&path), time_before);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap_or_else(|panic| Err(CommitError::Io(io::Error::other(panic.to_string()))));
+                    let gate_lost = is_gate_lost(&attempt) && !retried_gate;
+                    if attempt.is_err()
+                        && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
+                    {
+                        match self
+                            .check_after_write_error(job_ref, gate, passes, gate_lost, cancel)
+                            .await
+                        {
+                            Some(true) => {
+                                retried_gate |= gate_lost;
+                                continue;
+                            }
+                            Some(false) => break attempt,
+                            None => {
+                                stopped_early = true;
+                                break attempt;
+                            }
+                        }
+                    }
+                    break attempt;
+                };
+                let written = written.map_err(|error| error.to_string());
+                if stopped_early {
+                    break;
+                }
                 match written {
                     Ok(()) => {
                         restored += 1;
@@ -623,10 +886,7 @@ impl GenreBackfillWorker {
         }
 
         let extensions = self.settings.current().genre.effective_backfill_extensions();
-        let root = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
+        let root = self.music_folder.current_string();
         if !Path::new(&root).is_dir() {
             warn!("Genre backfill found no music directory at {root}");
             return Ok(Vec::new());
@@ -671,7 +931,10 @@ impl GenreBackfillWorker {
 }
 
 /// One file (`ProcessFile`): what the rules would write, and the write itself unless a preview.
+/// The write goes through the tag funnel under `passes`, the run's music-root passes; with none
+/// the file is not written.
 fn process_file(
+    passes: Option<&PassSet>,
     path: &str,
     settings: &GenreSettings,
     dry_run: bool,
@@ -679,11 +942,10 @@ fn process_file(
     journal: &GenreBackfillJournal,
     written: Option<&EditWritten>,
 ) -> FileOutcome {
-    let mut file = match TagFile::open(path) {
-        Ok(file) => file,
+    let before = match open_tags(path) {
+        Ok(file) => file.genres(),
         Err(failure) => return failure_outcome(path, failure),
     };
-    let before = file.genres();
 
     // No resolved genre and no fallback: a backfill is local-only by design, so a run over two
     // thousand files makes no network calls at all.
@@ -716,6 +978,9 @@ fn process_file(
     if dry_run {
         return FileOutcome::Changed(change);
     }
+    let Some(passes) = passes else {
+        return FileOutcome::Failed(words::NOT_SAFE.to_string());
+    };
 
     // Journal BEFORE the write. A crash between the two costs an undo entry for a file that
     // was not changed, which is harmless; the other order loses the only record of a file that
@@ -728,20 +993,54 @@ fn process_file(
         run_id,
     ));
 
-    file.set_genres(&after);
     let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
     let time_before = time_of(Path::new(path));
-    match file.save() {
-        Ok(()) => {
-            // The tag library has closed the file: its time is set before anything else.
+    let committed = commit_tags(passes, run_id, Path::new(path), &mut |file| {
+        file.set_genres(&after);
+        Ok(())
+    });
+    match committed {
+        Ok(_) => {
+            // The funnel has closed the file: its time is set before anything else.
             let stamped = Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before);
             if let (Some(written), Some(stamp)) = (written, stamped.stamp()) {
                 written.note_path(stamp, size_before);
             }
             FileOutcome::Changed(change)
         }
-        Err(failure) => failure_outcome(path, failure),
+        Err(failure) => commit_outcome(path, failure),
     }
+}
+
+/// How a commit that did not land ends: the tag layer's own errors as `failure_outcome` says, a
+/// format the funnel does not write is skipped, a write the gate refused is `GateLost`, and
+/// anything else (a file being played, no space, an outside link) counts as failed.
+fn commit_outcome(path: &str, failure: CommitError) -> FileOutcome {
+    match failure {
+        CommitError::Tags(tags) => failure_outcome(path, tags),
+        CommitError::Unsupported => {
+            debug!("Genre backfill skipped {path}: {}", words::UNSUPPORTED);
+            FileOutcome::Skipped
+        }
+        CommitError::Gate(GatedFsError::Stale(_) | GatedFsError::NeedsGate(_)) => {
+            FileOutcome::GateLost(failure.to_string())
+        }
+        other => {
+            warn!("Genre backfill could not write {path}: {other}");
+            FileOutcome::Failed(other.to_string())
+        }
+    }
+}
+
+/// A write the gate refused because its pass went stale or the path needs another target: a
+/// fresh check of the music root may let the same write through.
+fn is_gate_lost(attempt: &Result<(), CommitError>) -> bool {
+    matches!(
+        attempt,
+        Err(CommitError::Gate(
+            GatedFsError::Stale(_) | GatedFsError::NeedsGate(_)
+        ))
+    )
 }
 
 /// How a failed read or save ends: a file the tag reader could not make sense of is skipped, an

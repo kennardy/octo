@@ -404,6 +404,7 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
             rejected,
             settings,
             reviews,
+            _preview_dir: None,
             _server: server,
         },
         rig,
@@ -591,7 +592,7 @@ fn credited_mp3(path: &std::path::Path, artists: &[&str], album_artists: &[&str]
             .map(|name| name.to_string())
             .collect::<Vec<_>>(),
     );
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// A romanized request, "Yuki Chiba - Odoritakunaru", AcoustID naming "千葉雄喜 - 踊りたくなる" at
@@ -2434,6 +2435,7 @@ async fn a_heart_behind_an_import_on_a_backed_off_bulk_gap_starts_at_once_and_th
                 None,
                 &AcquisitionTarget::Shared,
                 AcquisitionOrigin::Import,
+                None,
             )
             .await
     });

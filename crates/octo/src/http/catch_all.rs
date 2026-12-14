@@ -17,6 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use octo_core::settings::ServerMode;
 use octo_subsonic::subsonic_request_parser::unescape_data_string;
 
 use super::error::problem;
@@ -28,24 +29,38 @@ use crate::services::subsonic::{
 };
 use octo_subsonic::SubsonicResponseBuilder;
 
-/// The largest request body read for a relay: 30 MB.
+/// The largest request body read for a relay outside `/rest` (Navidrome's own web app and native
+/// API): 30 MB. A `/rest` body is held to `rest_body::REST_BODY_LIMIT`.
 const MAX_REQUEST_BODY: usize = 30_000_000;
 
 pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response {
     let endpoint = endpoint_of(req.uri().path());
     // The bare address binds no endpoint at all, and Amperfy checks the server address before
-    // signing in (#80). Navidrome answers it with its web app, so Octo does too; relative, so a
-    // reverse proxy's path prefix is kept. Other methods go on with an empty endpoint.
+    // signing in (#80). In Octo mode it sends to Octo's own web player (`player/`); in Navidrome
+    // mode it keeps sending to Navidrome's web app (`app/`). Relative, so a reverse proxy's path
+    // prefix is preserved. Other methods go on with an empty endpoint.
     if endpoint.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
-        return redirect_to_app();
+        return match state.settings.startup_mode().mode() {
+            ServerMode::Octo => redirect_relative("player/"),
+            ServerMode::Navidrome => redirect_relative("app/"),
+        };
     }
     if is_octo_owned(&endpoint) {
         return problem(StatusCode::NOT_FOUND);
     }
 
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = if endpoint.to_ascii_lowercase().starts_with("rest/") {
+        let limit = crate::http::rest_body::REST_BODY_LIMIT;
+        match crate::http::rest_body::read_rest_body(&state, &parts, body, limit).await {
+            Ok(body) => body,
+            Err(refused) => return refused,
+        }
+    } else {
+        match crate::http::body_budget::read(body, MAX_REQUEST_BODY).await {
+            Ok(body) => body,
+            Err(unread) => return unread.into_response(),
+        }
     };
     let incoming = Arc::new(IncomingRequest::from_parts(&parts, body));
     let parameters = incoming.parameters();
@@ -89,6 +104,10 @@ pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response 
                 )
                 .into_response(),
         };
+    }
+
+    if let Some(native) = relay.relay_native(&endpoint, &parameters).await {
+        return native;
     }
 
     // Faithful relay: forward the caller's method + body + status so native Navidrome
@@ -187,12 +206,12 @@ fn is_streamed(endpoint: &str) -> bool {
     name == "rest/download" || name == "rest/stream" || name == "rest/gettranscodestream"
 }
 
-/// A 302 with an empty body, to Navidrome's web app beside this address.
-fn redirect_to_app() -> Response {
+/// A 302 with an empty body to a relative web app path beside this address (`app/` or `player/`).
+fn redirect_relative(location: &'static str) -> Response {
     let mut res = Response::new(Body::empty());
     *res.status_mut() = StatusCode::FOUND;
     res.headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static("app/"));
+        .insert(header::LOCATION, HeaderValue::from_static(location));
     res
 }
 
@@ -219,7 +238,7 @@ fn find_encoded_slash(text: &str) -> Option<usize> {
 /// Paths Octo answers itself and never relays.
 pub fn is_octo_owned(endpoint: &str) -> bool {
     let lower = octo_core::common::dotnet::to_lower_invariant(endpoint);
-    lower.starts_with("admin")
+    if lower.starts_with("admin")
         || lower.starts_with("api/admin")
         || lower.starts_with("assets/")
         || lower == "favicon.ico"
@@ -227,6 +246,28 @@ pub fn is_octo_owned(endpoint: &str) -> bool {
         || lower.starts_with("family/")
         || lower == "api/family"
         || lower.starts_with("api/family/")
+        || lower == "player"
+        || lower.starts_with("player/")
+        || lower == "dashboard"
+        || lower.starts_with("dashboard/")
+    {
+        return true;
+    }
+    let mut segments = lower.split('/').filter(|segment| !segment.is_empty());
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let second = segments.next();
+    match (first, second) {
+        (first, _) if first.starts_with("admin") => true,
+        ("api", Some(second)) if second.starts_with("admin") => true,
+        ("api", Some("family")) => true,
+        ("dashboard" | "family" | "player", _) => true,
+        ("assets", Some(_)) => true,
+        ("assets", None) => lower.contains('/'),
+        ("favicon.ico", None) => true,
+        _ => false,
+    }
 }
 
 /// The answer to a faithful relay: the upstream status, the allowlisted headers (the last value

@@ -7,10 +7,12 @@
 //! member's device is seen for the first time (Navidrome makes a player on a device's first
 //! request, so the check waits a little for it).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
+use parking_lot::Mutex;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -18,6 +20,7 @@ use tracing::{info, warn};
 use super::device_registry::DeviceRegistry;
 use super::family_store::{FamilyStore, Member};
 use super::navidrome_admin::NavidromeAdmin;
+use crate::services::accounts::{AccountService, UpdateUserInput};
 
 /// How often every member's players are checked.
 const EVERY: Duration = Duration::from_secs(30 * 60);
@@ -40,6 +43,11 @@ pub struct PlayerCaps {
     settings: Arc<SettingsStore>,
     store: Arc<FamilyStore>,
     admin: Arc<NavidromeAdmin>,
+    accounts: Option<Arc<AccountService>>,
+    /// Tracks bitrate caps written by Family in Octo mode (`user_id -> kbps`) so raising or
+    /// removing a Family cap restores the member's bitrate without overwriting stricter manual
+    /// admin caps.
+    applied_octo_caps: Mutex<HashMap<String, i32>>,
     devices: Arc<DeviceRegistry>,
     timing: (Duration, Duration),
 }
@@ -55,9 +63,17 @@ impl PlayerCaps {
             settings,
             store,
             admin,
+            accounts: None,
+            applied_octo_caps: Mutex::new(HashMap::new()),
             devices,
             timing: (EVERY, AFTER_NEW_DEVICE),
         }
+    }
+
+    /// Attaches Octo's own account store so Octo mode enforces stream caps directly in `accounts.db`.
+    pub fn with_accounts(mut self, accounts: Arc<AccountService>) -> Self {
+        self.accounts = Some(accounts);
+        self
     }
 
     /// The same checks on other timings (tests).
@@ -66,14 +82,94 @@ impl PlayerCaps {
         self
     }
 
-    /// Lowers one member's players to their limit. Answers how many were lowered.
+    /// Reconciles one member's stream cap (lowering in Navidrome mode, and both lowering and
+    /// raising/clearing Family-managed caps in Octo mode). Answers how many were updated.
     pub async fn sync_member(&self, member: &Member) -> usize {
-        let Some(cap) = player_cap(member) else {
-            return 0;
-        };
         if member.navidrome_user_id.trim().is_empty() {
             return 0;
         }
+        let desired_cap = player_cap(member);
+        if self.settings.startup_mode().mode() == ServerMode::Octo {
+            let Some(accounts) = &self.accounts else {
+                return 0;
+            };
+            let Ok(Some(user)) = accounts.get_user_by_id(&member.navidrome_user_id).await else {
+                return 0;
+            };
+            let current = user.roles.max_bit_rate;
+            let prev_family = self
+                .applied_octo_caps
+                .lock()
+                .get(&member.navidrome_user_id)
+                .copied();
+
+            let next_bitrate: Option<i32> = match desired_cap {
+                Some(cap) => {
+                    let cap_i32 = i32::try_from(cap).unwrap_or(i32::MAX);
+                    if must_lower(i64::from(current), cap)
+                        || (prev_family == Some(current) && current != cap_i32)
+                    {
+                        Some(cap_i32)
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    // Family cap was removed: lift it back to unlimited only if Family set it.
+                    if prev_family == Some(current) && current > 0 {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let Some(target) = next_bitrate else {
+                if desired_cap.is_none() {
+                    self.applied_octo_caps.lock().remove(&member.navidrome_user_id);
+                }
+                return 0;
+            };
+
+            let mut roles = user.roles.clone();
+            roles.max_bit_rate = target;
+            return match accounts
+                .update_user_by_id(
+                    &member.navidrome_user_id,
+                    UpdateUserInput {
+                        roles: Some(roles),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    if target > 0 {
+                        self.applied_octo_caps
+                            .lock()
+                            .insert(member.navidrome_user_id.clone(), target);
+                        info!(
+                            "FAMILY set {}'s Octo account stream cap to {target} kbps",
+                            member.username
+                        );
+                    } else {
+                        self.applied_octo_caps.lock().remove(&member.navidrome_user_id);
+                        info!("FAMILY cleared {}'s Octo account stream cap", member.username);
+                    }
+                    1
+                }
+                Err(e) => {
+                    warn!(
+                        "FAMILY could not update {}'s Octo account cap: {e}",
+                        member.username
+                    );
+                    0
+                }
+            };
+        }
+        let Some(cap) = desired_cap else {
+            return 0;
+        };
         let players = match self.admin.list_players(&member.navidrome_user_id).await {
             Ok(players) => players,
             Err(e) => {
@@ -126,34 +222,40 @@ impl PlayerCaps {
         let mut ticker = tokio::time::interval(every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
-                () = token.cancelled() => return Ok(()),
-                _ = ticker.tick() => {
-                    self.sync_all().await;
-                }
-                event = events.recv() => match event {
-                    Ok(device) if device.managed => {
-                        let caps = Arc::clone(&self);
-                        let token = token.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                () = token.cancelled() => {}
-                                () = tokio::time::sleep(after_new_device) => {
-                                    if caps.settings.current().family.enabled
-                                        && let Some(member) = caps.store.member(&device.username)
-                                    {
-                                        caps.sync_member(&member).await;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "an event feed to the apps; a request's own wait is its Completion"
+            )]
+            {
+                tokio::select! {
+                    () = token.cancelled() => return Ok(()),
+                    _ = ticker.tick() => {
                         self.sync_all().await;
                     }
-                    Err(RecvError::Closed) => return Ok(()),
-                },
+                    event = events.recv() => match event {
+                        Ok(device) if device.managed => {
+                            let caps = Arc::clone(&self);
+                            let token = token.clone();
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    () = token.cancelled() => {}
+                                    () = tokio::time::sleep(after_new_device) => {
+                                        if caps.settings.current().family.enabled
+                                            && let Some(member) = caps.store.member(&device.username)
+                                        {
+                                            caps.sync_member(&member).await;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(RecvError::Lagged(_)) => {
+                            self.sync_all().await;
+                        }
+                        Err(RecvError::Closed) => return Ok(()),
+                    },
+                }
             }
         }
     }

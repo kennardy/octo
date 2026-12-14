@@ -2,6 +2,12 @@
 //! library ids, a library service that records scans and mappings, stars that are only
 //! remembered, and the pool over all of it.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +37,7 @@ use super::request_service::{
     RequestService,
 };
 use super::{LibraryWriteGate, PersonalLibrary};
+use crate::services::common::MusicFolder;
 use crate::services::local::i_local_library_service::{ParsedExternalId, ParsedSongId};
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::subsonic::NavidromeIdentityService;
@@ -42,6 +49,7 @@ use octo_core::family::abilities::RequestQuality;
 pub(crate) struct RecordingLibrary {
     /// `provider:id` to the path Octo downloaded it to.
     pub mappings: Mutex<HashMap<String, String>>,
+    pub records: Mutex<Vec<LocalSongMapping>>,
     pub targeted: Mutex<Vec<i64>>,
     pub full_scans: AtomicUsize,
     pub forgotten: Mutex<Vec<String>>,
@@ -88,6 +96,15 @@ impl ILocalLibraryService for RecordingLibrary {
         if let (Some(provider), Some(id)) = (&song.external_provider, &song.external_id) {
             self.map(provider, id, local_path);
         }
+        self.records.lock().push(LocalSongMapping {
+            external_provider: song.external_provider.clone().unwrap_or_default(),
+            external_id: song.external_id.clone().unwrap_or_default(),
+            local_path: local_path.to_string(),
+            artist: song.artist.clone(),
+            title: song.title.clone(),
+            album: song.album.clone(),
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -107,7 +124,7 @@ impl ILocalLibraryService for RecordingLibrary {
     }
 
     async fn get_mappings(&self) -> Vec<LocalSongMapping> {
-        Vec::new()
+        self.records.lock().clone()
     }
 
     async fn find_mapping_by_tags(
@@ -122,11 +139,32 @@ impl ILocalLibraryService for RecordingLibrary {
     async fn forget_mapping(&self, local_path: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
         self.forgotten.lock().push(local_path.to_string());
         self.mappings.lock().retain(|_, path| path != local_path);
-        Ok(Vec::new())
+        let mut records = self.records.lock();
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(records.len());
+        for mapping in records.drain(..) {
+            if mapping.local_path == local_path {
+                removed.push(mapping);
+            } else {
+                kept.push(mapping);
+            }
+        }
+        *records = kept;
+        Ok(removed)
     }
 
-    async fn restore_mappings(&self, _: &[LocalSongMapping], local_path: &str) -> anyhow::Result<()> {
+    async fn restore_mappings(&self, mappings: &[LocalSongMapping], local_path: &str) -> anyhow::Result<()> {
         self.restored.lock().push(local_path.to_string());
+        let mut records = self.records.lock();
+        for mapping in mappings {
+            if !mapping.external_provider.is_empty() && !mapping.external_id.is_empty() {
+                self.map(&mapping.external_provider, &mapping.external_id, local_path);
+            }
+            records.push(LocalSongMapping {
+                local_path: local_path.to_string(),
+                ..mapping.clone()
+            });
+        }
         Ok(())
     }
 
@@ -225,7 +263,17 @@ impl World {
         Self::with_family(navidrome, true)
     }
 
+    /// A world whose pool waits `max_wait` for Navidrome to show a member's link before it puts a
+    /// real file in the link's place.
+    pub fn waiting(max_wait: Duration) -> World {
+        Self::build(None, true, max_wait)
+    }
+
     pub fn with_family(navidrome: Option<&str>, family_on: bool) -> World {
+        Self::build(navidrome, family_on, Duration::from_millis(600))
+    }
+
+    fn build(navidrome: Option<&str>, family_on: bool, max_wait: Duration) -> World {
         let dir = tempfile::tempdir().expect("a temp dir");
         let members = dir.path().join("members");
         let music = dir.path().join("music");
@@ -246,12 +294,12 @@ impl World {
         let settings = Arc::new(SettingsStore::for_tests(app));
         settings.set_raw("Library:DownloadPath", Some(&music.to_string_lossy()));
         let http = crate::services::http_client_factory::default_client();
-        let index = Arc::new(LibraryIndex::new(
-            NavidromeIdentityService::new(settings.clone(), http.clone()),
-            http,
-            settings.clone(),
-            Arc::new(Notify::new()),
-        ));
+        let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
+        let music_folder = MusicFolder::with_identity(&settings, identity.clone());
+        let index = Arc::new(
+            LibraryIndex::new(identity, http, settings.clone(), Arc::new(Notify::new()))
+                .with_music_folder(music_folder.clone()),
+        );
         let family = Arc::new(FamilyStore::in_memory());
         family.set_owner("winters");
         family.upsert_member(member("alex", Preset::Member, 3));
@@ -259,7 +307,7 @@ impl World {
         let library = Arc::new(RecordingLibrary::default());
         let stars = Arc::new(RecordingStars::default());
         let playlists = Arc::new(FamilyPlaylistStore::in_memory());
-        let shared = music.to_string_lossy().into_owned();
+        let shared = music_folder.clone();
         let pool = FamilyPool::with_timing(
             PoolParts {
                 settings: settings.clone(),
@@ -269,11 +317,11 @@ impl World {
                 library: library.clone(),
                 playlists: playlists.clone(),
                 stars: stars.clone(),
-                shared_root: Box::new(move || shared.clone()),
+                shared_root: Box::new(move || shared.current_string()),
             },
             PoolTiming {
                 poll: Duration::from_millis(20),
-                max_wait: Duration::from_millis(600),
+                max_wait,
             },
         );
         pool.mark_pool_root().expect("the pool's marker file");
@@ -372,9 +420,9 @@ pub(crate) fn song_row(id: &str, library: i64, root: &str, relative: &str, size:
     })
 }
 
-/// Waits up to two seconds for `check` to hold.
+/// Waits for `check` to hold, giving up only where it never would: after a minute.
 pub(crate) async fn eventually(mut check: impl FnMut() -> bool) -> bool {
-    for _ in 0..100 {
+    for _ in 0..3000 {
         if check() {
             return true;
         }

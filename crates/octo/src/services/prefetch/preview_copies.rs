@@ -21,11 +21,16 @@ use octo_core::soulseek::{SecondsFrom, StreamFacts};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+#[allow(
+    clippy::disallowed_types,
+    reason = "unrooted preview fill notifications and progress watch; never under a gated lock"
+)]
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 use super::store::free_bytes;
 use crate::http::static_files::{RangeOutcome, parse_range};
+use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo};
 use crate::services::you_tube::YouTubeResolver;
 use crate::services::you_tube::you_tube_resolver::{Failure, Lookup};
@@ -209,11 +214,20 @@ pub trait PreviewSource: Send + Sync {
     async fn open_heard(&self, _video_id: &str, _itag: Option<u32>) -> Result<WholePreview, Failure> {
         Err(Failure::Other)
     }
+
+    /// Whether this source accepts an already-opened whole stream (from the same shim) to avoid
+    /// opening a second HTTP stream for the same video.
+    fn accepts_seeded_stream(&self) -> bool {
+        false
+    }
 }
 
 /// The shim's stream from its first byte, which it fetches from YouTube at full speed.
 #[async_trait]
 impl PreviewSource for YouTubeResolver {
+    fn accepts_seeded_stream(&self) -> bool {
+        true
+    }
     async fn still_served(&self, video_id: &str) -> bool {
         matches!(self.facts_fresh(video_id).await, Lookup::Found(_))
     }
@@ -381,6 +395,10 @@ struct Progress {
 }
 
 struct Fill {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted preview fill progress watch, never under a gated lock"
+    )]
     progress: watch::Receiver<Progress>,
     kept_until: Option<DateTime<Utc>>,
     /// The format the imitation that started it named; None for a play's fill.
@@ -393,6 +411,10 @@ enum Begun {
     Ready,
     /// A fill runs, started now or joined, with the format it was named with.
     Filling {
+        #[allow(
+            clippy::disallowed_types,
+            reason = "unrooted preview fill progress watch, never under a gated lock"
+        )]
         progress: watch::Receiver<Progress>,
         itag: Option<u32>,
     },
@@ -431,6 +453,7 @@ pub(crate) fn gigabytes(bytes: u64) -> String {
 /// The copies, in a folder of their own.
 pub struct PreviewCopies {
     folder: PathBuf,
+    _unrooted: UnrootedGuard<'static>,
     source: Arc<dyn PreviewSource>,
     clock: Clock,
     /// No new fill starts while the disk has less free than this.
@@ -446,6 +469,10 @@ pub struct PreviewCopies {
     /// A reader of a filling copy with no new bytes for this long ends its body.
     serve_stall: StdDuration,
     /// Woken each time a fill ends, for a converted play waiting on a free fill.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted preview fill capacity notification, never under a gated lock"
+    )]
     fill_ended: Notify,
     /// Whether the last fill asked found the disk under the floor, so the log says so once
     /// when copies stop and once when they start again.
@@ -488,8 +515,16 @@ impl PreviewCopies {
         fill_stall: StdDuration,
         serve_stall: StdDuration,
     ) -> Arc<Self> {
+        let unrooted = UNROOTED.allow(&folder);
+        #[allow(
+            clippy::disallowed_types,
+            clippy::disallowed_methods,
+            reason = "unrooted preview fill capacity notification, never under a gated lock"
+        )]
+        let fill_ended = Notify::new();
         let copies = PreviewCopies {
             folder,
+            _unrooted: unrooted,
             source,
             clock,
             min_free: Box::new(min_free),
@@ -499,7 +534,7 @@ impl PreviewCopies {
             flac_builds: Mutex::new(HashMap::new()),
             fill_stall,
             serve_stall,
-            fill_ended: Notify::new(),
+            fill_ended,
             disk_low: AtomicBool::new(false),
             open_wait_ms: AtomicU64::new(millis(IMITATION_OPEN_WAIT)),
             #[cfg(test)]
@@ -513,7 +548,7 @@ impl PreviewCopies {
     /// does not list (an index that could not be read lists none) is listed again from its file;
     /// unfinished fills, and files no video id names, go.
     fn load(&self) {
-        let _ = std::fs::create_dir_all(&self.folder);
+        let _ = gated_fs::unrooted_create_dir_all(&self.folder);
         let mut index: HashMap<String, Entry> = std::fs::read(self.folder.join(INDEX))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -536,7 +571,7 @@ impl PreviewCopies {
                 let known = path.extension().is_some_and(|e| e == "flac")
                     && index.get(stem).is_some_and(|entry| entry.flac_size > 0);
                 if !known {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = gated_fs::unrooted_remove_file(&path);
                 }
             }
         }
@@ -551,7 +586,7 @@ impl PreviewCopies {
                     .unwrap_or("")
                     .to_string();
                 if kind == "part" || kind == "heard" || (kind == "preview" && !is_video_id(&stem)) {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = gated_fs::unrooted_remove_file(&path);
                 } else if kind == "preview" && !index.contains_key(&stem) {
                     let Ok(meta) = std::fs::metadata(&path) else {
                         continue;
@@ -595,8 +630,8 @@ impl PreviewCopies {
             return;
         };
         let temp = self.folder.join(format!("{INDEX}.tmp"));
-        if std::fs::write(&temp, json).is_ok() {
-            let _ = std::fs::rename(&temp, self.folder.join(INDEX));
+        if gated_fs::unrooted_write(&temp, json).is_ok() {
+            let _ = gated_fs::unrooted_rename(&temp, self.folder.join(INDEX));
         }
     }
 
@@ -664,7 +699,17 @@ impl PreviewCopies {
         expected: Option<u64>,
         kept_until: Option<DateTime<Utc>>,
     ) -> Copying {
-        match self.begin_fill(video_id, expected, kept_until, None) {
+        self.begin_with_opened(video_id, expected, kept_until, None)
+    }
+
+    fn begin_with_opened(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected: Option<u64>,
+        kept_until: Option<DateTime<Utc>>,
+        opened: Option<WholePreview>,
+    ) -> Copying {
+        match self.begin_fill_with(video_id, expected, kept_until, None, opened) {
             Begun::Ready => Copying::Ready,
             Begun::Filling { .. } => Copying::Started,
             Begun::Busy => Copying::Busy,
@@ -682,6 +727,17 @@ impl PreviewCopies {
         expected: Option<u64>,
         kept_until: Option<DateTime<Utc>>,
         itag: Option<u32>,
+    ) -> Begun {
+        self.begin_fill_with(video_id, expected, kept_until, itag, None)
+    }
+
+    fn begin_fill_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected: Option<u64>,
+        kept_until: Option<DateTime<Utc>>,
+        itag: Option<u32>,
+        opened: Option<WholePreview>,
     ) -> Begun {
         if !is_video_id(video_id) {
             return Begun::Refused;
@@ -708,6 +764,10 @@ impl PreviewCopies {
                 return Begun::Refused;
             }
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "unrooted preview fill progress watch, never under a gated lock"
+        )]
         let (tx, rx) = watch::channel(Progress::default());
         {
             let mut state = self.state.lock();
@@ -740,16 +800,23 @@ impl PreviewCopies {
         }
         let copies = Arc::clone(self);
         let id = video_id.to_string();
-        tokio::spawn(async move { copies.fill(id, expected, tx).await });
+        let seeded = opened.filter(|_| self.source.accepts_seeded_stream());
+        tokio::spawn(async move { copies.fill(id, expected, tx, seeded).await });
         Begun::Filling { progress: rx, itag }
     }
 
-    async fn fill(self: Arc<Self>, id: String, expected: Option<u64>, tx: watch::Sender<Progress>) {
+    async fn fill(
+        self: Arc<Self>,
+        id: String,
+        expected: Option<u64>,
+        tx: watch::Sender<Progress>,
+        seeded: Option<WholePreview>,
+    ) {
         let began = Instant::now();
         let part = self.part_path(&id);
-        let outcome = self.write_part(&id, expected, &part, &tx).await;
+        let outcome = self.write_part(&id, expected, &part, &tx, seeded).await;
         let outcome = match outcome {
-            Ok(done) => tokio::fs::rename(&part, self.copy_path(&id))
+            Ok(done) => gated_fs::unrooted_rename_async(&part, self.copy_path(&id))
                 .await
                 .map(|()| done)
                 .map_err(|e| (FillEnd::NoRoom, format!("the copy could not be kept: {e}"))),
@@ -785,7 +852,7 @@ impl PreviewCopies {
                 None
             }
             Err((end, why)) => {
-                let _ = tokio::fs::remove_file(&part).await;
+                let _ = gated_fs::unrooted_remove_file_async(&part).await;
                 warn!("Preview copy of {id} given up: {why}");
                 Some(end)
             }
@@ -805,18 +872,22 @@ impl PreviewCopies {
         expected: Option<u64>,
         part: &Path,
         tx: &watch::Sender<Progress>,
+        seeded: Option<WholePreview>,
     ) -> Result<(u64, String, CopyLength), (FillEnd, String)> {
         let open_wait = self.open_wait();
-        let whole = match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
-            Err(_) => {
-                return Err((
-                    FillEnd::ShimBusy,
-                    format!("the shim opened nothing within {} s", open_wait.as_secs()),
-                ));
-            }
-            Ok(Err(Failure::Busy)) => return Err((FillEnd::ShimBusy, "the shim is busy".to_string())),
-            Ok(Err(_)) => return Err((FillEnd::Gone, "the shim had no stream".to_string())),
-            Ok(Ok(whole)) => whole,
+        let whole = match seeded {
+            Some(whole) => whole,
+            None => match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
+                Err(_) => {
+                    return Err((
+                        FillEnd::ShimBusy,
+                        format!("the shim opened nothing within {} s", open_wait.as_secs()),
+                    ));
+                }
+                Ok(Err(Failure::Busy)) => return Err((FillEnd::ShimBusy, "the shim is busy".to_string())),
+                Ok(Err(_)) => return Err((FillEnd::Gone, "the shim had no stream".to_string())),
+                Ok(Ok(whole)) => whole,
+            },
         };
         if let Some(expected) = expected
             && expected != whole.total
@@ -836,7 +907,7 @@ impl PreviewCopies {
             p.total = Some(whole.total);
             p.content_type = Some(whole.content_type.clone());
         });
-        let mut file = tokio::fs::File::create(part)
+        let mut file = gated_fs::unrooted_create_file_async(part)
             .await
             .map_err(|e| (FillEnd::NoRoom, e.to_string()))?;
         let mut body = whole.body;
@@ -985,11 +1056,35 @@ impl PreviewCopies {
         self.persist();
     }
 
+    /// Removes this video's index entry synchronously and offloads disk unlink + JSON flush to a
+    /// background blocking task so `rest/stream` startup never stalls on disk I/O.
+    pub fn drop_copy_background(self: &Arc<Self>, video_id: &str) {
+        let now = self.clock.now();
+        {
+            let mut state = self.state.lock();
+            if state.held(video_id) || state.index.get(video_id).is_none_or(|entry| entry.kept(now)) {
+                return;
+            }
+            state.index.remove(video_id);
+        }
+        let copies = Arc::clone(self);
+        let video = video_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                copies.remove_files(&video);
+                copies.persist();
+            });
+        } else {
+            copies.remove_files(&video);
+            copies.persist();
+        }
+    }
+
     /// Deletes a copy's file and its FLAC stand-in.
     fn remove_files(&self, video_id: &str) {
         if is_video_id(video_id) {
-            let _ = std::fs::remove_file(self.copy_path(video_id));
-            let _ = std::fs::remove_file(self.flac_path(video_id));
+            let _ = gated_fs::unrooted_remove_file(self.copy_path(video_id));
+            let _ = gated_fs::unrooted_remove_file(self.flac_path(video_id));
         }
     }
 
@@ -1127,7 +1222,7 @@ impl PreviewCopies {
         let part = self.folder.join(format!("{id}.heard.part"));
         let written = write_whole_counted(whole, &part, self.fill_stall, on_bytes).await;
         let Some((total, fetched_type)) = written else {
-            let _ = tokio::fs::remove_file(&part).await;
+            let _ = gated_fs::unrooted_remove_file_async(&part).await;
             return HeardCopy::Busy;
         };
         let now = self.clock.now();
@@ -1138,14 +1233,14 @@ impl PreviewCopies {
                 // A copy someone holds stays as it is; the heard one waits beside it.
                 drop(state);
                 let aside = self.folder.join(format!("{id}.heard"));
-                let _ = std::fs::rename(&part, &aside);
+                let _ = gated_fs::unrooted_rename(&part, &aside);
                 return HeardCopy::Ready(aside);
             }
-            if std::fs::rename(&part, &path).is_err() {
-                let _ = std::fs::remove_file(&part);
+            if gated_fs::unrooted_rename(&part, &path).is_err() {
+                let _ = gated_fs::unrooted_remove_file(&part);
                 return HeardCopy::Busy;
             }
-            let _ = std::fs::remove_file(self.flac_path(id));
+            let _ = gated_fs::unrooted_remove_file(self.flac_path(id));
             state.index.insert(
                 id.clone(),
                 Entry {
@@ -1201,6 +1296,17 @@ impl PreviewCopies {
         video_id: &str,
         expected_total: Option<u64>,
     ) -> Option<PathBuf> {
+        self.flac_stand_in_with(video_id, expected_total, None).await
+    }
+
+    /// Like [`Self::flac_stand_in`], reusing an already-opened whole stream when the preview
+    /// source accepts seeded streams so cold stand-in builds avoid a duplicate shim open.
+    pub async fn flac_stand_in_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected_total: Option<u64>,
+        opened: Option<WholePreview>,
+    ) -> Option<PathBuf> {
         if !is_video_id(video_id) {
             return None;
         }
@@ -1212,7 +1318,7 @@ impl PreviewCopies {
         }
         if !self.is_ready(video_id) {
             if !matches!(
-                self.begin(video_id, expected_total, None),
+                self.begin_with_opened(video_id, expected_total, None, opened),
                 Copying::Ready | Copying::Started
             ) {
                 return None;
@@ -1221,14 +1327,14 @@ impl PreviewCopies {
         }
         let copy = self.copy_path_of(video_id, None, None)?;
         let flac = self.flac_path(video_id);
-        let _ = tokio::fs::create_dir_all(flac.parent()?).await;
+        let _ = gated_fs::unrooted_create_dir_all_async(flac.parent()?).await;
         let part = flac.with_extension("flac.part");
         if !to_flac(&copy, &part).await {
-            let _ = tokio::fs::remove_file(&part).await;
+            let _ = gated_fs::unrooted_remove_file_async(&part).await;
             return None;
         }
-        if tokio::fs::rename(&part, &flac).await.is_err() {
-            let _ = tokio::fs::remove_file(&part).await;
+        if gated_fs::unrooted_rename_async(&part, &flac).await.is_err() {
+            let _ = gated_fs::unrooted_remove_file_async(&part).await;
             return None;
         }
         let size = std::fs::metadata(&flac).map(|m| m.len()).unwrap_or(0);
@@ -1245,7 +1351,7 @@ impl PreviewCopies {
         };
         if !kept {
             // The copy went while its stand-in was built: the stand-in goes with it.
-            let _ = tokio::fs::remove_file(&flac).await;
+            let _ = gated_fs::unrooted_remove_file_async(&flac).await;
             return None;
         }
         self.save().await;
@@ -1330,6 +1436,19 @@ impl PreviewCopies {
         expected_total: Option<u64>,
         deadline: Instant,
     ) -> Option<CopyFeed> {
+        self.feed_copy_with(video_id, expected_total, deadline, None)
+            .await
+    }
+
+    /// Like [`Self::feed_copy`], reusing an already-opened whole stream when starting a new fill
+    /// so cold conversions avoid opening a second HTTP stream to the shim.
+    pub async fn feed_copy_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected_total: Option<u64>,
+        deadline: Instant,
+        mut opened: Option<WholePreview>,
+    ) -> Option<CopyFeed> {
         if !is_video_id(video_id) {
             return None;
         }
@@ -1362,7 +1481,12 @@ impl PreviewCopies {
                         hold: None,
                     });
                 }
-                match tokio::time::timeout_at(deadline, progress.changed()).await {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "unrooted preview fill progress watch, never under a gated lock"
+                )]
+                let changed = tokio::time::timeout_at(deadline, progress.changed()).await;
+                match changed {
                     Err(_) => return None,
                     // Changed, or the fill is over: look again.
                     Ok(_) => continue,
@@ -1371,10 +1495,14 @@ impl PreviewCopies {
             if followed {
                 return None;
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unrooted preview fill capacity notification, never under a gated lock"
+            )]
             let freed = self.fill_ended.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            match self.begin(video_id, expected_total, None) {
+            match self.begin_with_opened(video_id, expected_total, None, opened.take()) {
                 Copying::Refused => return None,
                 Copying::Ready => {
                     if ready_seen {
@@ -1436,6 +1564,10 @@ impl PreviewCopies {
                     length,
                 };
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "unrooted preview fill capacity notification, never under a gated lock"
+            )]
             let freed = self.fill_ended.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
@@ -1527,6 +1659,11 @@ impl PreviewCopies {
     /// (`mp4_streams_from_start` answers), or `max` bytes are written, or the fill ends, or
     /// `deadline` passes: a filling copy is read again each time its fill writes more. None when
     /// there is no copy or fill to read.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "bounded wait on in-memory preview copy fill progress; holds no gate lock"
+    )]
     pub async fn told_head(
         &self,
         video_id: &str,
@@ -1689,6 +1826,11 @@ fn same_type(a: &str, b: &str) -> bool {
 
 /// Waits until the fill `progress` follows has ended: why it ended without a complete copy, None
 /// when its copy is complete. A fill lost without a word ended stalled.
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "unrooted preview fill progress watch, never under a gated lock"
+)]
 async fn fill_end(mut progress: watch::Receiver<Progress>) -> Option<FillEnd> {
     loop {
         {
@@ -1716,7 +1858,7 @@ pub(crate) async fn write_whole_counted(
     stall: StdDuration,
     on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Option<(u64, String)> {
-    let mut file = tokio::fs::File::create(part).await.ok()?;
+    let mut file = gated_fs::unrooted_create_file_async(part).await.ok()?;
     let mut body = whole.body;
     let mut written = 0u64;
     while written < whole.total {
@@ -1768,7 +1910,11 @@ async fn to_flac(copy: &Path, out: &Path) -> bool {
 /// The answer for `range` of a copy `total` bytes long, read from `file`. With `growing`, the
 /// copy is still filling: the body follows it as it grows, and ends with an error after
 /// `stall` with no new bytes.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::disallowed_types,
+    reason = "unrooted preview fill progress watch, never under a gated lock"
+)]
 async fn answer(
     mut file: tokio::fs::File,
     total: u64,
@@ -1828,6 +1974,10 @@ struct Reader {
     /// The last byte to send.
     end: u64,
     total: u64,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "unrooted preview fill progress watch, never under a gated lock"
+    )]
     growing: Option<watch::Receiver<Progress>>,
     /// How long it waits for new bytes of a filling copy.
     stall: StdDuration,
@@ -1849,7 +1999,12 @@ impl Reader {
                 if seen.ended {
                     return Err(std::io::Error::other("the copy ended short"));
                 }
-                match tokio::time::timeout(self.stall, progress.changed()).await {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "unrooted preview fill progress watch, never under a gated lock"
+                )]
+                let changed = tokio::time::timeout(self.stall, progress.changed()).await;
+                match changed {
                     Ok(Ok(())) => {}
                     // The fill is over: what it wrote is all there is.
                     Ok(Err(_)) => {

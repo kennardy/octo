@@ -53,13 +53,13 @@ pub struct StaticRoots {
 
 impl StaticRoots {
     /// `OCTO_WWWROOT` / `OCTO_ASSETS` when set; else `wwwroot/` and `Assets/` beside the
-    /// executable (the container image's layout); else, in debug builds, `octo/wwwroot` and
-    /// `octo/Assets` in this repository.
+    /// executable (the container image's layout); else, in debug builds, `wwwroot/` and
+    /// `Assets/` at the root of this repository, which has the same layout.
     pub fn from_env() -> StaticRoots {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let repo = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo"));
+        let repo = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
         Self::resolve(
             std::env::var(WWWROOT_ENV).ok(),
             std::env::var(ASSETS_ENV).ok(),
@@ -239,6 +239,10 @@ impl StaticAssets {
         files.sort();
         for path in files {
             let Ok(rel) = path.strip_prefix(dir) else { continue };
+            if is_web_test_file(rel) {
+                debug!("Not serving {}: it is a test file", path.display());
+                continue;
+            }
             let segments: Vec<String> = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -301,6 +305,10 @@ impl StaticAssets {
             .iter()
             .find(|a| a.url_path == url_path)
             .map(|a| a.as_ref())
+    }
+
+    pub fn get_arc(&self, url_path: &str) -> Option<Arc<StaticAsset>> {
+        self.assets.iter().find(|a| a.url_path == url_path).cloned()
     }
 
     /// One GET (and so HEAD) route per file, and the Family pages at their short addresses.
@@ -391,6 +399,19 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+/// A web UI test, never served: any file under a `tests` folder, or any `*.test.mjs` file.
+/// `rel` is the path below the static root.
+pub(crate) fn is_web_test_file(rel: &Path) -> bool {
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let Some(file) = parts.pop() else {
+        return false;
+    };
+    file.ends_with(".test.mjs") || parts.iter().any(|dir| dir == "tests")
 }
 
 /// A file or directory name that can be a route literal as it stands.
@@ -713,6 +734,12 @@ pub fn serve(asset: &StaticAsset, method: &Method, headers: &HeaderMap) -> Respo
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if asset.url_path == "/player/sw.js" {
+        h.insert(
+            header::HeaderName::from_static("service-worker-allowed"),
+            HeaderValue::from_static("/player"),
+        );
+    }
     if let Some(e) = encoding {
         h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(e.name()));
     }

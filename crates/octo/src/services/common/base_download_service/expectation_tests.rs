@@ -55,7 +55,8 @@ async fn download_as(
 ) -> anyhow::Result<String> {
     tokio::time::timeout(
         Duration::from_secs(5),
-        service.download_song_internal(
+        super::test_support::run_download_internal(
+            service,
             "test",
             id,
             DownloadOptions {
@@ -199,6 +200,10 @@ fn download_with(
         lossless_member: None,
         expected_seconds: ExpectedSeconds::None,
         lengths: Some(lengths),
+        judged: None,
+        passes: None,
+        source_state: None,
+        pending_candidate: false,
     }
 }
 

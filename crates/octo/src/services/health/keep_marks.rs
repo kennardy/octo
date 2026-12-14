@@ -25,9 +25,9 @@ use indexmap::IndexMap;
 use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::settings::{LibraryAction, SettingsStore};
-use octo_media::tags::TagFile;
-use octo_media::tags::kept_identity::{ARTISTS_KEYS, KeptIdentityTags, NavidromeView};
+use octo_media::tags::kept_identity::{ARTISTS_KEYS, KeptIdentity, KeptIdentityTags, NavidromeView};
 use octo_media::tags::tag_writer_extras::{self as extras, TagField, TagFields};
+use octo_media::tags::{TagCommitter, TagError};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,14 @@ use super::health_fixes::{self as fixes, DuplicateFix, FixAnswer};
 use super::library_health::{DuplicateSet, IHealthFields};
 use super::library_health_service::Row;
 use crate::services::family::store_file;
+use crate::services::gate::library_read::{
+    open_tags, open_tags_handle, read_kept_identity, read_kept_identity_handle, with_file_lock,
+};
+use crate::services::gate::tag_commit::GatedTagCommitter;
+use crate::services::gate::{
+    EntryKind, Exit, GateCancel, GateParts, GatedFsError, LocksRef, LoopOutcome, Made, PassSet,
+    RootFileError, Target, TargetSet, gated_fs,
+};
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::kept_notes::{
     FileStamp, KeptAside, KeptCarry, KeptMove, NoteMarks, NotePart, NotePlace, NoteRating, NoteReader,
@@ -44,15 +52,17 @@ use crate::services::library::kept_notes::{
 };
 use crate::services::library::library_action_journal::{JournalStamp, KEEP_MARKS_MARK};
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_edit_service::{KeptClaim, KeptUndo};
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
-use crate::services::library::library_write_gate::{LibraryWrite, LibraryWriteGate};
+use crate::services::library::library_write_gate::LibraryWriteGate;
 use crate::services::library::navidrome_playlist_api::{PlaylistKind, SongMarks};
-use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
+use crate::services::library::navidrome_song_path_resolver::{get_full_path, is_inside};
+use crate::services::library::stamp_written::{StampTarget, Stamper, time_of_with_pass};
 use crate::services::library::{
     FileState, KeptWalk, LibraryActionEntry, LibraryActionExecutor, LibraryActionJournal,
-    LibraryActionQuarantine, LibraryActionRequest, LibraryActionState, LibraryEditOutcome,
-    NavidromePlaylistApi, NavidromeSongPathResolver, PathSource, QuarantineManifest, ResolvedSongFile,
+    LibraryActionQuarantine, LibraryActionRequest, LibraryEditOutcome, PathSource, QuarantineManifest,
+    QuarantineResult, ResolvedSongFile, StoredActionState,
 };
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::playlists::held_playlists::HeldPlaylists;
@@ -393,36 +403,115 @@ fn view_values(view: &NavidromeView, keys: &[&str]) -> Vec<String> {
 /// MusicBrainz ids, and the track and disc numbers, everything Navidrome files the song by. The
 /// audio and every other tag of `onto` stay. `album_artist` is the album artist Navidrome stored
 /// for `from`, used only when its file names none.
-pub fn carry_identity(from: &Path, onto: &Path, album_artist: Option<&str>) -> Result<(), String> {
+pub fn carry_identity(
+    tags: &dyn TagCommitter,
+    from: &Path,
+    onto: &Path,
+    album_artist: Option<&str>,
+) -> Result<(), String> {
     let identity =
-        KeptIdentityTags::read(from, album_artist).ok_or("the marked copy's tags could not be read")?;
-    let mut source = TagFile::open(from).map_err(|e| tag_edits::why(&e))?;
+        read_kept_identity(from, album_artist).ok_or("the marked copy's tags could not be read")?;
+    let mut source = open_tags(from).map_err(|e| tag_edits::why(&e))?;
     let performers = source.performers();
     let view = KeptIdentityTags::navidrome_view(&source);
     let artists = view_values(&view, &ARTISTS_KEYS);
     let artist_ids = view_values(&view, &ARTIST_ID_KEYS);
     let recording = extras::read_recording_id(&mut source);
-    KeptIdentityTags::apply(onto, &identity).map_err(|e| tag_edits::why(&e))?;
-    let mut file = TagFile::open(onto).map_err(|e| tag_edits::why(&e))?;
-    file.set_performers(&performers);
-    extras::set_exact(&mut file, ARTISTS, &artists);
-    extras::set_exact(&mut file, TagFields::ARTIST_ID, &artist_ids);
-    if let Some(recording) = recording {
-        extras::set_recording_id(&mut file, &recording);
-    }
-    file.save().map_err(|e| tag_edits::why(&e))
+    stage_onto(
+        tags,
+        onto,
+        &identity,
+        &performers,
+        &artists,
+        &artist_ids,
+        recording.as_deref(),
+    )
+    .map_err(|e| tag_edits::why(&e))
+}
+
+/// The kept identity and the source's artists, written onto `onto` in one commit.
+fn stage_onto(
+    tags: &dyn TagCommitter,
+    onto: &Path,
+    identity: &KeptIdentity,
+    performers: &[String],
+    artists: &[String],
+    artist_ids: &[String],
+    recording: Option<&str>,
+) -> Result<(), TagError> {
+    tags.commit(onto, &mut |file| {
+        KeptIdentityTags::apply_to_file(file, identity);
+        file.set_performers(performers);
+        extras::set_exact(file, ARTISTS, artists);
+        extras::set_exact(file, TagFields::ARTIST_ID, artist_ids);
+        if let Some(recording) = recording {
+            extras::set_recording_id(file, recording);
+        }
+        Ok(())
+    })
+}
+
+enum StageError {
+    Gate(GatedFsError),
+    Message(String),
+}
+
+fn carry_identity_with_pass(
+    passes: &PassSet,
+    from: &Path,
+    onto: &Path,
+    album_artist: Option<&str>,
+) -> Result<(), StageError> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut from_reader = gated_fs::open_read(passes, from).map_err(StageError::Gate)?;
+    let identity = read_kept_identity_handle(from, &mut from_reader, album_artist)
+        .ok_or_else(|| StageError::Message("the marked copy's tags could not be read".to_string()))?;
+    from_reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| StageError::Message(e.to_string()))?;
+    let mut source =
+        open_tags_handle(from, &mut from_reader).map_err(|e| StageError::Message(tag_edits::why(&e)))?;
+    let performers = source.performers();
+    let view = KeptIdentityTags::navidrome_view(&source);
+    let artists = view_values(&view, &ARTISTS_KEYS);
+    let artist_ids = view_values(&view, &ARTIST_ID_KEYS);
+    let recording = extras::read_recording_id(&mut source);
+
+    let tags = GatedTagCommitter::new(passes);
+    stage_onto(
+        &tags,
+        onto,
+        &identity,
+        &performers,
+        &artists,
+        &artist_ids,
+        recording.as_deref(),
+    )
+    .map_err(|e| StageError::Message(tag_edits::why(&e)))
+}
+
+fn file_stamp_with_pass(passes: &PassSet, path: &str) -> Result<FileStamp, GatedFsError> {
+    let stat = gated_fs::stat(passes, path)?;
+    let modified = stat
+        .modified_system_time()
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    Ok(FileStamp::from_time(stat.len(), modified))
 }
 
 /// The best audio copied beside the marked copy under a hidden name Navidrome's scanner skips,
 /// carrying the marked copy's identity and the tags a person picked. Nothing in the library has
 /// changed when this fails, and nothing is left behind.
-fn stage(
+fn stage_with_pass(
+    passes: &PassSet,
     audio: &Path,
     target: &Path,
     album_artist: Option<&str>,
     changes: &IndexMap<String, Option<String>>,
-) -> Result<PathBuf, String> {
-    let folder = target.parent().ok_or("the marked copy has no folder")?;
+) -> Result<(PathBuf, Made), StageError> {
+    let folder = target
+        .parent()
+        .ok_or_else(|| StageError::Message("the marked copy has no folder".to_string()))?;
     let extension = target
         .extension()
         .map(|ext| ext.to_string_lossy().into_owned())
@@ -431,25 +520,30 @@ fn stage(
         "{STAGING_PREFIX}{}.{extension}",
         uuid::Uuid::new_v4().simple()
     ));
-    let made = (|| {
-        let copied = std::fs::copy(audio, &staged).map_err(|e| e.to_string())?;
-        let size = std::fs::metadata(audio).map_err(|e| e.to_string())?.len();
+    let (copied, receipt) =
+        with_file_lock(audio, || gated_fs::copy(passes, audio, &staged)).map_err(StageError::Gate)?;
+    let finished = (|| {
+        let size = gated_fs::stat(passes, audio).map_err(StageError::Gate)?.size;
         if copied != size {
-            return Err("the copy did not match the original's size".to_string());
+            return Err(StageError::Message(
+                "the copy did not match the original's size".to_string(),
+            ));
         }
-        carry_identity(target, &staged, album_artist)?;
+        carry_identity_with_pass(passes, target, &staged, album_artist)?;
         if !changes.is_empty()
-            && let Some(error) = tag_edits::write(&staged, changes).error
+            && let Some(error) = tag_edits::write_with_pass(passes, &staged, changes)
+                .map_err(StageError::Gate)?
+                .error
         {
-            return Err(error);
+            return Err(StageError::Message(error));
         }
         Ok(())
     })();
-    match made {
-        Ok(()) => Ok(staged),
-        Err(why) => {
-            let _ = std::fs::remove_file(&staged);
-            Err(why)
+    match finished {
+        Ok(()) => Ok((staged, receipt)),
+        Err(err) => {
+            let _ = gated_fs::undo_create(&receipt);
+            Err(err)
         }
     }
 }
@@ -797,8 +891,8 @@ pub fn kept_because(marks: &[ReaderMarks]) -> Option<&'static str> {
 /// Fixing duplicates by keeping the best sound in the copy people marked, and carrying the marks
 /// of every copy that goes onto the one that stays.
 pub struct KeepMarks {
-    api: Arc<NavidromePlaylistApi>,
-    resolver: Arc<NavidromeSongPathResolver>,
+    api: Arc<dyn LibraryApi>,
+    resolver: Arc<dyn LibraryApi>,
     quarantine: Arc<LibraryActionQuarantine>,
     journal: Arc<LibraryActionJournal>,
     library: Arc<dyn ILocalLibraryService>,
@@ -830,6 +924,8 @@ pub struct KeepMarks {
     held: Mutex<Option<Arc<HeldPlaylists>>>,
     /// Told of each marked copy a better sound moved into.
     edit_written: OnceLock<Arc<EditWritten>>,
+    /// Detaches pooled Family symlinks before staging/moving sound.
+    pool: OnceLock<Arc<crate::services::family::FamilyPool>>,
     /// The time each moved-in file is given (the system clock unless a test names another).
     stamper: Mutex<Stamper>,
     #[cfg(test)]
@@ -847,6 +943,10 @@ pub(crate) struct KeepSeams {
 
 /// The held side of a [`Held`]: it says it got there, then waits to be let go.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 type HoldPair = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
@@ -854,6 +954,10 @@ type HoldPair = (
 
 /// A step a test holds: `reached` hears it get there, `release` lets it go on.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) struct Held {
     pub reached: tokio::sync::oneshot::Receiver<()>,
     pub release: tokio::sync::oneshot::Sender<()>,
@@ -861,8 +965,8 @@ pub(crate) struct Held {
 
 /// What [`KeepMarks`] is built from.
 pub struct KeepMarksParts {
-    pub api: Arc<NavidromePlaylistApi>,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub api: Arc<dyn LibraryApi>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub quarantine: Arc<LibraryActionQuarantine>,
     pub journal: Arc<LibraryActionJournal>,
     pub library: Arc<dyn ILocalLibraryService>,
@@ -897,6 +1001,7 @@ impl KeepMarks {
             notes: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             edit_written: OnceLock::new(),
+            pool: OnceLock::new(),
             stamper: Mutex::new(Stamper::default()),
             #[cfg(test)]
             seams: KeepSeams::default(),
@@ -921,6 +1026,85 @@ impl KeepMarks {
     /// Notes every marked copy a better sound moved into in `written`. Once only.
     pub fn use_edit_written(&self, written: Arc<EditWritten>) {
         let _ = self.edit_written.set(written);
+    }
+
+    /// Connects the Family pool so pooled symlinks are detached before `move_sound` stages or
+    /// replaces them. Once only.
+    pub fn use_family_pool(&self, pool: Arc<crate::services::family::FamilyPool>) {
+        let _ = self.pool.set(pool);
+    }
+
+    async fn detach_if_pooled_in_part(
+        &self,
+        locks: LocksRef<'_>,
+        passes: &PassSet,
+        path: &str,
+    ) -> Result<(), Exit> {
+        let Some(pool) = self.pool.get() else {
+            return Ok(());
+        };
+        let pooled = {
+            let child = passes.for_child();
+            let lookup = Arc::clone(pool);
+            let at = path.to_string();
+            gated_fs::run_blocking(move || lookup.pooled_owner_of_with_pass(&child, &at))
+                .await
+                .map_err(Exit::from)?
+        };
+        if let Some((owner, pool_path)) = pooled {
+            pool.detach_for_edit_in_part(locks, passes, &pool_path, &owner)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn gate_targets(&self) -> TargetSet {
+        let gate = self.gate_parts().gate;
+        let pooled_root = self
+            .allowed_roots()
+            .iter()
+            .any(|root| gate.root_of(root) == Some(Target::Pool));
+        if pooled_root || self.settings.current().family.enabled {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
+        }
+    }
+
+    fn members_root_now(&self, music: &str) -> Option<String> {
+        let members = match self.pool.get() {
+            Some(pool) => pool.members_root(),
+            None if self.settings.current().family.enabled => {
+                crate::services::family::members_place::resolve_in(&self.settings.current(), music)
+            }
+            None => return None,
+        };
+        (!members.trim().is_empty()).then_some(members)
+    }
+
+    /// The allowed root (`music_root` or external `members_root`) that strictly contains `path`.
+    fn root_for(&self, path: &str) -> Option<String> {
+        let full = get_full_path(path);
+        let music = self.resolver.music_root();
+        if is_inside(&full, &music) {
+            return Some(music);
+        }
+        self.members_root_now(&music)
+            .filter(|members| is_inside(&full, members))
+    }
+
+    /// Every distinct root allowed to hold songs: the music root, plus the Family members root
+    /// when personal libraries exist and live outside the music root.
+    fn allowed_roots(&self) -> Vec<String> {
+        let music = self.resolver.music_root();
+        let mut roots = vec![music.clone()];
+        if let Some(members) = self.members_root_now(&music)
+            && !is_inside(&get_full_path(&members), &music)
+            && get_full_path(&members) != get_full_path(&music)
+        {
+            roots.push(members);
+        }
+        roots
     }
 
     /// Swaps playlist entries under the held playlists' locks from now on.
@@ -1288,12 +1472,12 @@ impl KeepMarks {
 
     // ---- the move -------------------------------------------------------------------------
 
-    /// A share of the music folder's gate for one move: waits while a job holds it.
-    async fn write_share(&self) -> Option<LibraryWrite> {
-        match &self.write_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        }
+    /// Gate parts shared with the write gate when configured, else the executor's gate parts.
+    fn gate_parts(&self) -> GateParts {
+        self.write_gate
+            .as_ref()
+            .and_then(LibraryWriteGate::gate_parts)
+            .unwrap_or_else(|| self.executor.gate_parts())
     }
 
     fn entry(
@@ -1315,7 +1499,7 @@ impl KeepMarks {
             source_path: Some(file.absolute_path.clone()),
             quarantine_path: None,
             resolution: Some(file.source),
-            state: LibraryActionState::Pending,
+            state: StoredActionState::Pending,
             detail: None,
             dry_run: stamp.rehearsed,
             via: stamp.via,
@@ -1325,6 +1509,7 @@ impl KeepMarks {
             copy,
             download_allowed: false,
             denied_source: None,
+            ..Default::default()
         }
     }
 
@@ -1371,13 +1556,13 @@ impl KeepMarks {
         if !same_extension(&target.absolute_path, &audio.absolute_path) {
             return FixAnswer::new("failed", Some(FORMAT_DIFFERS));
         }
-        let Some(_claim) = self
-            .executor
-            .claim_songs(&[&target.absolute_path, &audio.absolute_path])
-        else {
-            return FixAnswer::new("skipped", Some(LibraryActionExecutor::BUSY_TEXT));
-        };
         if policy.rehearse() {
+            let Some(_claim) = self
+                .executor
+                .claim_songs(&[&target.absolute_path, &audio.absolute_path])
+            else {
+                return FixAnswer::new("skipped", Some(LibraryActionExecutor::BUSY_TEXT));
+            };
             return FixAnswer::new(
                 "rehearsed",
                 Some(&format!(
@@ -1386,6 +1571,15 @@ impl KeepMarks {
                 )),
             );
         }
+        let Some(root) = self
+            .root_for(&target.absolute_path)
+            .filter(|r| self.root_for(&audio.absolute_path).as_deref() == Some(r.as_str()))
+        else {
+            return FixAnswer::new(
+                "failed",
+                Some("Both copies must be inside the same library folder."),
+            );
+        };
         let changes: IndexMap<String, Option<String>> = tags
             .iter()
             .filter_map(|(key, value)| {
@@ -1393,260 +1587,462 @@ impl KeepMarks {
             })
             .collect();
 
-        let _share = self.write_share().await;
-        let staged = {
-            let (audio_path, target_path) = (
-                PathBuf::from(&audio.absolute_path),
-                PathBuf::from(&target.absolute_path),
-            );
-            let album_artist = target.album_artist.clone();
-            tokio::task::spawn_blocking(move || {
-                stage(&audio_path, &target_path, album_artist.as_deref(), &changes)
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()))
-        };
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(why) => {
-                return FixAnswer::new("failed", Some(&format!("Nothing changed: {why}.")));
-            }
-        };
-
-        let root = self.resolver.music_root();
-        let stamp = format!("{KEEP_MARKS_MARK}{}", dotnet_ticks(Utc::now()));
-        let target_key = LibraryActionJournal::make_key(LibraryAction::BetterQuality, target_id, &stamp);
-        self.journal.record(Self::entry(
-            &target_key,
-            LibraryAction::BetterQuality,
-            &target,
+        let gate = self.gate_parts().gate;
+        let gate_inner = Arc::clone(&gate);
+        let targets = self.gate_targets();
+        let mut state = (
+            self,
+            target_id,
+            audio_id,
             user,
-            false,
+            target,
+            audio,
+            audio_marks,
+            changes,
+            root,
             JournalStamp::happened(policy),
-        ));
-        let failed = |why: &str| {
-            let _ = std::fs::remove_file(&staged);
-            self.journal.complete(
-                &target_key,
-                LibraryActionState::Failed,
-                Some(why),
-                None,
-                None,
-                None,
-            );
-            self.journal.flush();
-            FixAnswer::new("failed", Some(why))
-        };
-        if !self.journal.flush() {
-            return failed("Could not write the action journal, so the files were not touched.");
-        }
-        // The marked copy's time, read before it leaves its path: the moved-in file is stamped
-        // after it.
-        let replaced_time = time_of(Path::new(&target.absolute_path));
-        // The staged file's size and time, which its rename into place keeps: a start after a
-        // stop tells Octo's moved-in file by them.
-        let staged_stamp = match FileStamp::of(&staged.to_string_lossy()) {
-            Ok(stamp) => stamp,
-            Err(e) => {
-                return failed(&format!(
-                    "Nothing changed: the best sound could not be read ({e})."
-                ));
-            }
-        };
-        let mut aside = KeptAside {
-            audio_id: audio.navidrome_id.clone(),
-            audio_path: audio.absolute_path.clone(),
-            owner: self.owner.clone(),
-            ..KeptAside::default()
-        };
-        aside.set_staged(staged_stamp);
-        let out = store_file::blocking(|| {
-            self.quarantine.move_file_with_part(
-                &target,
-                &root,
-                LibraryAction::BetterQuality,
-                user,
-                false,
-                Some(NotePart::Aside(aside)),
-            )
-        });
-        let Some(target_trash) = out.quarantine_path.filter(|_| out.moved) else {
-            return failed(&format!(
-                "Nothing changed: the marked copy could not be set aside ({}).",
-                out.error.unwrap_or_default()
-            ));
-        };
-        self.journal.complete(
-            &target_key,
-            LibraryActionState::Pending,
-            Some("Moved to quarantine; finishing."),
-            Some(&target_trash),
-            None,
-            None,
         );
-        self.journal.flush();
-        if let Err(e) = std::fs::rename(&staged, &target.absolute_path) {
-            store_file::blocking(|| self.quarantine.restore(&target_trash, Some(&root)));
-            return failed(&format!(
-                "Nothing changed: the best sound could not be moved in ({e})."
-            ));
-        }
-        let stamped =
-            self.stamper()
-                .stamp(StampTarget::Path, Path::new(&target.absolute_path), replaced_time);
-        if self.stopped(StopAt::BeforePostStamp) {
-            return FixAnswer::new("stopped", None);
-        }
-        // The moved-in file as its stamp left it: Put back puts the marked copy back only over
-        // this very file.
-        let placed = FileStamp::of(&target.absolute_path).map_err(|e| e.to_string());
-        let noted = placed.clone().and_then(|placed| {
-            self.update(&target_trash, |note| {
-                if let Some(aside) = note.kept_aside.as_mut() {
-                    aside.set_post_stamp(placed);
-                }
+        let outcome = gate
+            .run_root(|mut unlocked| async move {
+                self.library.await_loaded(&mut unlocked).await;
+                gate_inner.outer_loop(
+                    &mut unlocked,
+                    targets,
+                    &GateCancel::none(),
+                    &mut state,
+                    |locks, passes, state| {
+                        Box::pin(async move {
+                            let (
+                                this,
+                                target_id,
+                                audio_id,
+                                user,
+                                target,
+                                audio,
+                                audio_marks,
+                                changes,
+                                root,
+                                run_stamp,
+                            ) = state;
+                            let Some(_claim) = this
+                                .executor
+                                .claim_songs(&[&target.absolute_path, &audio.absolute_path])
+                            else {
+                                return Ok(FixAnswer::new(
+                                    "skipped",
+                                    Some(LibraryActionExecutor::BUSY_TEXT),
+                                ));
+                            };
+                            // Strict lock order: claim_songs -> pool.detach_for_edit -> write_share -> spawn_blocking.
+                            this.detach_if_pooled_in_part(locks, passes, &target.absolute_path)
+                                .await?;
+                            this.detach_if_pooled_in_part(locks, passes, &audio.absolute_path)
+                                .await?;
+                            let _share = if this.write_gate.is_some() {
+                                Some(locks.write_share_owned().await)
+                            } else {
+                                None
+                            };
+                            let staged = {
+                                let child_passes = passes.for_child();
+                                let (audio_path, target_path) = (
+                                    PathBuf::from(&audio.absolute_path),
+                                    PathBuf::from(&target.absolute_path),
+                                );
+                                let album_artist = target.album_artist.clone();
+                                let changes = changes.clone();
+                                gated_fs::run_blocking(move || {
+                                    match stage_with_pass(
+                                        &child_passes,
+                                        &audio_path,
+                                        &target_path,
+                                        album_artist.as_deref(),
+                                        &changes,
+                                    ) {
+                                        Ok(pair) => Ok(Ok(pair)),
+                                        Err(StageError::Gate(err)) => Err(err),
+                                        Err(StageError::Message(why)) => Ok(Err(why)),
+                                    }
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            let (staged, staged_receipt) = match staged {
+                                Ok(pair) => pair,
+                                Err(why) => {
+                                    return Ok(FixAnswer::new(
+                                        "failed",
+                                        Some(&format!("Nothing changed: {why}.")),
+                                    ));
+                                }
+                            };
+
+                            let root = root.clone();
+                            let stamp = format!("{KEEP_MARKS_MARK}{}", dotnet_ticks(Utc::now()));
+                            let target_key = LibraryActionJournal::make_key(
+                                LibraryAction::BetterQuality,
+                                target_id,
+                                &stamp,
+                            );
+                            this.journal.record(Self::entry(
+                                &target_key,
+                                LibraryAction::BetterQuality,
+                                target,
+                                user,
+                                false,
+                                *run_stamp,
+                            ));
+                            let failed = |why: &str| {
+                                let _ = gated_fs::undo_create(&staged_receipt);
+                                this.journal.complete(
+                                    &target_key,
+                                    StoredActionState::Failed,
+                                    Some(why),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                this.journal.flush();
+                                FixAnswer::new("failed", Some(why))
+                            };
+                            if !this.journal.flush() {
+                                return Ok(failed(
+                                    "Could not write the action journal, so the files were not touched.",
+                                ));
+                            }
+                            let (replaced_time, staged_stamp) = {
+                                let child = passes.for_child();
+                                let target_path = PathBuf::from(&target.absolute_path);
+                                let staged_str = staged.to_string_lossy().into_owned();
+                                gated_fs::run_blocking(move || {
+                                    let replaced_time = time_of_with_pass(&child, &target_path)?;
+                                    let staged_stamp = file_stamp_with_pass(&child, &staged_str)?;
+                                    Ok::<_, GatedFsError>((replaced_time, staged_stamp))
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            let mut aside = KeptAside {
+                                audio_id: audio.navidrome_id.clone(),
+                                audio_path: audio.absolute_path.clone(),
+                                owner: this.owner.clone(),
+                                ..KeptAside::default()
+                            };
+                            aside.set_staged(staged_stamp);
+                            let out = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let target_owned = target.clone();
+                                let root_owned = root.clone();
+                                let user_owned = (*user).to_string();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.move_file_with_part_with_pass(
+                                        &child,
+                                        &target_owned,
+                                        &root_owned,
+                                        LibraryAction::BetterQuality,
+                                        &user_owned,
+                                        false,
+                                        Some(NotePart::Aside(aside)),
+                                        None,
+                                    )
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            let Some(target_trash) = out.quarantine_path.filter(|_| out.moved) else {
+                                return Ok(failed(&format!(
+                                    "Nothing changed: the marked copy could not be set aside ({}).",
+                                    out.error.unwrap_or_default()
+                                )));
+                            };
+                            this.journal.complete(
+                                &target_key,
+                                StoredActionState::Pending,
+                                Some("Moved to quarantine; finishing."),
+                                Some(&target_trash),
+                                None,
+                                None,
+                            );
+                            this.journal.flush();
+                            let moved_in = {
+                                let child = passes.for_child();
+                                let staged_owned = staged.clone();
+                                let target_path = PathBuf::from(&target.absolute_path);
+                                gated_fs::run_blocking(move || {
+                                    gated_fs::rename(&child, &staged_owned, &target_path)
+                                })
+                                .await
+                            };
+                            if let Err(e) = moved_in {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let trash_owned = target_trash.clone();
+                                let root_owned = root.clone();
+                                let _ = gated_fs::run_blocking(move || {
+                                    quarantine.restore_with_pass(&child, &trash_owned, Some(&root_owned))
+                                })
+                                .await;
+                                return Ok(failed(&format!(
+                                    "Nothing changed: the best sound could not be moved in ({e})."
+                                )));
+                            }
+                            let stamped = {
+                                let child = passes.for_child();
+                                let stamper = this.stamper();
+                                let target_path = PathBuf::from(&target.absolute_path);
+                                gated_fs::run_blocking(move || {
+                                    stamper.stamp_with_pass(
+                                        &child,
+                                        StampTarget::Path,
+                                        &target_path,
+                                        replaced_time,
+                                    )
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            if this.stopped(StopAt::BeforePostStamp) {
+                                return Ok(FixAnswer::new("stopped", None));
+                            }
+                            let placed = {
+                                let child = passes.for_child();
+                                let target_str = target.absolute_path.clone();
+                                gated_fs::run_blocking(move || {
+                                    file_stamp_with_pass(&child, &target_str)
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            let noted = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let trash_owned = target_trash.clone();
+                                let placed_copy = placed;
+                                gated_fs::run_blocking(move || {
+                                    quarantine.update_note_with_pass(&child, &trash_owned, |note| {
+                                        if let Some(aside) = note.kept_aside.as_mut() {
+                                            aside.set_post_stamp(placed_copy);
+                                        }
+                                    })
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            if let Err(why) = noted {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let target_path = PathBuf::from(&target.absolute_path);
+                                let trash_owned = target_trash.clone();
+                                let root_owned = root.clone();
+                                let _ = gated_fs::run_blocking(move || {
+                                    let _ = rollback_target_from_trash(
+                                        &child,
+                                        &quarantine,
+                                        &target_path,
+                                        &trash_owned,
+                                        &root_owned,
+                                    );
+                                    Ok::<_, GatedFsError>(())
+                                })
+                                .await;
+                                return Ok(failed(&format!(
+                                    "Nothing changed: Octo could not write the move's note ({why})."
+                                )));
+                            }
+                            this.journal.complete(
+                                &target_key,
+                                StoredActionState::Pending,
+                                Some("Replacement placed; finishing."),
+                                Some(&target_trash),
+                                None,
+                                Some(&target.absolute_path),
+                            );
+                            this.journal.flush();
+                            if this.stopped(StopAt::AfterStamp) {
+                                return Ok(FixAnswer::new("stopped", None));
+                            }
+
+                            let audio_key =
+                                LibraryActionJournal::make_key(LibraryAction::Delete, audio_id, &stamp);
+                            this.journal.record(Self::entry(
+                                &audio_key,
+                                LibraryAction::Delete,
+                                audio,
+                                user,
+                                true,
+                                *run_stamp,
+                            ));
+                            this.journal.flush();
+                            let mut record = KeptMove {
+                                target_id: target_id.to_string(),
+                                target_path: target.absolute_path.clone(),
+                                target_trash: target_trash.clone(),
+                                target_key: target_key.clone(),
+                                audio_key: audio_key.clone(),
+                                user: user.to_string(),
+                                title: target.title.clone(),
+                                artist: target.artist.clone(),
+                                album: target.album.clone(),
+                                audio_marks: note_marks(audio_marks),
+                                finished: false,
+                                owner: this.owner.clone(),
+                                ..KeptMove::default()
+                            };
+                            record.set_stamp(placed);
+                            let gone = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let audio_owned = audio.clone();
+                                let root_owned = root.clone();
+                                let user_owned = (*user).to_string();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.move_file_with_part_with_pass(
+                                        &child,
+                                        &audio_owned,
+                                        &root_owned,
+                                        LibraryAction::Delete,
+                                        &user_owned,
+                                        true,
+                                        Some(NotePart::Move(record)),
+                                        None,
+                                    )
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            let Some(audio_trash) = gone.quarantine_path.filter(|_| gone.moved) else {
+                                let why = format!(
+                                    "Nothing changed: the best-sounding copy could not be moved to the trash ({}).",
+                                    gone.error.unwrap_or_default()
+                                );
+                                this.journal.complete(
+                                    &audio_key,
+                                    StoredActionState::Failed,
+                                    Some(&why),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let target_path = PathBuf::from(&target.absolute_path);
+                                let trash_owned = target_trash.clone();
+                                let root_owned = root.clone();
+                                let _ = gated_fs::run_blocking(move || {
+                                    let _ = rollback_target_from_trash(
+                                        &child,
+                                        &quarantine,
+                                        &target_path,
+                                        &trash_owned,
+                                        &root_owned,
+                                    );
+                                    Ok::<_, GatedFsError>(())
+                                })
+                                .await;
+                                this.journal.complete(
+                                    &target_key,
+                                    StoredActionState::Failed,
+                                    Some(&why),
+                                    Some(&target_trash),
+                                    None,
+                                    None,
+                                );
+                                this.journal.flush();
+                                return Ok(FixAnswer::new("failed", Some(&why)));
+                            };
+                            let named = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let trash_owned = target_trash.clone();
+                                let audio_trash_owned = audio_trash.clone();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.update_note_with_pass(&child, &trash_owned, |note| {
+                                        if let Some(aside) = note.kept_aside.as_mut() {
+                                            aside.audio_trash = Some(audio_trash_owned);
+                                        }
+                                    })
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            if let Err(why) = named {
+                                warn!(
+                                    "The note of the marked copy of {} could not name the other copy's place in the trash: {why}",
+                                    target.absolute_path
+                                );
+                            }
+                            if this.stopped(StopAt::AfterCommit) {
+                                return Ok(FixAnswer::new("stopped", None));
+                            }
+                            this.journal.complete(
+                                &audio_key,
+                                StoredActionState::Applied,
+                                Some("Removed this copy. Its sound moved into the copy people marked."),
+                                Some(&audio_trash),
+                                None,
+                                None,
+                            );
+                            this.journal.flush();
+                            match this
+                                .library
+                                .forget_mapping_with_pass(&audio.absolute_path, passes)
+                                .await
+                            {
+                                Ok(forgotten) => {
+                                    let child = passes.for_child();
+                                    let quarantine = Arc::clone(&this.quarantine);
+                                    let audio_trash_owned = audio_trash.clone();
+                                    gated_fs::run_blocking(move || {
+                                        quarantine.record_mappings_with_pass(
+                                            &child,
+                                            &audio_trash_owned,
+                                            &forgotten,
+                                        )
+                                    })
+                                    .await
+                                    .map_err(Exit::from)?;
+                                }
+                                Err(e) => warn!(
+                                    "The outside songs of {} could not be forgotten: {e}",
+                                    audio.absolute_path
+                                ),
+                            }
+
+                            if let (Some(written), Some(stamp)) =
+                                (this.edit_written.get(), stamped.stamp())
+                            {
+                                written.note(target, stamp);
+                            }
+                            info!(
+                                "{user} moved the sound of {} into {} to keep its marks",
+                                audio.absolute_path, target.absolute_path
+                            );
+                            let words = format!(
+                                "Moved the sound of {} into {}.",
+                                file_name(&audio.absolute_path),
+                                file_name(&target.absolute_path)
+                            );
+                            this.cache
+                                .lock()
+                                .learn_move(target_id, &audio_trash, &target_trash);
+                            Ok(FixAnswer::new("applied", Some(&words)))
+                        })
+                    },
+                )
+                .await
             })
-        });
-        let placed = match (placed, noted) {
-            (Ok(placed), Ok(())) => placed,
-            (Err(why), _) | (_, Err(why)) => {
-                // The moved-in file is a copy made here a moment ago, and nothing else moved yet.
-                let _ = std::fs::remove_file(&target.absolute_path);
-                store_file::blocking(|| self.quarantine.restore(&target_trash, Some(&root)));
-                return failed(&format!(
-                    "Nothing changed: Octo could not write the move's note ({why})."
-                ));
+            .await;
+        match outcome {
+            LoopOutcome::Done(answer) => answer,
+            LoopOutcome::GateClosed(wait) => FixAnswer::new("folderunavailable", Some(&wait.line)),
+            LoopOutcome::JudgedError(err) => {
+                FixAnswer::new("failed", Some(&format!("Nothing changed: {err}.")))
             }
-        };
-        self.journal.complete(
-            &target_key,
-            LibraryActionState::Pending,
-            Some("Replacement placed; finishing."),
-            Some(&target_trash),
-            None,
-            Some(&target.absolute_path),
-        );
-        self.journal.flush();
-        if self.stopped(StopAt::AfterStamp) {
-            return FixAnswer::new("stopped", None);
-        }
-
-        // The best-sounding copy's own file goes to the trash as a removed copy, with its lyrics,
-        // and its note holds the move: this is where the move commits.
-        let audio_key = LibraryActionJournal::make_key(LibraryAction::Delete, audio_id, &stamp);
-        self.journal.record(Self::entry(
-            &audio_key,
-            LibraryAction::Delete,
-            &audio,
-            user,
-            true,
-            JournalStamp::happened(policy),
-        ));
-        self.journal.flush();
-        let mut record = KeptMove {
-            target_id: target_id.to_string(),
-            target_path: target.absolute_path.clone(),
-            target_trash: target_trash.clone(),
-            target_key: target_key.clone(),
-            audio_key: audio_key.clone(),
-            user: user.to_string(),
-            title: target.title.clone(),
-            artist: target.artist.clone(),
-            album: target.album.clone(),
-            audio_marks: note_marks(&audio_marks),
-            finished: false,
-            owner: self.owner.clone(),
-            ..KeptMove::default()
-        };
-        record.set_stamp(placed);
-        let gone = store_file::blocking(|| {
-            self.quarantine.move_file_with_part(
-                &audio,
-                &root,
-                LibraryAction::Delete,
-                user,
-                true,
-                Some(NotePart::Move(record)),
-            )
-        });
-        let Some(audio_trash) = gone.quarantine_path.filter(|_| gone.moved) else {
-            let why = format!(
-                "Nothing changed: the best-sounding copy could not be moved to the trash ({}).",
-                gone.error.unwrap_or_default()
-            );
-            self.journal.complete(
-                &audio_key,
-                LibraryActionState::Failed,
-                Some(&why),
-                None,
-                None,
-                None,
-            );
-            // The moved-in file is a copy made here a moment ago; the best-sounding copy is
-            // still in place, so the copy goes and the marked copy comes back.
-            let _ = std::fs::remove_file(&target.absolute_path);
-            store_file::blocking(|| self.quarantine.restore(&target_trash, Some(&root)));
-            self.journal.complete(
-                &target_key,
-                LibraryActionState::Failed,
-                Some(&why),
-                Some(&target_trash),
-                None,
-                None,
-            );
-            self.journal.flush();
-            return FixAnswer::new("failed", Some(&why));
-        };
-        // The marked copy's note names the move it belongs to, so its restore claims the move.
-        let named = self.update(&target_trash, |note| {
-            if let Some(aside) = note.kept_aside.as_mut() {
-                aside.audio_trash = Some(audio_trash.clone());
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                FixAnswer::new("stopped", Some("Octo is stopping."))
             }
-        });
-        if let Err(why) = named {
-            warn!(
-                "The note of the marked copy of {} could not name the other copy's place in the trash: {why}",
-                target.absolute_path
-            );
         }
-        if self.stopped(StopAt::AfterCommit) {
-            return FixAnswer::new("stopped", None);
-        }
-        self.journal.complete(
-            &audio_key,
-            LibraryActionState::Applied,
-            Some("Removed this copy. Its sound moved into the copy people marked."),
-            Some(&audio_trash),
-            None,
-            None,
-        );
-        self.journal.flush();
-        match self.library.forget_mapping(&audio.absolute_path).await {
-            Ok(forgotten) => {
-                store_file::blocking(|| self.quarantine.record_mappings(&audio_trash, &forgotten));
-            }
-            Err(e) => warn!(
-                "The outside songs of {} could not be forgotten: {e}",
-                audio.absolute_path
-            ),
-        }
-
-        if let (Some(written), Some(stamp)) = (self.edit_written.get(), stamped.stamp()) {
-            written.note(&target, stamp);
-        }
-        info!(
-            "{user} moved the sound of {} into {} to keep its marks",
-            audio.absolute_path, target.absolute_path
-        );
-        let words = format!(
-            "Moved the sound of {} into {}.",
-            file_name(&audio.absolute_path),
-            file_name(&target.absolute_path)
-        );
-        self.cache
-            .lock()
-            .learn_move(target_id, &audio_trash, &target_trash);
-        FixAnswer::new("applied", Some(&words))
     }
 
     // ---- notes on disk --------------------------------------------------------------------
@@ -1670,22 +2066,26 @@ impl KeepMarks {
         store_file::blocking(|| self.quarantine.file_state(path))
     }
 
-    /// One walk of the music folder's trash for every keep-marks note and restored note, off the
+    /// One walk of every library root's trash for keep-marks notes and restored notes, off the
     /// async threads.
     async fn walk_notes(&self) -> KeptWalk {
         let quarantine = Arc::clone(&self.quarantine);
-        let root = self.resolver.music_root();
-        tokio::task::spawn_blocking(move || quarantine.walk_kept(&root))
+        let roots = self.allowed_roots();
+        tokio::task::spawn_blocking(move || quarantine.walk_kept_roots(&roots))
             .await
             .unwrap_or_default()
     }
 
     /// Links the outside songs a trashed file's note held to `path` again.
-    async fn relink(&self, mappings: Option<&[LocalSongMapping]>, path: &str) {
+    async fn relink(&self, mappings: Option<&[LocalSongMapping]>, path: &str, passes: &PassSet) {
         let Some(mappings) = mappings.filter(|mappings| !mappings.is_empty()) else {
             return;
         };
-        if let Err(e) = self.library.restore_mappings(mappings, path).await {
+        if let Err(e) = self
+            .library
+            .restore_mappings_with_pass(mappings, path, passes)
+            .await
+        {
             warn!("The outside songs of {path} could not be linked to it again: {e}");
         }
     }
@@ -1843,79 +2243,183 @@ impl KeepMarks {
     /// never takes one. Each half's state is read from the disk, so a Put back that stopped part
     /// way finishes by running it again. Both halves are checked before anything moves.
     async fn put_back_held(self: &Arc<Self>, key: &str, detail: &str) -> Result<(), String> {
-        let root = self.resolver.music_root();
-        let Some(note) = self.read(key)? else {
-            return Err(NO_MOVE.to_string());
-        };
-        let Some(record) = note.kept_move.clone() else {
-            return Err(NO_MOVE.to_string());
-        };
-        let Some(_songs) = self
-            .executor
-            .claim_songs(&[&record.target_path, &note.original_path])
-        else {
-            return Err(LibraryActionExecutor::BUSY_TEXT.to_string());
-        };
-        let _share = self.write_share().await;
-        // Read again under the claims: a step that ran before them may have changed it.
-        let Some(note) = self.read(key)? else {
-            return Err(NO_MOVE.to_string());
-        };
-        let Some(record) = note.kept_move.clone() else {
-            return Err(NO_MOVE.to_string());
-        };
-        self.paths_ok(key, &note, &root)?;
-        match self.state_of(key) {
-            FileState::There { .. } => {}
-            FileState::Gone => {
-                // Its undo can never run again.
-                if let Err(why) = store_file::blocking(|| self.quarantine.delete_note(key)) {
-                    warn!("The note of {key} could not be deleted: {why}");
-                }
-                self.cache.lock().forget(key);
-                return Err(OTHER_GONE.to_string());
-            }
-            FileState::Unreadable(why) => return Err(could_not_read(key, &why)),
+        let gate = self.gate_parts().gate;
+        let gate_inner = Arc::clone(&gate);
+        let me = Arc::clone(self);
+        let key_owned = key.to_string();
+        let detail_owned = detail.to_string();
+        let targets = self.gate_targets();
+        let mut state = (me, key_owned, detail_owned);
+        let outcome = gate
+            .run_root(|mut unlocked| async move {
+                self.library.await_loaded(&mut unlocked).await;
+                gate_inner.outer_loop(
+                    &mut unlocked,
+                    targets,
+                    &GateCancel::none(),
+                    &mut state,
+                    |locks, passes, state| {
+                        Box::pin(async move {
+                            let (this, key, detail) = state;
+                            let note_read = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let key_owned = key.clone();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.read_note_with_pass(&child, &key_owned)
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            let note = match note_read {
+                                Ok(Some(note)) => note,
+                                Ok(None) => return Ok(Err(NO_MOVE.to_string())),
+                                Err(why) => return Ok(Err(why)),
+                            };
+                            let Some(record) = note.kept_move.clone() else {
+                                return Ok(Err(NO_MOVE.to_string()));
+                            };
+                            let Some(_songs) = this
+                                .executor
+                                .claim_songs(&[&record.target_path, &note.original_path])
+                            else {
+                                return Ok(Err(LibraryActionExecutor::BUSY_TEXT.to_string()));
+                            };
+                            let _share = if this.write_gate.is_some() {
+                                Some(locks.write_share_owned().await)
+                            } else {
+                                None
+                            };
+                            // Read again under the claims: a step that ran before them may have changed it.
+                            let note_read = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let key_owned = key.clone();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.read_note_with_pass(&child, &key_owned)
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            let note = match note_read {
+                                Ok(Some(note)) => note,
+                                Ok(None) => return Ok(Err(NO_MOVE.to_string())),
+                                Err(why) => return Ok(Err(why)),
+                            };
+                            let Some(record) = note.kept_move.clone() else {
+                                return Ok(Err(NO_MOVE.to_string()));
+                            };
+                            let Some(root) = this.root_for(&note.original_path) else {
+                                return Ok(Err(
+                                    "The file's original folder is outside the library.".to_string()
+                                ));
+                            };
+                            if let Err(why) = this.paths_ok(key, &note, &root) {
+                                return Ok(Err(why));
+                            }
+                            match this.state_of(key) {
+                                FileState::There { .. } => {}
+                                FileState::Gone => {
+                                    let child = passes.for_child();
+                                    let note_file = format!(
+                                        "{key}{}",
+                                        LibraryActionQuarantine::MANIFEST_SUFFIX
+                                    );
+                                    let del = gated_fs::run_blocking(move || {
+                                        match gated_fs::remove_file(&child, &note_file) {
+                                            Ok(()) => Ok(()),
+                                            Err(err) if err.is_not_found() => Ok(()),
+                                            Err(err) => Err(err),
+                                        }
+                                    })
+                                    .await;
+                                    if let Err(why) = del {
+                                        warn!("The note of {key} could not be deleted: {why}");
+                                    }
+                                    this.cache.lock().forget(key);
+                                    return Ok(Err(OTHER_GONE.to_string()));
+                                }
+                                FileState::Unreadable(why) => {
+                                    return Ok(Err(could_not_read(key, &why)));
+                                }
+                            }
+                            let place = match this.place_of(&record) {
+                                Ok(place) => place,
+                                Err(why) => return Ok(Err(why)),
+                            };
+                            let marked_back = match this.state_of(&record.target_trash) {
+                                FileState::There { .. } if place == Place::Other => {
+                                    return Ok(Err(CHANGED_SINCE.to_string()));
+                                }
+                                FileState::There { .. } => false,
+                                FileState::Gone if place == Place::MovedIn => {
+                                    return Ok(Err(OLD_GONE.to_string()));
+                                }
+                                FileState::Gone => true,
+                                FileState::Unreadable(why) => {
+                                    return Ok(Err(could_not_read(&record.target_trash, &why)));
+                                }
+                            };
+                            if !marked_back {
+                                match this
+                                    .marked_copy_back(passes, &record, place, &root, detail)
+                                    .await
+                                {
+                                    Ok(()) => {}
+                                    Err(StageError::Gate(err)) => return Err(Exit::from(err)),
+                                    Err(StageError::Message(why)) => return Ok(Err(why)),
+                                }
+                            }
+                            let audio = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let key_owned = key.clone();
+                                let root_owned = root.clone();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.restore_with_pass(&child, &key_owned, Some(&root_owned))
+                                })
+                                .await
+                                .map_err(Exit::from)?
+                            };
+                            if !audio.moved {
+                                this.journal.flush();
+                                return Ok(Err(format!(
+                                    "Put back the marked copy, but the best-sounding copy is still in the trash: {}.",
+                                    audio.error.unwrap_or_default()
+                                )));
+                            }
+                            this.relink(audio.mappings.as_deref(), &note.original_path, passes)
+                                .await;
+                            this.journal.complete(
+                                &record.audio_key,
+                                StoredActionState::Restored,
+                                Some(detail),
+                                None,
+                                None,
+                                None,
+                            );
+                            this.journal.flush();
+                            this.cache.lock().forget(key);
+                            info!(
+                                "Put back {} and {} as they were",
+                                record.target_path, note.original_path
+                            );
+                            if note.kept_carry.as_ref().is_some_and(KeptCarry::has_work) {
+                                this.spawn_hand_back(key.clone());
+                            }
+                            Ok(Ok(()))
+                        })
+                    },
+                )
+                .await
+            })
+            .await;
+        match outcome {
+            LoopOutcome::Done(result) => result,
+            LoopOutcome::GateClosed(wait) => Err(wait.line),
+            LoopOutcome::JudgedError(err) => Err(format!("Could not put it back: {err}.")),
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => Err("Octo is stopping.".to_string()),
         }
-        let place = self.place_of(&record)?;
-        let marked_back = match self.state_of(&record.target_trash) {
-            FileState::There { .. } if place == Place::Other => return Err(CHANGED_SINCE.to_string()),
-            FileState::There { .. } => false,
-            FileState::Gone if place == Place::MovedIn => return Err(OLD_GONE.to_string()),
-            FileState::Gone => true,
-            FileState::Unreadable(why) => return Err(could_not_read(&record.target_trash, &why)),
-        };
-        if !marked_back {
-            self.marked_copy_back(&record, place, &root, detail).await?;
-        }
-        let audio = store_file::blocking(|| self.quarantine.restore(key, Some(&root)));
-        if !audio.moved {
-            self.journal.flush();
-            return Err(format!(
-                "Put back the marked copy, but the best-sounding copy is still in the trash: {}.",
-                audio.error.unwrap_or_default()
-            ));
-        }
-        self.relink(audio.mappings.as_deref(), &note.original_path).await;
-        self.journal.complete(
-            &record.audio_key,
-            LibraryActionState::Restored,
-            Some(detail),
-            None,
-            None,
-            None,
-        );
-        self.journal.flush();
-        self.cache.lock().forget(key);
-        info!(
-            "Put back {} and {} as they were",
-            record.target_path, note.original_path
-        );
-        // What the run's end carried onto the kept copy comes off it again.
-        if note.kept_carry.as_ref().is_some_and(KeptCarry::has_work) {
-            self.spawn_hand_back(key.to_string());
-        }
-        Ok(())
     }
 
     /// The marked copy's half of a Put back: the moved-in file set aside, the marked copy back
@@ -1923,11 +2427,12 @@ impl KeepMarks {
     /// entry marked put back.
     async fn marked_copy_back(
         &self,
+        passes: &PassSet,
         record: &KeptMove,
         place: Place,
         root: &str,
         detail: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), StageError> {
         let path = Path::new(&record.target_path);
         let aside = path.with_file_name(format!(
             "{STAGING_PREFIX}back-{}.{}",
@@ -1937,28 +2442,70 @@ impl KeepMarks {
                 .unwrap_or_default()
         ));
         let set_aside = place == Place::MovedIn;
-        if set_aside {
-            std::fs::rename(path, &aside).map_err(|e| format!("Could not put it back: {e}."))?;
-        }
-        let restored = store_file::blocking(|| self.quarantine.restore(&record.target_trash, Some(root)));
-        if !restored.moved {
-            if set_aside {
-                let _ = std::fs::rename(&aside, path);
+        let aside_receipt = if set_aside {
+            let child = passes.for_child();
+            let path_owned = path.to_path_buf();
+            let aside_owned = aside.clone();
+            Some(
+                gated_fs::run_blocking(move || gated_fs::rename(&child, &path_owned, &aside_owned))
+                    .await
+                    .map_err(StageError::Gate)?,
+            )
+        } else {
+            None
+        };
+        let restored = {
+            let child = passes.for_child();
+            let quarantine = Arc::clone(&self.quarantine);
+            let trash_owned = record.target_trash.clone();
+            let root_owned = root.to_string();
+            gated_fs::run_blocking(move || {
+                quarantine.restore_with_pass(&child, &trash_owned, Some(&root_owned))
+            })
+            .await
+        };
+        let restored = match restored {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(receipt) = aside_receipt
+                    && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                {
+                    let target_for_log = record.target_path.clone();
+                    if let Err(undo_err) = gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                    {
+                        warn!(
+                            "Could not restore staged file back to {target_for_log} after restore error: {undo_err}"
+                        );
+                    }
+                }
+                return Err(StageError::Gate(err));
             }
-            return Err(format!(
+        };
+        if !restored.moved {
+            if let Some(receipt) = aside_receipt {
+                let target_for_log = record.target_path.clone();
+                if let Err(undo_err) = gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await {
+                    warn!(
+                        "Could not restore staged file back to {target_for_log} after restore refusal: {undo_err}"
+                    );
+                }
+            }
+            return Err(StageError::Message(format!(
                 "Could not put back the marked copy: {}.",
                 restored.error.unwrap_or_default()
-            ));
+            )));
         }
         if set_aside {
             // A copy made here; the best-sounding copy's own file comes out of the trash next.
-            let _ = std::fs::remove_file(&aside);
+            let child = passes.for_child();
+            let aside_owned = aside.clone();
+            let _ = gated_fs::run_blocking(move || gated_fs::remove_file(&child, &aside_owned)).await;
         }
-        self.relink(restored.mappings.as_deref(), &record.target_path)
+        self.relink(restored.mappings.as_deref(), &record.target_path, passes)
             .await;
         self.journal.complete(
             &record.target_key,
-            LibraryActionState::Restored,
+            StoredActionState::Restored,
             Some(detail),
             None,
             None,
@@ -2031,7 +2578,6 @@ impl KeepMarks {
     /// another's.
     async fn undo_uncommitted(&self, aside_trash: &str, routed: bool) -> Undone {
         self.hold(HoldAt::Uncommitted).await;
-        let root = self.resolver.music_root();
         let _claim = if routed {
             None
         } else {
@@ -2040,89 +2586,215 @@ impl KeepMarks {
                 None => return Undone::Busy,
             }
         };
-        let read = |kept: &KeepMarks| -> Result<(QuarantineManifest, KeptAside), Undone> {
-            let note = match kept.read(aside_trash) {
-                Ok(Some(note)) => note,
-                Ok(None) => {
-                    return Err(Undone::Left(
-                        "The file is no longer in the server's trash.".to_string(),
-                    ));
-                }
-                Err(why) => return Err(Undone::Left(could_not_read(aside_trash, &why))),
-            };
-            match note.kept_aside.clone() {
-                Some(aside) if aside.audio_trash.is_none() && (routed || aside.owner != kept.owner) => {
-                    Ok((note, aside))
-                }
-                _ => Err(Undone::Left(NO_MOVE.to_string())),
+        let gate = self.gate_parts().gate;
+        let gate_inner = Arc::clone(&gate);
+        let targets = self.gate_targets();
+        let mut state = (self, aside_trash, routed);
+        let outcome = gate
+            .run_root(|mut unlocked| async move {
+                self.library.await_loaded(&mut unlocked).await;
+                gate_inner.outer_loop(
+                    &mut unlocked,
+                    targets,
+                    &GateCancel::none(),
+                    &mut state,
+                    |locks, passes, state| {
+                        Box::pin(async move {
+                            let (this, aside_trash, routed) = *state;
+                            let read_note = |passes: &PassSet| {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let trash_owned = aside_trash.to_string();
+                                let owner = this.owner.clone();
+                                async move {
+                                    let note_res = gated_fs::run_blocking(move || {
+                                        quarantine.read_note_with_pass(&child, &trash_owned)
+                                    })
+                                    .await
+                                    .map_err(Exit::from)?;
+                                    let note = match note_res {
+                                        Ok(Some(note)) => note,
+                                        Ok(None) => {
+                                            return Ok::<_, Exit>(Err(Undone::Left(
+                                                "The file is no longer in the server's trash.".to_string(),
+                                            )));
+                                        }
+                                        Err(why) => {
+                                            return Ok::<_, Exit>(Err(Undone::Left(could_not_read(
+                                                aside_trash,
+                                                &why,
+                                            ))));
+                                        }
+                                    };
+                                    match note.kept_aside.clone() {
+                                        Some(aside)
+                                            if aside.audio_trash.is_none()
+                                                && (routed || aside.owner != owner) =>
+                                        {
+                                            Ok(Ok((note, aside)))
+                                        }
+                                        _ => Ok(Err(Undone::Left(NO_MOVE.to_string()))),
+                                    }
+                                }
+                            };
+                            let (note, aside) = match read_note(passes).await? {
+                                Ok(found) => found,
+                                Err(left) => return Ok(left),
+                            };
+                            let target_path = note.original_path.clone();
+                            let Some(_songs) =
+                                this.executor.claim_songs(&[&target_path, &aside.audio_path])
+                            else {
+                                return Ok(Undone::Busy);
+                            };
+                            let _share = if this.write_gate.is_some() {
+                                Some(locks.write_share_owned().await)
+                            } else {
+                                None
+                            };
+                            let (note, aside) = match read_note(passes).await? {
+                                Ok(found) => found,
+                                Err(left) => return Ok(left),
+                            };
+                            let Some(root) = this.root_for(&note.original_path) else {
+                                return Ok(Undone::Left(
+                                    "The file's original folder is outside the library.".to_string(),
+                                ));
+                            };
+                            if let Err(why) = this.paths_ok(aside_trash, &note, &root) {
+                                return Ok(Undone::Left(why));
+                            }
+                            match this.state_of(&aside.audio_path) {
+                                FileState::There { .. } => {}
+                                FileState::Gone => {
+                                    warn!(
+                                        "A move into {target_path} stopped part way, but the best-sounding copy is not at {}, so nothing was touched; the marked copy stays in the trash.",
+                                        aside.audio_path
+                                    );
+                                    return Ok(Undone::Left(OTHER_GONE.to_string()));
+                                }
+                                FileState::Unreadable(why) => {
+                                    return Ok(Undone::Left(could_not_read(&aside.audio_path, &why)));
+                                }
+                            }
+                            let aside_info = match this.state_of(&target_path) {
+                                FileState::Gone => None,
+                                FileState::Unreadable(why) => {
+                                    return Ok(Undone::Left(could_not_read(&target_path, &why)));
+                                }
+                                FileState::There { .. } => {
+                                    let (marked, target_stamp) = {
+                                        let child = passes.for_child();
+                                        let aside_str = aside_trash.to_string();
+                                        let target_str = target_path.clone();
+                                        gated_fs::run_blocking(move || {
+                                            let marked = file_stamp_with_pass(&child, &aside_str).ok();
+                                            let now = file_stamp_with_pass(&child, &target_str);
+                                            Ok::<_, GatedFsError>((marked, now))
+                                        })
+                                        .await
+                                        .map_err(Exit::from)?
+                                    };
+                                    let ours = target_stamp.is_ok_and(|now| {
+                                        now.same_as(&aside.staged())
+                                            || match aside.post_stamp() {
+                                                Some(post) => now.same_as(&post),
+                                                None => stamped_by_the_move(&now, &aside, marked.as_ref()),
+                                            }
+                                    });
+                                    if !ours {
+                                        warn!(
+                                            "{target_path} is not the file Octo moved in, so it was left as it is; the marked copy stays in the trash."
+                                        );
+                                        return Ok(Undone::Left(CHANGED_SINCE.to_string()));
+                                    }
+                                    let target_owned = PathBuf::from(&target_path);
+                                    let aside_path = aside_sibling_path(&target_owned);
+                                    let child = passes.for_child();
+                                    let aside_owned = aside_path.clone();
+                                    let receipt = gated_fs::run_blocking(move || {
+                                        gated_fs::rename(&child, &target_owned, &aside_owned)
+                                    })
+                                    .await
+                                    .map_err(Exit::from)?;
+                                    Some((aside_path, receipt))
+                                }
+                            };
+                            let restored = {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&this.quarantine);
+                                let trash_owned = aside_trash.to_string();
+                                let root_owned = root.clone();
+                                gated_fs::run_blocking(move || {
+                                    quarantine.restore_with_pass(&child, &trash_owned, Some(&root_owned))
+                                })
+                                .await
+                            };
+                            let restored = match restored {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    if let Some((_, receipt)) = aside_info
+                                        && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                                    {
+                                        let target_for_log = target_path.clone();
+                                        if let Err(undo_err) =
+                                            gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                                        {
+                                            warn!(
+                                                "Could not restore staged file back to {target_for_log} after restore error: {undo_err}"
+                                            );
+                                        }
+                                    }
+                                    return Err(Exit::from(err));
+                                }
+                            };
+                            if !restored.moved {
+                                if let Some((_, receipt)) = aside_info {
+                                    let target_for_log = target_path.clone();
+                                    if let Err(undo_err) =
+                                        gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                                    {
+                                        warn!(
+                                            "Could not restore staged file back to {target_for_log} after restore refusal: {undo_err}"
+                                        );
+                                    }
+                                }
+                                let why = format!(
+                                    "Could not put back the marked copy: {}.",
+                                    restored.error.unwrap_or_default()
+                                );
+                                warn!("{why}");
+                                return Ok(Undone::Left(why));
+                            }
+                            if let Some((aside_path, _receipt)) = aside_info {
+                                let child = passes.for_child();
+                                let _ = gated_fs::run_blocking(move || {
+                                    gated_fs::remove_file(&child, &aside_path)
+                                })
+                                .await;
+                            }
+                            this.relink(restored.mappings.as_deref(), &target_path, passes)
+                                .await;
+                            this.fail_rows(aside_trash);
+                            info!(
+                                "Put back {target_path} and {} as they were after a stopped move",
+                                aside.audio_path
+                            );
+                            Ok(Undone::Done)
+                        })
+                    },
+                )
+                .await
+            })
+            .await;
+        match outcome {
+            LoopOutcome::Done(undone) => undone,
+            LoopOutcome::GateClosed(wait) => Undone::Left(wait.line),
+            LoopOutcome::JudgedError(err) => Undone::Left(format!("Could not put it back: {err}.")),
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                Undone::Left("Octo is stopping.".to_string())
             }
-        };
-        let (note, aside) = match read(self) {
-            Ok(found) => found,
-            Err(left) => return left,
-        };
-        let target_path = note.original_path.clone();
-        let Some(_songs) = self.executor.claim_songs(&[&target_path, &aside.audio_path]) else {
-            return Undone::Busy;
-        };
-        let _share = self.write_share().await;
-        let (note, aside) = match read(self) {
-            Ok(found) => found,
-            Err(left) => return left,
-        };
-        if let Err(why) = self.paths_ok(aside_trash, &note, &root) {
-            return Undone::Left(why);
         }
-        match self.state_of(&aside.audio_path) {
-            FileState::There { .. } => {}
-            FileState::Gone => {
-                warn!(
-                    "A move into {target_path} stopped part way, but the best-sounding copy is not at {}, so nothing was touched; the marked copy stays in the trash.",
-                    aside.audio_path
-                );
-                return Undone::Left(OTHER_GONE.to_string());
-            }
-            FileState::Unreadable(why) => return Undone::Left(could_not_read(&aside.audio_path, &why)),
-        }
-        match self.state_of(&target_path) {
-            FileState::Gone => {}
-            FileState::Unreadable(why) => return Undone::Left(could_not_read(&target_path, &why)),
-            FileState::There { .. } => {
-                let marked = FileStamp::of(aside_trash).ok();
-                let ours = FileStamp::of(&target_path).is_ok_and(|now| {
-                    now.same_as(&aside.staged())
-                        || match aside.post_stamp() {
-                            Some(post) => now.same_as(&post),
-                            None => stamped_by_the_move(&now, &aside, marked.as_ref()),
-                        }
-                });
-                if !ours {
-                    warn!(
-                        "{target_path} is not the file Octo moved in, so it was left as it is; the marked copy stays in the trash."
-                    );
-                    return Undone::Left(CHANGED_SINCE.to_string());
-                }
-                if let Err(e) = std::fs::remove_file(&target_path) {
-                    return Undone::Left(format!("Could not put it back: {e}."));
-                }
-            }
-        }
-        let restored = store_file::blocking(|| self.quarantine.restore(aside_trash, Some(&root)));
-        if !restored.moved {
-            let why = format!(
-                "Could not put back the marked copy: {}.",
-                restored.error.unwrap_or_default()
-            );
-            warn!("{why}");
-            return Undone::Left(why);
-        }
-        self.relink(restored.mappings.as_deref(), &target_path).await;
-        self.fail_rows(aside_trash);
-        info!(
-            "Put back {target_path} and {} as they were after a stopped move",
-            aside.audio_path
-        );
-        Undone::Done
     }
 
     /// Both journal entries of the move whose marked copy waited at `aside_trash` end Failed.
@@ -2142,7 +2814,7 @@ impl KeepMarks {
         }) {
             self.journal.complete(
                 &row.key,
-                LibraryActionState::Failed,
+                StoredActionState::Failed,
                 Some(STOPPED_PART_WAY),
                 None,
                 None,
@@ -2152,13 +2824,48 @@ impl KeepMarks {
         self.journal.flush();
     }
 
-    /// Removes the hidden copies a move makes beside a song (`.octo-keep-…`), which a stop part
+    /// Removes the hidden copies a move makes beside a song (`.octo-keep-*`), which a stop part
     /// way leaves behind. Run at startup, when no move is going. Answers how many went.
     pub async fn sweep_staging(&self) -> usize {
-        let root = PathBuf::from(self.resolver.music_root());
-        tokio::task::spawn_blocking(move || sweep_staging_under(&root))
-            .await
-            .unwrap_or(0)
+        let gate = self.gate_parts().gate;
+        let gate_inner = Arc::clone(&gate);
+        let roots: Vec<PathBuf> = self.allowed_roots().into_iter().map(PathBuf::from).collect();
+        let targets = self.gate_targets();
+        let mut state = roots;
+        let outcome = gate
+            .run_root(|mut unlocked| async move {
+                gate_inner
+                    .outer_loop(
+                        &mut unlocked,
+                        targets,
+                        &GateCancel::none(),
+                        &mut state,
+                        |_locks, passes, roots| {
+                            let roots = roots.clone();
+                            let child_passes = passes.for_child();
+                            Box::pin(async move {
+                                let removed = tokio::task::spawn_blocking(move || {
+                                    roots.iter().try_fold(0usize, |sum, root| {
+                                        sweep_staging_with_pass(&child_passes, root).map(|n| sum + n)
+                                    })
+                                })
+                                .await
+                                .unwrap_or(Ok(0))
+                                .map_err(Exit::from)?;
+                                Ok(removed)
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+        match outcome {
+            LoopOutcome::Done(removed) => removed,
+            LoopOutcome::GateClosed(_)
+            | LoopOutcome::JudgedError(_)
+            | LoopOutcome::GateCancelled
+            | LoopOutcome::TakenBack => 0,
+        }
     }
 
     // ---- the end of a run -----------------------------------------------------------------
@@ -2199,7 +2906,6 @@ impl KeepMarks {
         let Some(_claim) = self.try_claim(&key) else {
             return (String::new(), Finished::Skipped);
         };
-        let root = self.resolver.music_root();
         let Ok(Some(note)) = self.read(&key) else {
             return (String::new(), Finished::Skipped);
         };
@@ -2210,6 +2916,9 @@ impl KeepMarks {
         if record.finished || (others_only && record.owner == self.owner) {
             return (target, Finished::Skipped);
         }
+        let Some(root) = self.root_for(&note.original_path) else {
+            return (target, Finished::Skipped);
+        };
         if self.paths_ok(&key, &note, &root).is_err() {
             return (target, Finished::Skipped);
         }
@@ -2270,7 +2979,7 @@ impl KeepMarks {
                 Ok(()) => {
                     self.journal.complete(
                         &record.target_key,
-                        LibraryActionState::Failed,
+                        StoredActionState::Failed,
                         Some(NOT_KEPT),
                         None,
                         Some(false),
@@ -2361,10 +3070,10 @@ impl KeepMarks {
             .journal
             .recent(usize::MAX)
             .iter()
-            .any(|row| row.key == key && row.state == LibraryActionState::Pending);
+            .any(|row| row.key == key && row.state == StoredActionState::Pending);
         if pending {
             self.journal
-                .complete(key, LibraryActionState::Applied, Some(detail), None, None, None);
+                .complete(key, StoredActionState::Applied, Some(detail), None, None, None);
             self.journal.flush();
         }
     }
@@ -2481,16 +3190,71 @@ impl KeepMarks {
         let _starting = Running(Arc::clone(&self.starting));
         tokio::select! {
             _ = stop.cancelled() => {}
-            () = self.start_work() => {}
+            () = self.start_work(&stop) => {}
         }
     }
 
-    async fn start_work(self: &Arc<Self>) {
-        let walk_began = Utc::now();
-        self.hold(HoldAt::StartWalk).await;
-        let me = Arc::clone(self);
-        let root = self.resolver.music_root();
-        let Ok(walk) = tokio::task::spawn_blocking(move || me.start_disk(&root, walk_began)).await else {
+    async fn start_work(self: &Arc<Self>, stop: &CancellationToken) {
+        let gate = self.gate_parts().gate;
+        let gate_inner = Arc::clone(&gate);
+        let cancel = GateCancel::none().with_run(stop.clone());
+        let targets = self.gate_targets();
+        let walk = gate
+            .run_root(|mut unlocked| async move {
+                // Wait for startup adoption to finish claiming pending journal rows before walking.
+                let reconciled = self.journal.reconciled();
+                let ready = reconciled.wait_for(&mut unlocked, |done| *done);
+                tokio::select! {
+                    _ = stop.cancelled() => return None,
+                    _ = ready => {}
+                }
+                self.library.await_loaded(&mut unlocked).await;
+
+                loop {
+                    let walk_began = Utc::now();
+                    self.hold(HoldAt::StartWalk).await;
+                    let mut state = (Arc::clone(self), walk_began);
+                    let outcome = gate_inner
+                        .outer_loop(
+                            &mut unlocked,
+                            targets,
+                            &cancel,
+                            &mut state,
+                            |_locks, _passes, state| {
+                                let me = Arc::clone(&state.0);
+                                let began = state.1;
+                                Box::pin(async move {
+                                    let roots = me.allowed_roots();
+                                    let walk =
+                                        tokio::task::spawn_blocking(move || me.start_disk(&roots, began))
+                                            .await
+                                            .map_err(|e| {
+                                                Exit::Judge(anyhow::anyhow!("start disk failed: {e}"))
+                                            })?;
+                                    Ok(walk)
+                                })
+                            },
+                        )
+                        .await;
+                    match outcome {
+                        LoopOutcome::Done(walk) => return Some(walk),
+                        LoopOutcome::GateClosed(_) => {
+                            if gate_inner
+                                .await_free(&mut unlocked, targets, &cancel)
+                                .await
+                                .is_err()
+                            {
+                                return None;
+                            }
+                        }
+                        LoopOutcome::JudgedError(_) | LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                            return None;
+                        }
+                    }
+                }
+            })
+            .await;
+        let Some(walk) = walk else {
             return;
         };
         self.cache.lock().learn(&walk);
@@ -2499,19 +3263,23 @@ impl KeepMarks {
     }
 
     /// The start pass's disk work, on the blocking pool: notes whose file never moved deleted,
-    /// one walk, the trash's note index filled, every move's marked copy named its move, moves
-    /// made before this build given notes, copies put back whose note could not be renamed found,
-    /// and the journal's keep-marks entries no note names settled. Answers what the walk found.
-    fn start_disk(&self, root: &str, walk_began: DateTime<Utc>) -> KeptWalk {
-        let unmoved = self.quarantine.forget_unmoved(root, walk_began);
+    /// one walk across all allowed roots, the trash's note index filled, every move's marked copy
+    /// named its move, moves made before this build given notes, copies put back whose note could
+    /// not be renamed found, and the journal's keep-marks entries no note names settled. Answers
+    /// what the walk found.
+    fn start_disk(&self, roots: &[String], walk_began: DateTime<Utc>) -> KeptWalk {
+        let unmoved: usize = roots
+            .iter()
+            .map(|root| self.quarantine.forget_unmoved(root, walk_began))
+            .sum();
         if unmoved > 0 {
             info!("Deleted {unmoved} trash note(s) whose files never moved");
         }
-        let mut walk = self.quarantine.walk_kept(root);
-        self.quarantine.fill_index(root, &self.journal);
+        let mut walk = self.quarantine.walk_kept_roots(roots);
+        self.quarantine.fill_index_roots(roots, &self.journal);
         self.name_moves(&walk);
         if self.backfill(&walk) > 0 {
-            walk = self.quarantine.walk_kept(root);
+            walk = self.quarantine.walk_kept_roots(roots);
         }
         self.settle_restored(&mut walk);
         let leftover = self.leftover_rows(&walk, walk_began);
@@ -2582,10 +3350,10 @@ impl KeepMarks {
             let (Some(marked), Some(best)) = (marked, best) else {
                 continue;
             };
-            let placed = marked.state == LibraryActionState::Applied
-                || (marked.state == LibraryActionState::Pending
+            let placed = marked.state == StoredActionState::Applied
+                || (marked.state == StoredActionState::Pending
                     && marked.revealed_path.as_deref().is_some_and(there));
-            if best.state != LibraryActionState::Applied || !placed {
+            if best.state != StoredActionState::Applied || !placed {
                 continue;
             }
             let (Some(audio_trash), Some(target_trash), Some(target_path), Some(audio_path)) = (
@@ -2613,9 +3381,8 @@ impl KeepMarks {
                     title: marked.title.clone(),
                     artist: marked.artist.clone(),
                     album: marked.album.clone(),
-                    finished: marked.state == LibraryActionState::Applied
-                        && marked.history_kept == Some(true),
-                    from_applied_row: marked.state == LibraryActionState::Applied,
+                    finished: marked.state == StoredActionState::Applied && marked.history_kept == Some(true),
+                    from_applied_row: marked.state == StoredActionState::Applied,
                     ..KeptMove::default()
                 };
                 record.set_stamp(stamp);
@@ -2716,7 +3483,7 @@ impl KeepMarks {
             .recent(usize::MAX)
             .into_iter()
             .filter(|row| {
-                row.state == LibraryActionState::Pending
+                row.state == StoredActionState::Pending
                     && row.key.contains(KEEP_MARKS_MARK)
                     && row.at_utc < walk_began
                     && !named.contains(&row.key)
@@ -2792,11 +3559,13 @@ impl KeepMarks {
         let Some(_claim) = self.try_claim(trash_path) else {
             return;
         };
-        let root = self.resolver.music_root();
         let Ok(Some(note)) = self.read(trash_path) else {
             return;
         };
         let Some(carry) = note.kept_carry.clone() else {
+            return;
+        };
+        let Some(root) = self.root_for(&note.original_path) else {
             return;
         };
         if carry.done || carry.owner == self.owner || self.paths_ok(trash_path, &note, &root).is_err() {
@@ -2922,6 +3691,10 @@ impl KeepMarks {
 
     /// Holds the next step at `at` until the test lets it go.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     pub(crate) fn hold_at(&self, at: HoldAt) -> Held {
         let (reached_tx, reached) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
@@ -3145,24 +3918,35 @@ fn rewrite_notes(title: &str, rewrite: &Rewrite) -> Vec<String> {
 /// The hidden copies a move makes beside a song.
 const STAGING_PREFIX: &str = ".octo-keep-";
 
-/// Every `.octo-keep-…` file under `root`, removed; links are never followed. Answers how many.
-pub fn sweep_staging_under(root: &Path) -> usize {
+/// Every `.octo-keep-*` file under `root`, removed through `passes`; links are never followed.
+pub fn sweep_staging_with_pass(passes: &PassSet, root: &Path) -> Result<usize, GatedFsError> {
     let mut removed = 0;
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
+        let entries = match gated_fs::read_dir(passes, &folder) {
+            Ok(entries) => entries,
+            Err(err) if err.is_stale() || err.is_needs_gate() => return Err(err),
+            Err(err) if err.as_root_file().is_some_and(|e| e.is_lost_disk()) => return Err(err),
+            Err(_) => continue,
         };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
+        for entry in entries {
+            let path = folder.join(&entry.name);
+            let kind = match entry.kind {
+                Some(kind) => kind,
+                None => match gated_fs::lstat(passes, &path) {
+                    Ok(stat) => stat.kind,
+                    Err(err) if err.is_stale() || err.is_needs_gate() => return Err(err),
+                    Err(err) if err.as_root_file().is_some_and(|e| e.is_lost_disk()) => return Err(err),
+                    Err(_) => continue,
+                },
             };
-            let path = entry.path();
-            if kind.is_dir() {
+            if kind == EntryKind::Dir {
                 folders.push(path);
-            } else if kind.is_file() && entry.file_name().to_string_lossy().starts_with(STAGING_PREFIX) {
-                match std::fs::remove_file(&path) {
+            } else if kind == EntryKind::File && entry.name.to_string_lossy().starts_with(STAGING_PREFIX) {
+                match gated_fs::remove_file(passes, &path) {
                     Ok(()) => removed += 1,
+                    Err(err) if err.is_stale() || err.is_needs_gate() => return Err(err),
+                    Err(err) if err.as_root_file().is_some_and(|e| e.is_lost_disk()) => return Err(err),
                     Err(e) => warn!("Could not remove {}: {e}", path.display()),
                 }
             }
@@ -3171,7 +3955,106 @@ pub fn sweep_staging_under(root: &Path) -> usize {
     if removed > 0 {
         info!("Removed {removed} copy(ies) a stopped move left beside songs");
     }
+    Ok(removed)
+}
+
+/// Test-only helper for sweeping an unrooted temporary directory without a live gate pass.
+#[cfg(test)]
+pub fn sweep_staging_under(root: &Path) -> usize {
+    let _allow = crate::services::gate::UNROOTED.allow(root);
+    let mut removed = 0;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = gated_fs::unrooted_sync(&folder, |path| {
+            let mut found = Vec::new();
+            for entry in std::fs::read_dir(path)?.flatten() {
+                if let Ok(kind) = entry.file_type() {
+                    found.push((entry.path(), entry.file_name(), kind.is_dir(), kind.is_file()));
+                }
+            }
+            Ok(found)
+        });
+        let Ok(entries) = entries else {
+            continue;
+        };
+        for (path, name, is_dir, is_file) in entries {
+            if is_dir {
+                folders.push(path);
+            } else if is_file
+                && name.to_string_lossy().starts_with(STAGING_PREFIX)
+                && gated_fs::unrooted_remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
     removed
+}
+
+fn aside_sibling_path(path: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if ext.is_empty() {
+        path.with_file_name(format!("{STAGING_PREFIX}back-{}", uuid::Uuid::new_v4().simple()))
+    } else {
+        path.with_file_name(format!(
+            "{STAGING_PREFIX}back-{}.{ext}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+}
+
+/// Moves `target_path` aside to a unique sibling before restoring `trash_path`; removes the aside
+/// file only once `restore_with_pass` reports `moved == true`, and calls non-replacing
+/// `gated_fs::undo_move` on failure or non-lost-disk error, leaving `target_path` untouched if
+/// another file already occupies it.
+pub fn rollback_target_from_trash(
+    passes: &PassSet,
+    quarantine: &LibraryActionQuarantine,
+    target_path: &Path,
+    trash_path: &str,
+    music_root: &str,
+) -> Result<QuarantineResult, GatedFsError> {
+    let aside_path = aside_sibling_path(target_path);
+    let aside_receipt = match gated_fs::rename(passes, target_path, &aside_path) {
+        Ok(receipt) => Some(receipt),
+        Err(err) if err.is_not_found() => None,
+        Err(err) => return Err(err),
+    };
+    let restored = quarantine.restore_with_pass(passes, trash_path, Some(music_root));
+    match restored {
+        Ok(res) if res.moved => {
+            if aside_receipt.is_some() {
+                let _ = gated_fs::remove_file(passes, &aside_path);
+            }
+            Ok(res)
+        }
+        Ok(res) => {
+            if let Some(receipt) = aside_receipt
+                && let Err(undo_err) = gated_fs::undo_move(&receipt)
+            {
+                warn!(
+                    "Could not restore staged file back to {} after restore refusal: {undo_err}",
+                    target_path.display()
+                );
+            }
+            Ok(res)
+        }
+        Err(err) => {
+            if let Some(receipt) = aside_receipt
+                && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                && let Err(undo_err) = gated_fs::undo_move(&receipt)
+            {
+                warn!(
+                    "Could not restore staged file back to {} after restore error: {undo_err}",
+                    target_path.display()
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 fn file_name(path: &str) -> String {

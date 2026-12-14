@@ -11,7 +11,7 @@ use axum::response::Response;
 use octo_core::common::dotnet::{is_blank, utf16_len};
 use octo_core::json::dom::{Node, offset_to_line_column};
 use octo_core::settings::JsonObject;
-use octo_core::settings::writer::{VersionedFile, VersionedWriteError, to_indented_json};
+use octo_core::settings::writer::{ReplaceWithError, VersionedFile, VersionedWriteError, to_indented_json};
 use serde_json::json;
 use tracing::{error, info, warn};
 
@@ -148,7 +148,7 @@ pub async fn put_settings_file(
     if is_blank(&body) {
         return error_json(StatusCode::BAD_REQUEST, EMPTY_WORDS);
     }
-    let mut parsed = match Node::parse_located(&body) {
+    let parsed = match Node::parse_located(&body) {
         Ok(Node::Object(map)) => map,
         Ok(_) => return error_json(StatusCode::BAD_REQUEST, NOT_AN_OBJECT_WORDS),
         Err(e) => {
@@ -164,47 +164,72 @@ pub async fn put_settings_file(
         }
     };
 
-    let existing = match read_settings_file(&state) {
-        Ok(read) if read.source != "unreadable" => read.object,
-        _ => running_secrets(&state),
-    };
-    if let Some(elsewhere) = secret_sent_elsewhere(&parsed, |section, name| {
-        state.settings.raw(&format!("{section}:{name}"))
-    }) {
-        return error_json(StatusCode::BAD_REQUEST, &elsewhere);
-    }
-    restore_secret_placeholders(&mut parsed, &existing);
-    if let Some(typed) = secret_typed_into_placeholder(&parsed) {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            &format!("Retype the whole {typed}; it was added to the hidden placeholder."),
-        );
-    }
-    if let Some(user) = session_key_typed_into_placeholder(&parsed) {
-        return error_json(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "Connect {user} to Last.fm again, or paste their whole session key; it was added to the hidden placeholder."
-            ),
-        );
-    }
-    normalize_saved_addresses(&mut parsed);
-    let bytes = utf16_len(&to_indented_json(&parsed));
-    match state.settings_writer.replace_if(expected.as_deref(), &parsed) {
-        Ok(version) => {
+    let writer = std::sync::Arc::clone(&state.settings_writer);
+    let settings_store = std::sync::Arc::clone(&state.settings);
+    let state_for_fallback = state.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        let written = writer.replace_if_with(expected.as_deref(), |file| {
+            let mut next = parsed;
+            octo_core::settings::writer::canonical_sections(&mut next);
+            let read = classify(file.clone());
+            let mut existing = if read.source != "unreadable" {
+                read.object
+            } else {
+                running_secrets(&state_for_fallback)
+            };
+            octo_core::settings::writer::canonical_sections(&mut existing);
+            if let Some(elsewhere) = secret_sent_elsewhere(&next, |section, name| {
+                settings_store.raw(&format!("{section}:{name}"))
+            }) {
+                return Err(elsewhere);
+            }
+            restore_secret_placeholders(&mut next, &existing);
+            if let Some(typed) = secret_typed_into_placeholder(&next) {
+                return Err(format!(
+                    "Retype the whole {typed}; it was added to the hidden placeholder."
+                ));
+            }
+            if let Some(user) = session_key_typed_into_placeholder(&next) {
+                return Err(format!(
+                    "Connect {user} to Last.fm again, or paste their whole session key; it was added to the hidden placeholder."
+                ));
+            }
+            normalize_saved_addresses(&mut next);
+            Ok(next)
+        });
+        if written.is_ok() {
             // As a settings save does: the next request sees the new file, not the one before it.
-            let _ = state.settings.reload_now();
+            let _ = settings_store.reload_now();
+        }
+        written
+    })
+    .await
+    .map_err(|err| err.to_string());
+    let written = match written {
+        Ok(written) => written,
+        Err(err) => {
+            warn!("settings.json save task failed: {err}");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Octo could not finish saving settings.json.",
+            );
+        }
+    };
+    match written {
+        Ok((version, text)) => {
+            let bytes = utf16_len(&text);
             info!(
                 "{} saved settings.json ({bytes} bytes)",
                 AdminCaller::describe(caller.as_ref().map(|Extension(caller)| caller))
             );
             json_ok(&json!({ "ok": true, "version": version, "bytes": bytes }))
         }
-        Err(VersionedWriteError::Changed { version }) => object_result(
+        Err(ReplaceWithError::Build(message)) => error_json(StatusCode::BAD_REQUEST, &message),
+        Err(ReplaceWithError::Write(VersionedWriteError::Changed { version })) => object_result(
             StatusCode::CONFLICT,
             &json!({ "error": CHANGED_WORDS, "version": version }),
         ),
-        Err(e) => {
+        Err(ReplaceWithError::Write(e)) => {
             error!(
                 "Failed to write {}: {e}",
                 state.settings_writer.file_path().display()
@@ -231,10 +256,10 @@ pub async fn unpin_settings_file(
     let asked = serde_json::from_str::<serde_json::Value>(&body_text(&body))
         .ok()
         .and_then(|value| {
-            value["keys"].as_array().map(|keys| {
+            value["keys"].as_array().and_then(|keys| {
                 keys.iter()
-                    .filter_map(|key| key.as_str().map(str::to_string))
-                    .collect::<Vec<String>>()
+                    .map(|key| key.as_str().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
             })
         });
     let Some(asked) = asked else {
@@ -250,27 +275,48 @@ pub async fn unpin_settings_file(
         }
     }
 
-    let mut kept: Vec<serde_json::Value> = Vec::new();
-    let result = state.settings_writer.remove_if(expected.as_deref(), |file| {
-        let mut remove = Vec::new();
-        for key in &keys {
-            let why = match (leaf(file, key), state.settings.env_value(key)) {
-                (None, _) => Some(NOT_IN_FILE),
-                (Some(_), None) => Some(ENV_DOES_NOT_SET),
-                (Some(value), Some(env)) if same_value(key, value, &env) => None,
-                (Some(_), Some(_)) => Some(NO_LONGER_MATCHES),
-            };
-            match why {
-                None => remove.push(key.clone()),
-                Some(why) => kept.push(json!({ "key": key, "why": why })),
+    let writer = std::sync::Arc::clone(&state.settings_writer);
+    let settings_store = std::sync::Arc::clone(&state.settings);
+    let unpin_result = tokio::task::spawn_blocking(move || {
+        let mut kept: Vec<serde_json::Value> = Vec::new();
+        let result = writer.remove_if(expected.as_deref(), |file| {
+            let mut remove = Vec::new();
+            for key in &keys {
+                let why = match (leaf(file, key), settings_store.env_value(key)) {
+                    (None, _) => Some(NOT_IN_FILE),
+                    (Some(_), None) => Some(ENV_DOES_NOT_SET),
+                    (Some(value), Some(env)) if same_value(key, value, &env) => None,
+                    (Some(_), Some(_)) => Some(NO_LONGER_MATCHES),
+                };
+                match why {
+                    None => remove.push(key.clone()),
+                    Some(why) => kept.push(json!({ "key": key, "why": why })),
+                }
             }
+            remove
+        });
+        if let Ok((removed, _)) = &result
+            && !removed.is_empty()
+        {
+            let _ = settings_store.reload_now();
         }
-        remove
-    });
+        (result, kept)
+    })
+    .await
+    .map_err(|err| err.to_string());
+    let (result, kept) = match unpin_result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            warn!("settings.json unpin task failed: {err}");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Octo could not finish updating settings.json.",
+            );
+        }
+    };
     match result {
         Ok((removed, version)) => {
             if !removed.is_empty() {
-                let _ = state.settings.reload_now();
                 info!(
                     "{} let the environment decide {}",
                     AdminCaller::describe(caller.as_ref().map(|Extension(caller)| caller)),
@@ -315,8 +361,20 @@ pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<String>, (StatusCod
     if value == "*" {
         return Ok(None);
     }
-    let value = value.strip_prefix("W/").unwrap_or(value);
-    Ok(Some(value.trim_matches('"').to_string()))
+    let value = value
+        .strip_prefix("W/")
+        .or_else(|| value.strip_prefix("w/"))
+        .unwrap_or(value)
+        .trim();
+    let unquoted = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
+        .trim();
+    if unquoted.is_empty() {
+        return Err((StatusCode::PRECONDITION_REQUIRED, NO_VERSION_WORDS));
+    }
+    Ok(Some(unquoted.to_string()))
 }
 
 /// The value at a two-level `Section:Key` path (`.` also separates), ignoring case; None when
@@ -389,6 +447,11 @@ fn same_node(a: &Node, b: &Node) -> bool {
                     y.iter()
                         .find(|(other, _)| other.eq_ignore_ascii_case(key))
                         .is_some_and(|(_, q)| same_node(p, q))
+                })
+                && y.iter().all(|(key, q)| {
+                    x.iter()
+                        .find(|(other, _)| other.eq_ignore_ascii_case(key))
+                        .is_some_and(|(_, p)| same_node(p, q))
                 })
         }
         _ => false,

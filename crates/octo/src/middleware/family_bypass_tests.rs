@@ -36,7 +36,7 @@ const LIBRARY_AUDIO: &str = "library-audio-bytes";
 
 struct Family {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     dir: tempfile::TempDir,
 }
@@ -90,6 +90,7 @@ fn d_sub() -> String {
 async fn family(enabled: bool, alex: Alex, configure: impl FnOnce(&mut AppSettings)) -> Family {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir_all(dir.path().join("members")).expect("members dir");
     let mut settings = AppSettings {
         subsonic: SubsonicSettings {
             url: Some(server.uri()),
@@ -147,7 +148,7 @@ async fn family(enabled: bool, alex: Alex, configure: impl FnOnce(&mut AppSettin
         });
     }
     navidrome(&server).await;
-    let app = build_with(state.clone(), crate::controllers::subsonic::routes());
+    let app = build_with((*state).clone(), crate::controllers::subsonic::routes());
     Family {
         server,
         state,

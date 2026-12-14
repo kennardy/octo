@@ -34,18 +34,19 @@ fn factory_settings() -> AppSettings {
     }
 }
 
-fn factory() -> (AppState, App) {
+fn factory() -> (octo_gate_ticket::Guarded<AppState>, App) {
     factory_at("http://127.0.0.1:1")
 }
 
 /// [`factory`] with Navidrome, slskd and the shim at `url`.
-fn factory_at(url: &str) -> (AppState, App) {
+fn factory_at(url: &str) -> (octo_gate_ticket::Guarded<AppState>, App) {
     let mut settings = factory_settings();
     settings.subsonic.url = Some(url.into());
     let state = AppState::for_tests(settings);
     state.settings.set_raw("Soulseek:BaseUrl", Some(url));
     state.settings.set_raw("YouTube:ShimUrl", Some(url));
-    (state.clone(), app(state))
+    let router = app((*state).clone());
+    (state, router)
 }
 
 /// The settings sections and the property names each class carries, from the settings structs
@@ -96,10 +97,32 @@ fn missing_from(document: &Value) -> Vec<String> {
         if section == "Listening" && document.get("Listening").is_none() {
             continue;
         }
+        // And Octo's own library (effective_document_keeps_own_library).
+        if section == "OwnLibrary" && document.get("OwnLibrary").is_none() {
+            continue;
+        }
+        // And Gate timings, once changed from defaults or saved.
+        if section == "Gate" && document.get("Gate").is_none() {
+            continue;
+        }
+        // And Backup snapshot settings, once changed from defaults or saved.
+        if section == "Backup" && document.get("Backup").is_none() {
+            continue;
+        }
+        if section == "ArtistInfo" && document.get("ArtistInfo").is_none() {
+            continue;
+        }
         for name in names {
             // Mornye's row is stored apart from the heart download sources and reaches the page
             // as a row of that list, never as a setting of its own.
             if section == "Spotiflac" && name == "HeartStep" {
+                continue;
+            }
+            // Server.Mode is listed once changed from its default (Navidrome) or saved.
+            if section == "Server"
+                && name == "Mode"
+                && document.get("Server").and_then(|s| s.get("Mode")).is_none()
+            {
                 continue;
             }
             if document.get(&section).and_then(|s| s.get(&name)).is_none() {
@@ -138,7 +161,8 @@ async fn effective_document_keeps_family() {
 
     let mut settings = factory_settings();
     settings.family.enabled = true;
-    let on = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&on, path).await.json();
         assert_eq!(document["Family"]["Enabled"], Value::Bool(true), "{path}");
@@ -172,7 +196,8 @@ async fn effective_document_keeps_spotiflac() {
     settings.spotiflac.enabled = true;
     settings.spotiflac.url = "http://spotiflac:8000".into();
     settings.spotiflac.token = "s3cret".into();
-    let on = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&on, path).await.json();
         assert_eq!(document["Spotiflac"]["Enabled"], Value::Bool(true), "{path}");
@@ -245,7 +270,7 @@ async fn mornye_and_helper(state: &str, gateway_asked: bool) -> (MockServer, Moc
     (mornye, helper)
 }
 
-fn mornye_state(mornye: &MockServer, helper: Option<&MockServer>) -> AppState {
+fn mornye_state(mornye: &MockServer, helper: Option<&MockServer>) -> octo_gate_ticket::Guarded<AppState> {
     let mut settings = factory_settings();
     settings.spotiflac.enabled = true;
     settings.spotiflac.url = mornye.uri();
@@ -273,7 +298,7 @@ async fn mornyes_status_offers_pass_only_when_pass_can_help() {
 
     // No helper beside Mornye, and no song yet.
     let alone = mornye_state(&mornye, None);
-    let status = get(&app(alone.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*alone).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["paused"], Value::Bool(true));
@@ -285,7 +310,7 @@ async fn mornyes_status_offers_pass_only_when_pass_can_help() {
     // The helper answers and a song is kept: Pass is offered, on the card and in the status.
     let ready = mornye_state(&mornye, Some(&helper));
     remember_a_song(&ready);
-    let status = get(&app(ready.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*ready).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["passable"], Value::Bool(true), "{status}");
@@ -305,7 +330,7 @@ async fn a_pause_the_gateway_asked_for_offers_no_pass() {
     let (mornye, helper) = mornye_and_helper("unverified", true).await;
     let state = mornye_state(&mornye, Some(&helper));
     remember_a_song(&state);
-    let status = get(&app(state.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*state).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["checks"][0]["gatewayAsked"], Value::Bool(true));
@@ -323,7 +348,9 @@ async fn a_helper_that_refuses_the_token_reads_as_refused_not_absent() {
         .mount(&helper)
         .await;
     let state = mornye_state(&mornye, Some(&helper));
-    let status = get(&app(state), "/api/admin/spotiflac/status").await.json();
+    let status = get(&app((*state).clone()), "/api/admin/spotiflac/status")
+        .await
+        .json();
     assert_eq!(status["helper"], "refused");
     assert_eq!(status["passable"], Value::Bool(false));
 }
@@ -332,7 +359,7 @@ async fn a_helper_that_refuses_the_token_reads_as_refused_not_absent() {
 async fn a_passing_check_reads_as_mornye_and_its_version() {
     let (mornye, helper) = mornye_and_helper("active", false).await;
     let state = mornye_state(&mornye, Some(&helper));
-    let status = get(&app(state.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*state).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["paused"], Value::Bool(false));
@@ -375,14 +402,16 @@ async fn status_says_a_mornye_switched_on_with_no_address_needs_one() {
     settings.spotiflac.url = "  ".into();
     let state = AppState::for_tests(settings);
 
-    let body = get(&app(state.clone()), "/api/admin/status").await.json();
+    let body = get(&app((*state).clone()), "/api/admin/status").await.json();
     let row = &body["services"]["mornye"];
     assert_eq!(
         row["detail"],
         "Switched on, but it has no address. Set it on the Mornye page."
     );
     assert_eq!(row["warning"], Value::Bool(true));
-    let card = get(&app(state), "/api/admin/spotiflac/status").await.json();
+    let card = get(&app((*state).clone()), "/api/admin/spotiflac/status")
+        .await
+        .json();
     assert_eq!(card, serde_json::json!({"on": false, "enabled": true}));
 }
 
@@ -443,7 +472,7 @@ async fn silent_mornye() -> MockServer {
 }
 
 /// A state with Mornye on at `url` and Navidrome refusing at once.
-fn mornye_status_state(url: &str) -> AppState {
+fn mornye_status_state(url: &str) -> octo_gate_ticket::Guarded<AppState> {
     let mut settings = factory_settings();
     settings.subsonic.url = Some(format!(
         "http://{}",
@@ -507,7 +536,10 @@ async fn a_mornye_that_answers_within_the_wait_shows_on_the_first_status() {
     let state = mornye_status_state(&mornye.uri());
     state.mornye_row.set_wait(std::time::Duration::from_secs(30));
 
-    assert_eq!(mornye_row_of(&app(state)).await["detail"], "Mornye 1.0.5");
+    assert_eq!(
+        mornye_row_of(&app((*state).clone())).await["detail"],
+        "Mornye 1.0.5"
+    );
 }
 
 #[tokio::test]
@@ -627,7 +659,8 @@ async fn effective_document_keeps_prefetch() {
 
     let mut settings = factory_settings();
     settings.prefetch.enabled = true;
-    let on = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&on, path).await.json();
         assert_eq!(document["Prefetch"]["Enabled"], Value::Bool(true), "{path}");
@@ -929,7 +962,17 @@ fn picked(reply: &Reply, keys: &[&str]) -> Value {
 }
 
 /// The session fields every answer carries, whatever the install.
-const SESSION_KEYS: [&str; 5] = ["signedIn", "user", "recovery", "signInOff", "install"];
+const SESSION_KEYS: [&str; 9] = [
+    "signedIn",
+    "user",
+    "recovery",
+    "signInOff",
+    "install",
+    "serverMode",
+    "startupMode",
+    "playerUrl",
+    "needsBootstrap",
+];
 
 fn cookie_of(reply: &Reply) -> String {
     let set_cookie = reply.header("set-cookie").expect("a cookie");
@@ -946,7 +989,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     let navidrome = navidrome_login().await;
     let mut settings = factory_settings();
     settings.subsonic.url = Some(format!("{}/", navidrome.uri()));
-    let app = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app = app((*_guarded_state).clone());
 
     for (body, error) in [
         (
@@ -999,7 +1043,7 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         picked(&reply, &SESSION_KEYS),
-        serde_json::json!({"signedIn": true, "user": "admin", "recovery": false, "signInOff": true, "install": "other"})
+        serde_json::json!({"signedIn": true, "user": "admin", "recovery": false, "signInOff": true, "install": "other", "serverMode": "navidrome", "startupMode": "navidrome", "playerUrl": "/player/", "needsBootstrap": false})
     );
     assert_eq!(cookie_of(&reply), token);
     let reply = send(
@@ -1012,7 +1056,7 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         picked(&reply, &SESSION_KEYS),
-        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other"})
+        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other", "serverMode": "navidrome", "startupMode": "navidrome", "playerUrl": "/player/", "needsBootstrap": false})
     );
     assert!(reply.header("set-cookie").is_none());
 
@@ -1065,15 +1109,46 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         picked(&reply, &SESSION_KEYS),
-        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other"})
+        serde_json::json!({"signedIn": false, "user": null, "recovery": false, "signInOff": true, "install": "other", "serverMode": "navidrome", "startupMode": "navidrome", "playerUrl": "/player/", "needsBootstrap": false})
     );
+}
+
+#[tokio::test]
+async fn effective_document_keeps_server_mode() {
+    let (_, nav) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&nav, path).await.json();
+        assert!(document["Server"].get("Mode").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.server.mode = octo_core::settings::ServerMode::Octo;
+    let _guarded_state = AppState::for_tests(settings);
+    let octo = app((*_guarded_state).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&octo, path).await.json();
+        assert_eq!(document["Server"]["Mode"], "Octo", "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+
+    let (state, saved) = factory();
+    let mut file = octo_core::settings::JsonObject::new();
+    file.insert(
+        "Server".into(),
+        super::plumbing::n_obj([("Mode", octo_core::json::dom::Node::String("Navidrome".into()))]),
+    );
+    state.settings_writer.replace(&file).expect("writes");
+    let document = get(&saved, "/api/admin/raw-config").await.json();
+    assert_eq!(document["Server"]["Mode"], "Navidrome");
+    assert_eq!(missing_from(&document), Vec::<String>::new());
 }
 
 #[tokio::test]
 async fn browse_auth_without_a_navidrome_url_is_503_and_an_unreachable_one_502() {
     let mut settings = factory_settings();
     settings.subsonic.url = None;
-    let app_without = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app_without = app((*_guarded_state).clone());
     let reply = admin_write(
         &app_without,
         Method::POST,
@@ -1351,13 +1426,46 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource,
-    // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics.
-    assert_eq!(rows.len(), 217);
+    // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics, and
+    // ListenBrainz:SubmitLibraryPlays beside ListenBrainz:SubmitExternalPlays, and
+    // Subsonic:OutsideMusic beside Subsonic:ExplicitFilter, and the own server's keys
+    // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys),
+    // then Soulseek:PreferHigherResolution and our fork's InstantHearts / DownloadOnPlaylistAdd /
+    // EditableImports keys, listed last.
+    assert_eq!(rows.len(), 244);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
             .is_some_and(|k| k.starts_with("Imports:Spotify"))
     }));
+    for key in [
+        "Server:Mode",
+        "OwnLibrary:Enabled",
+        "OwnLibrary:ScanThreads",
+        "OwnLibrary:QuickScanMinutes",
+        "OwnLibrary:Watch",
+        "OwnLibrary:ProofRetrySeconds",
+        "Gate:PlacementCheckMs",
+        "Gate:GateProbeStartMs",
+        "Gate:GateProbeCapMs",
+        "Gate:PlayStreakMax",
+        "Gate:ActionPatienceMs",
+        "Gate:PromiseSaveMs",
+        "Gate:JournalTickMs",
+        "Gate:ConfigWatchdogMs",
+        "Gate:PanicNoteWaitMs",
+        "Backup:SnapshotEnabled",
+        "Backup:SnapshotIntervalHours",
+        "Backup:KeepSnapshots",
+        "RadioSources:OpenMusicGraph",
+        "RadioSources:OpenMusicGraphWeight",
+        "RadioSources:OpenMusicGraphSchedule",
+        "RadioSources:OpenMusicGraphQuietStart",
+        "RadioSources:OpenMusicGraphQuietEnd",
+        "RadioSources:OpenMusicGraphUrl",
+    ] {
+        assert_eq!(row(key)["IsSecret"], false, "{key}");
+    }
     let at = |key: &str| rows.iter().position(|r| r["Key"] == key);
     assert_eq!(
         at("Subsonic:DownloadOnPlayAfterSeconds"),
@@ -1373,20 +1481,31 @@ async fn config_sources_masks_secrets_and_shows_lists() {
         at("Metadata:LyricsBesideDownloads"),
         at("Metadata:FetchLyrics").map(|i| i + 1)
     );
+    assert_eq!(
+        at("ListenBrainz:SubmitLibraryPlays"),
+        at("ListenBrainz:SubmitExternalPlays").map(|i| i + 1)
+    );
+    assert_eq!(row("ListenBrainz:SubmitLibraryPlays")["IsSecret"], false);
     assert_eq!(row("Metadata:LyricsBesideDownloads")["IsSecret"], false);
-    assert_eq!(rows[201]["Key"], "GeneratedPlaylists:Years");
-    assert_eq!(rows[204]["Key"], "GeneratedPlaylists:ArtistCount");
-    assert_eq!(rows[205]["Key"], "LibraryActions:ReviewSweepAutoReplace");
-    assert_eq!(rows[206]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
-    assert_eq!(rows[207]["Key"], "LibraryActions:KeepRatedCopies");
-    assert_eq!(rows[208]["Key"], "Subsonic:DownloadAlbumOnSongStar");
-    assert_eq!(rows[209]["Key"], "Metadata:AnimatedArt");
-    assert_eq!(rows[210]["Key"], "Subsonic:CoverBadge");
-    assert_eq!(rows[211]["Key"], "LibraryActions:YoutubeCheckPerHour");
+    assert_eq!(rows[204]["Key"], "GeneratedPlaylists:Years");
+    assert_eq!(rows[207]["Key"], "GeneratedPlaylists:ArtistCount");
+    assert_eq!(rows[208]["Key"], "LibraryActions:ReviewSweepAutoReplace");
+    assert_eq!(rows[209]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
+    assert_eq!(rows[210]["Key"], "LibraryActions:KeepRatedCopies");
+    assert_eq!(rows[211]["Key"], "Subsonic:DownloadAlbumOnSongStar");
+    assert_eq!(rows[212]["Key"], "Metadata:AnimatedArt");
+    assert_eq!(rows[213]["Key"], "Subsonic:CoverBadge");
+    assert_eq!(rows[214]["Key"], "LibraryActions:YoutubeCheckPerHour");
     assert_eq!(row("LibraryActions:YoutubeCheckPerHour")["IsSecret"], false);
-    assert_eq!(rows[212]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
-    assert_eq!(rows[213]["Key"], "Notifications:NotifyMornyeCheck");
+    assert_eq!(rows[215]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
+    assert_eq!(rows[216]["Key"], "Notifications:NotifyMornyeCheck");
+    assert_eq!(
+        at("Subsonic:OutsideMusic"),
+        at("Subsonic:ExplicitFilter").map(|i| i + 1)
+    );
     assert_eq!(row("Notifications:NotifyMornyeCheck")["IsSecret"], false);
+    assert_eq!(rows[240]["Key"], "Soulseek:PreferHigherResolution");
+    assert_eq!(row("Soulseek:PreferHigherResolution")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateCompilations")["IsSecret"], false);
@@ -1460,7 +1579,8 @@ async fn last_fm_and_listen_brainz_reads_have_the_recorded_shapes() {
     settings.last_fm.enable_discovery_stations = false;
     settings.last_fm.expose_radio_as_playlists = false;
     settings.last_fm.expose_radio_as_streams = false;
-    let app = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app = app((*_guarded_state).clone());
     let radio = get(&app, "/api/admin/lastfm/radio").await;
     assert_eq!(
         radio.text(),
@@ -1580,7 +1700,8 @@ async fn the_side_effect_posts_answer_as_recorded() {
 async fn status_says_a_switched_off_soulseek_is_off() {
     let mut settings = factory_settings();
     settings.soulseek.enabled = false;
-    let app = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app = app((*_guarded_state).clone());
 
     let body = get(&app, "/api/admin/status").await.json();
 
@@ -1608,7 +1729,7 @@ async fn status_shows_a_refused_last_fm_key_as_a_warning_without_asking() {
     let record = state.last_fm.key().clone();
     let seq = record.begin();
     record.note("key", WHOLE_KEY, seq, KeyVerdict::Refused(26));
-    let app = app(state);
+    let app = app((*state).clone());
     let before = record.begin();
 
     let body = get(&app, "/api/admin/status").await.json();
@@ -1669,11 +1790,88 @@ async fn effective_document_keeps_listening() {
     let mut settings = factory_settings();
     settings.listening.enabled = false;
     settings.listening.keep_days = 400;
-    let off = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let off = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&off, path).await.json();
         assert_eq!(document["Listening"]["Enabled"], Value::Bool(false), "{path}");
         assert_eq!(document["Listening"]["KeepDays"], 365, "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+}
+
+/// With Octo's own library at its defaults neither document lists it; once it is changed both
+/// list every one of its settings, the config-only ones included.
+#[tokio::test]
+async fn effective_document_keeps_own_library() {
+    let (_, defaults) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&defaults, path).await.json();
+        assert!(document.get("OwnLibrary").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.own_library.enabled = true;
+    settings.own_library.scan_threads = 3;
+    settings.own_library.watchdog_ms = 250;
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(document["OwnLibrary"]["Enabled"], Value::Bool(true), "{path}");
+        assert_eq!(document["OwnLibrary"]["ScanThreads"], 3, "{path}");
+        assert_eq!(document["OwnLibrary"]["WatchdogMs"], 250, "{path}");
+        assert_eq!(document["OwnLibrary"]["QuickScanMinutes"], 15, "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+}
+
+/// With Backup at its defaults neither document lists it; once changed or saved both list every
+/// Backup setting so a save never drops it.
+#[tokio::test]
+async fn effective_document_keeps_backup() {
+    let (_, defaults) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&defaults, path).await.json();
+        assert!(document.get("Backup").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.backup.snapshot_enabled = false;
+    settings.backup.snapshot_interval_hours = 12;
+    settings.backup.keep_snapshots = 14;
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(
+            document["Backup"]["SnapshotEnabled"],
+            Value::Bool(false),
+            "{path}"
+        );
+        assert_eq!(document["Backup"]["SnapshotIntervalHours"], 12, "{path}");
+        assert_eq!(document["Backup"]["KeepSnapshots"], 14, "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+}
+
+/// The artist pictures' disk budget is config only, like the Gate timings: at its default neither
+/// document lists it; once changed or saved both list it, so a save never drops it.
+#[tokio::test]
+async fn effective_document_keeps_artist_info() {
+    let (_, defaults) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&defaults, path).await.json();
+        assert!(document.get("ArtistInfo").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.artist_info.picture_budget_mb = 40;
+    let guarded_state = AppState::for_tests(settings);
+    let on = app((*guarded_state).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(document["ArtistInfo"]["PictureBudgetMB"], 40, "{path}");
         assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
     }
 }
@@ -1691,7 +1889,8 @@ async fn lyrics_for_downloads_shows_its_effective_value() {
         let mut settings = factory_settings();
         settings.metadata.fetch_lyrics = fetch;
         settings.metadata.lyrics_beside_downloads = beside;
-        let app = app(AppState::for_tests(settings));
+        let state = AppState::for_tests(settings);
+        let app = app((*state).clone());
         for path in ["/api/admin/settings", "/api/admin/raw-config"] {
             let document = get(&app, path).await.json();
             assert_eq!(
@@ -1724,13 +1923,15 @@ async fn turning_off_live_lyrics_keeps_unset_download_lyrics_on() {
     assert!(store.current().metadata.fetch_lyrics);
     assert_eq!(store.current().metadata.lyrics_beside_downloads, None);
 
-    let mut state = AppState::for_tests(AppSettings::default());
-    {
-        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds the test state yet");
+    let state = AppState::for_tests(AppSettings::default()).map(|state| {
+        let mut inner = state
+            .into_services()
+            .expect("nothing else holds the test state yet");
         inner.settings = Arc::clone(&store);
         inner.settings_writer = Arc::new(SettingsFileWriter::new(&path));
-    }
-    let app = app(state);
+        AppState::over(inner)
+    });
+    let app = app((*state).clone());
 
     let reply = admin_write(
         &app,

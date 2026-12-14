@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use super::{ExternalIdRegistry, NextFrom, NextVideo, SharedRouting};
 use crate::services::family::store_file;
 use crate::services::i_download_service::StreamPlay;
-use crate::services::soulseek::stream_choices::{ChangeFeed, StreamChoice, StreamChoices};
+use crate::services::soulseek::stream_choices::{ChangeEntry, ChangeFeed, StreamChoice, StreamChoices};
 
 /// Which video choice holds a routing of a song.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +27,10 @@ pub enum PickState {
     None,
     /// A person's choice applies: nothing but a play's start changes the routing's video.
     Person(StreamChoice),
+    /// A video imported directly from a person's YouTube / YouTube Music playlist link: guarded
+    /// against automatic re-ranking and Octo picks, survives keep/restore, and still yields to an
+    /// explicit `Person` version choice.
+    Imported,
     /// Octo's own pick, written when a choice was undone: a routing still marked chosen takes it
     /// at its next play's start.
     Octo(StreamChoice),
@@ -137,15 +141,29 @@ impl ExternalIdRegistry {
 
     /// Which choice holds `routing`.
     pub fn pick_for(&self, routing: &SoulseekRouting) -> PickState {
+        let mut octo_record: Option<StreamChoice> = None;
         if let Some(key) = StreamChoices::key_of(routing)
             && let Some(record) = self.choices.record_for_key(&key)
             && self.record_applies(routing, &record)
         {
-            return if record.auto {
-                PickState::Octo(record)
-            } else {
-                PickState::Person(record)
-            };
+            if !record.auto {
+                return PickState::Person(record);
+            }
+            if record.overrides_imported {
+                return PickState::Octo(record);
+            }
+            octo_record = Some(record);
+        }
+        let imported = routing.video_pick == SoulseekRouting::VIDEO_IMPORTED
+            && routing
+                .you_tube_id
+                .as_deref()
+                .is_some_and(|video| !video.is_empty() && !self.refused_for(routing, video));
+        if imported {
+            return PickState::Imported;
+        }
+        if let Some(record) = octo_record {
+            return PickState::Octo(record);
         }
         let still_chosen = routing.video_pick == SoulseekRouting::VIDEO_CHOSEN
             && routing
@@ -159,9 +177,23 @@ impl ExternalIdRegistry {
         }
     }
 
-    /// Whether a person's choice (or an earlier one) holds the routing's video.
+    /// True when a person explicitly clicked "Let Octo pick" on an imported YouTube playlist pin
+    /// for this song, so re-registering `VIDEO_IMPORTED` yields to Octo's pick instead.
+    pub(super) fn imported_pin_undone(&self, routing: &SoulseekRouting) -> bool {
+        StreamChoices::key_of(routing)
+            .and_then(|key| self.choices.record_for_key(&key))
+            .is_some_and(|record| {
+                record.auto && record.overrides_imported && self.record_applies(routing, &record)
+            })
+    }
+
+    /// Whether a person's choice (or an imported playlist pin / earlier choice) holds the
+    /// routing's video.
     pub fn pin_guarded(&self, routing: &SoulseekRouting) -> bool {
-        matches!(self.pick_for(routing), PickState::Person(_) | PickState::Earlier)
+        matches!(
+            self.pick_for(routing),
+            PickState::Person(_) | PickState::Imported | PickState::Earlier
+        )
     }
 
     /// The video the song plays for new work (a heart's stand-in, a download, Keep ready, radio,
@@ -265,30 +297,74 @@ impl ExternalIdRegistry {
         found
     }
 
+    /// True when `id` currently carries `VIDEO_IMPORTED` or its existing choice record already
+    /// carries `overrides_imported` (so `Imported -> Person -> Play -> Let Octo pick` preserves
+    /// the user's intent to stay off the imported playlist pin on future re-opens).
+    fn routing_overrides_imported(&self, id: &str) -> bool {
+        let Some((_, routing)) = self.registered(id) else {
+            return false;
+        };
+        let (is_imported, key) = {
+            let r = routing.lock();
+            (
+                r.video_pick == SoulseekRouting::VIDEO_IMPORTED,
+                StreamChoices::key_of(&r),
+            )
+        };
+        is_imported
+            || key
+                .and_then(|k| self.choices.record_for_key(&k))
+                .is_some_and(|rec| rec.overrides_imported)
+    }
+
     /// Stores `choice` as a person's choice of the song `id` names, for every id of the song.
     /// Answers the ids it reaches. The song's catalog length is kept on it: this routing's, else
     /// the one every routing of the song agrees on.
     pub fn choose_stream_video(&self, id: &str, choice: StreamChoice) -> Result<Vec<String>, ChooseError> {
+        let overrides_imported = self.routing_overrides_imported(id);
         self.store_choice(
             id,
             StreamChoice {
                 auto: false,
+                overrides_imported,
                 ..choice
             },
         )
     }
 
-    /// Undoes a person's choice of the song `id` names: `octo` (Octo's own pick, found now) becomes
-    /// its record. Routings still marked chosen take it at their next play's start.
+    /// Undoes a person's choice (or an imported YouTube playlist pin) of the song `id` names:
+    /// `octo` (Octo's own pick, found now) becomes its record. Routings still marked chosen take
+    /// it at their next play's start.
     pub fn undo_stream_choice(&self, id: &str, octo: StreamChoice) -> Result<Vec<String>, ChooseError> {
-        self.store_choice(
+        let was_imported = self.routing_overrides_imported(id);
+        let ids = self.store_choice(
             id,
             StreamChoice {
                 auto: true,
+                overrides_imported: was_imported,
                 by: String::new(),
                 ..octo
             },
-        )
+        )?;
+        // When undoing an imported playlist pin directly, move matching VIDEO_IMPORTED routings to
+        // VIDEO_CHOSEN so song_video, next_video, apply_choice_at_start, and settle_evicted switch
+        // them cleanly to Octo's pick at their next play's start.
+        if was_imported {
+            let mut changed = Vec::new();
+            for sid in &ids {
+                if let Some(routing) = self.peek(sid) {
+                    let mut r = routing.lock();
+                    if r.video_pick == SoulseekRouting::VIDEO_IMPORTED {
+                        r.video_pick = SoulseekRouting::VIDEO_CHOSEN;
+                        changed.push(sid.clone());
+                    }
+                }
+            }
+            for sid in &changed {
+                self.mark_changed(sid);
+            }
+        }
+        Ok(ids)
     }
 
     fn store_choice(&self, id: &str, choice: StreamChoice) -> Result<Vec<String>, ChooseError> {
@@ -527,7 +603,10 @@ impl ExternalIdRegistry {
                 let mut r = routing.lock();
                 let served = r.served_snapshot();
                 let unpinned = StreamChoices::key_of(&r).as_deref() == Some(key)
-                    && r.video_pick == SoulseekRouting::VIDEO_CHOSEN
+                    && matches!(
+                        r.video_pick,
+                        SoulseekRouting::VIDEO_CHOSEN | SoulseekRouting::VIDEO_IMPORTED
+                    )
                     && r.unpin_video(video);
                 if r.served_snapshot() != served {
                     r.stamp_facts_changed(Utc::now());
@@ -783,7 +862,7 @@ impl ExternalIdRegistry {
                 from: NextFrom::Choice,
             });
         }
-        if !matches!(state, PickState::Earlier)
+        if !matches!(state, PickState::Earlier | PickState::Imported)
             && let Some(pending) = r
                 .pending
                 .as_ref()
@@ -890,31 +969,49 @@ impl ExternalIdRegistry {
         store_file::blocking(|| self.flush());
     }
 
+    pub fn choice_seq(&self) -> u64 {
+        self.choices.seq()
+    }
+
+    pub fn record_library_change(&self, song_id: &str) -> u64 {
+        self.choices.record_library_change(song_id)
+    }
+
     /// The changes after `since` with each changed song's ids: its routings and played ids, and
     /// the ids its removed records named. Incomplete also when the played index lost ids and a
     /// changed song is not in it.
     pub fn changes_since(&self, epoch: Option<&str>, since: Option<u64>, limit: usize) -> ChangeFeed {
-        let page = self.choices.changes_since(epoch, since, limit);
+        let page = self.choices.change_entries_since(epoch, since, limit);
         let keys: Vec<(String, Option<StreamChoice>)> = page
             .changes
             .iter()
-            .map(|(_, key)| (key.clone(), self.choices.record_for_key(key)))
+            .filter_map(|(_, entry)| match entry {
+                ChangeEntry::StreamKey(key) => Some((key.clone(), self.choices.record_for_key(key))),
+                ChangeEntry::LibrarySong(_) => None,
+            })
             .collect();
         let ids = self.ids_for_keys(&keys);
         let lossy = self.choices.lossy();
         let mut complete = page.complete;
         let mut changes = Vec::with_capacity(page.changes.len());
-        for (seq, key) in page.changes {
-            let mut found = ids.get(&key).cloned().unwrap_or_default();
-            for id in self.choices.removed_ids(&key) {
-                if !found.contains(&id) {
-                    found.push(id);
+        for (seq, entry) in page.changes {
+            match entry {
+                ChangeEntry::StreamKey(key) => {
+                    let mut found = ids.get(&key).cloned().unwrap_or_default();
+                    for id in self.choices.removed_ids(&key) {
+                        if !found.contains(&id) {
+                            found.push(id);
+                        }
+                    }
+                    if lossy && !self.choices.knows_played(&key) {
+                        complete = false;
+                    }
+                    changes.push((seq, found));
+                }
+                ChangeEntry::LibrarySong(song_id) => {
+                    changes.push((seq, vec![song_id]));
                 }
             }
-            if lossy && !self.choices.knows_played(&key) {
-                complete = false;
-            }
-            changes.push((seq, found));
         }
         ChangeFeed {
             epoch: page.epoch,
@@ -937,7 +1034,7 @@ impl ExternalIdRegistry {
                 });
             }
             PickState::Earlier => routing.video_pick = SoulseekRouting::VIDEO_PICK,
-            PickState::Octo(_) | PickState::None => {}
+            PickState::Imported | PickState::Octo(_) | PickState::None => {}
         }
     }
 }

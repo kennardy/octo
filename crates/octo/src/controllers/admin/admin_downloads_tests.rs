@@ -3,6 +3,12 @@
 //! admin's own sign-in, the log route reads the saved log or the live one, and Find songs runs as
 //! the signed-in admin.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +36,7 @@ use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCa
 use crate::services::test_support::refused_address;
 
 struct Dashboard {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _directory: tempfile::TempDir,
 }
@@ -73,7 +79,7 @@ impl Dashboard {
             },
         );
         Dashboard {
-            app: app(state.clone()),
+            app: app((*state).clone()),
             state,
             _directory: directory,
         }
@@ -679,7 +685,7 @@ async fn a_find_started_while_two_run_answers_why() {
 fn admin_js() -> String {
     std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../octo/wwwroot/admin/admin.js"
+        "/../../wwwroot/admin/admin.js"
     ))
     .expect("the dashboard script")
 }

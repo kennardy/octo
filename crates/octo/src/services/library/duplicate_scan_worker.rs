@@ -16,17 +16,22 @@ use octo_core::settings::SettingsStore;
 use octo_media::audio::{SpectrumAnalyzer, SpectrumReport, SpectrumVerdict};
 use parking_lot::Mutex;
 use serde_json::Value;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::NavidromeSongPathResolver;
 use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::notice_queue::NoticeQueue;
 use super::quality_upgrade_worker::compare_ordinal;
 use crate::services::framework::http::{HttpAnswer, parse_json};
+use crate::services::gate::library_read::while_child_reads;
 use crate::services::health::IHealthFields;
 use crate::services::health::library_health;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One library row, as much of it as telling copies apart needs.
@@ -234,9 +239,13 @@ pub struct DuplicateScanWorker {
     http: reqwest::Client,
     /// The Subsonic, library action and Soulseek settings, read at use.
     settings: Arc<SettingsStore>,
-    resolver: Option<Arc<NavidromeSongPathResolver>>,
+    resolver: Option<Arc<dyn LibraryApi>>,
     spectrum: Option<Arc<SpectrumAnalyzer>>,
     /// One stored request, a second absorbed.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     requested: Notify,
     /// Whether that stored request is there, which `Notify` cannot say.
     request_waiting: AtomicBool,
@@ -272,7 +281,7 @@ impl DuplicateScanWorker {
         identity: NavidromeIdentityService,
         http: reqwest::Client,
         settings: Arc<SettingsStore>,
-        resolver: Option<Arc<NavidromeSongPathResolver>>,
+        resolver: Option<Arc<dyn LibraryApi>>,
         spectrum: Option<Arc<SpectrumAnalyzer>>,
     ) -> Self {
         DuplicateScanWorker {
@@ -282,6 +291,11 @@ impl DuplicateScanWorker {
             settings,
             resolver,
             spectrum,
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             requested: Notify::new(),
             request_waiting: AtomicBool::new(false),
             scan_started_utc: Mutex::new(None),
@@ -354,6 +368,10 @@ impl DuplicateScanWorker {
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut wait = Self::FIRST_CHECK;
         while !stopping.is_cancelled() {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
             let requested = tokio::select! {
                 answer = tokio::time::timeout(wait, self.requested.notified()) => answer.is_ok(),
                 _ = stopping.cancelled() => break,
@@ -613,7 +631,11 @@ impl DuplicateScanWorker {
             .current()
             .soulseek
             .effective_transcode_check_timeout_seconds();
-        let report = spectrum.analyze(Path::new(&file.absolute_path), timeout).await;
+        let report = while_child_reads(
+            Path::new(&file.absolute_path),
+            spectrum.analyze(Path::new(&file.absolute_path), timeout),
+        )
+        .await;
         // Unknown from a timeout or a missing ffmpeg is not remembered, so it is asked again.
         if report.verdict != SpectrumVerdict::Unknown {
             self.spectra.lock().keep(&track.id, stamp, report.clone());

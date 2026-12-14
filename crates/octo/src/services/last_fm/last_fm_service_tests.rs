@@ -3,6 +3,7 @@
 //! bar of discovery results: a setting doing something its name does not say.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use octo_core::settings::{AppSettings, LastFmSettings, MetadataSettings, SettingsStore};
@@ -11,6 +12,7 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
+use crate::services::common::test_fakes::until;
 use crate::services::test_support::received;
 
 fn store(api_key: &str, enable_radio: bool, language: &str) -> Arc<SettingsStore> {
@@ -577,45 +579,66 @@ async fn an_artists_top_tracks_are_kept_and_not_asked_for_twice() {
     assert_eq!(received(&server).await.len(), 1);
 }
 
-/// Notes when each call arrived, and answers it slowly.
-struct SlowArrivals {
-    arrived: Arc<Mutex<Vec<std::time::Instant>>>,
+/// The calls a Last.fm that answers only when told has received, and those it has answered.
+#[derive(Default)]
+struct HeldCalls {
+    arrived: AtomicUsize,
+    answered: AtomicUsize,
 }
 
-impl Respond for SlowArrivals {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        self.arrived.lock().push(std::time::Instant::now());
-        ResponseTemplate::new(200)
-            .set_body_string(r#"{"toptracks":{"track":[]}}"#)
-            .set_delay(Duration::from_millis(400))
+impl HeldCalls {
+    fn arrived(&self) -> usize {
+        self.arrived.load(Ordering::SeqCst)
+    }
+
+    /// The calls waiting for their answer now.
+    fn held(&self) -> usize {
+        self.arrived() - self.answered.load(Ordering::SeqCst)
     }
 }
 
+/// Each call is held at Last.fm until the test lets one be answered: four arrive while the gate
+/// has no turn left, and each answer lets in one more.
 #[tokio::test]
 async fn top_track_calls_take_turns_at_the_provider_gate() {
-    let arrived = Arc::new(Mutex::new(Vec::new()));
-    let server = MockServer::start().await;
-    Mock::given(any())
-        .respond_with(SlowArrivals {
-            arrived: Arc::clone(&arrived),
-        })
-        .mount(&server)
-        .await;
-    let last_fm = service(&server);
-    let start = std::time::Instant::now();
+    let calls = Arc::new(HeldCalls::default());
+    let answers = Arc::new(Semaphore::new(0));
+    let app = axum::Router::new().fallback({
+        let (calls, answers) = (Arc::clone(&calls), Arc::clone(&answers));
+        move || async move {
+            calls.arrived.fetch_add(1, Ordering::SeqCst);
+            answers.acquire().await.expect("never closed").forget();
+            calls.answered.fetch_add(1, Ordering::SeqCst);
+            r#"{"toptracks":{"track":[]}}"#
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let address = listener.local_addr().expect("its address");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let last_fm = LastFmService::with_base_url(store("key", false, "en"), &format!("http://{address}/2.0/"));
 
-    futures::future::join_all((0..8).map(|i| {
+    let asking = futures::future::join_all((0..8).map(|i| {
         let last_fm = &last_fm;
         async move { last_fm.get_artist_top_tracks(&format!("Artist {i}"), 5).await }
-    }))
-    .await;
+    }));
+    tokio::join!(asking, async {
+        for answered in 0..=4 {
+            until(|| calls.arrived() == 4 + answered).await;
+            assert_eq!(calls.held(), 4, "four at once, the rest after");
+            assert_eq!(
+                last_fm.provider_gate.available_permits(),
+                0,
+                "no turn is left for a fifth"
+            );
+            answers.add_permits(1);
+        }
+        answers.add_permits(3);
+    });
 
-    let early = arrived
-        .lock()
-        .iter()
-        .filter(|at| at.duration_since(start) < Duration::from_millis(200))
-        .count();
-    assert_eq!(early, 4, "four at once, the rest after");
+    assert_eq!(calls.arrived(), 8);
+    server.abort();
 }
 
 /// Two artists like the seed, the second one's top songs rate limited while `limited` is set.
@@ -666,6 +689,73 @@ async fn similar_artist_songs_skip_an_unanswered_artist_and_are_kept_only_when_w
         ["One song", "Two song"],
         "the list missing Two was not kept"
     );
+}
+
+#[tokio::test]
+async fn similar_artist_tracks_scales_to_150_with_bounded_concurrency() {
+    use axum::{Router, extract::Query, routing::get};
+    use std::collections::HashMap;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_clone = Arc::clone(&active);
+    let max_clone = Arc::clone(&max_active);
+
+    let app = Router::new().route(
+        "/",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let active = Arc::clone(&active_clone);
+            let max_active = Arc::clone(&max_clone);
+            async move {
+                match params.get("method").map(String::as_str).unwrap_or("") {
+                    "artist.getsimilar" => {
+                        let artists: Vec<String> =
+                            (1..=10).map(|i| format!(r#"{{"name":"Sim{i}"}}"#)).collect();
+                        format!(r#"{{"similarartists":{{"artist":[{}]}}}}"#, artists.join(","))
+                    }
+                    "artist.gettoptracks" => {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        let artist = params.get("artist").cloned().unwrap_or_default();
+                        let tracks: Vec<String> = (1..=15)
+                            .map(|j| format!(r#"{{"name":"{artist}-Track{j}"}}"#))
+                            .collect();
+                        format!(r#"{{"toptracks":{{"track":[{}]}}}}"#, tracks.join(","))
+                    }
+                    _ => "{}".to_string(),
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let last_fm = LastFmService::with_base_url(store("test-key", true, "en"), &format!("http://{addr}/"));
+
+    let wide = last_fm.get_similar_artist_tracks("WideSeed", 150).await;
+    assert_eq!(wide.len(), 150, "expected 10 artists x 15 tracks");
+    assert_eq!(wide[0].artist, "Sim1");
+    assert_eq!(wide[0].title, "Sim1-Track1");
+    assert_eq!(wide[149].artist, "Sim10");
+    assert_eq!(wide[149].title, "Sim10-Track15");
+    let peak = max_active.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "concurrency must be concurrent (>= 2) and capped at <= 4, saw {peak}"
+    );
+
+    let narrow = last_fm.get_similar_artist_tracks("NarrowSeed", 50).await;
+    assert_eq!(narrow.len(), 50);
+    assert_eq!(narrow[49].artist, "Sim5");
+    assert_eq!(narrow[49].title, "Sim5-Track10");
+
+    server_task.abort();
 }
 
 /// A key Last.fm refuses is remembered for that key only: nothing more is sent with it, a new key
@@ -825,4 +915,28 @@ async fn a_method_refusal_leaves_the_other_methods_asked() {
         last_fm.get_artist_top_tags("Cher", 5).await.expect("tags"),
         ["pop"]
     );
+}
+
+#[test]
+fn radio_cache_caps_entries_and_evicts_soonest_expiring_first() {
+    let last_fm = with("key", true);
+    let now = Utc::now();
+    {
+        let mut cache = last_fm.radio_cache.lock();
+        for i in 0..RADIO_CACHE_MOST {
+            let expiry = now + TimeDelta::minutes(10 + i as i64);
+            cache.insert(format!("k-{i}"), (expiry, RadioValue::Count(i as i64)));
+        }
+    }
+    // Insert 25 additional entries via keep(); soonest-expiring entries k-0..k-24 must be evicted.
+    for i in 0..25 {
+        last_fm.keep(format!("extra-{i}"), RadioValue::Count(10_000 + i));
+    }
+    let cache = last_fm.radio_cache.lock();
+    assert_eq!(cache.len(), RADIO_CACHE_MOST);
+    for i in 0..25 {
+        assert!(!cache.contains_key(&format!("k-{i}")), "k-{i} should be evicted");
+        assert!(cache.contains_key(&format!("extra-{i}")));
+    }
+    assert!(cache.contains_key("k-25"));
 }

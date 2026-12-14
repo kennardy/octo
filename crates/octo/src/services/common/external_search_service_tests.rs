@@ -1,6 +1,12 @@
 //! The external search. Last.fm is a wiremock server answering by the `method` query
 //! parameter; the metadata service is a hand-written fake.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -732,4 +738,29 @@ async fn when_last_fm_is_late_the_catalog_rows_put_the_named_artists_song_first(
     let songs = search.get(AFTER_THE_STORM).await;
 
     assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+}
+
+#[tokio::test]
+async fn dedupe_folds_traditional_and_simplified_chinese_titles() {
+    let metadata = Arc::new(FakeMetadata::default());
+    for (artist, title) in [("Mayday", "派對動物"), ("Mayday", "派对动物")] {
+        metadata.hits.lock().insert(
+            (artist.into(), title.into()),
+            Song {
+                artist: artist.into(),
+                title: title.into(),
+                ..Default::default()
+            },
+        );
+    }
+    *metadata.catalog_tracks.lock() = Some(vec![
+        ("Mayday".into(), "派對動物".into()),
+        ("Mayday".into(), "派对动物".into()),
+    ]);
+    let search = ExternalSearchService::new(metadata, None, None);
+
+    let songs = search.get("Mayday 派对动物").await;
+
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0].title, "派對動物");
 }

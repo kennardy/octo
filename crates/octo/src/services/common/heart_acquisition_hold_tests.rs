@@ -3,6 +3,12 @@
 //! gate; an un-heart takes one person off; an import's busy identity goes back on the trickle; a
 //! download that holds moves to the hold path.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -335,6 +341,7 @@ async fn an_import_whose_identity_answers_503_four_times_goes_back_on_the_trickl
             None,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Import,
+            None,
         )
         .await
         .expect_err("put back");
@@ -358,6 +365,7 @@ async fn an_import_whose_identity_answers_503_four_times_goes_back_on_the_trickl
             None,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Import,
+            None,
         )
         .await
         .expect("fetched");
@@ -379,6 +387,7 @@ async fn a_download_that_waits_for_a_bulk_turn_moves_to_the_hold_path_and_its_jo
                 None,
                 &AcquisitionTarget::Shared,
                 AcquisitionOrigin::Import,
+                None,
             )
             .await
     });
@@ -435,6 +444,7 @@ async fn a_held_lidarr_files_labels_are_filed_with_it_handed_back_on_resume_and_
                 None,
                 &AcquisitionTarget::Shared,
                 AcquisitionOrigin::Import,
+                None,
             )
             .await
     });
@@ -2233,7 +2243,12 @@ async fn a_heart_for_a_song_an_import_fetches_waits_behind_it_as_its_own() {
         .await
         .expect("ran");
     assert_eq!(outcome, TrackOutcome::Landed("/music/help.flac".into()));
-    assert!(import.wait().await.is_ok());
+    assert!(
+        import
+            .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .is_ok()
+    );
     let taken = taken.lock().clone();
     assert_eq!(taken.len(), 2, "her own request ran");
     assert!(taken[0].gates().is_empty(), "her gate never rode on the import");
@@ -2983,6 +2998,7 @@ async fn an_import_deezer_cannot_answer_for_goes_back_on_the_trickle() {
             None,
             &AcquisitionTarget::Shared,
             AcquisitionOrigin::Import,
+            None,
         )
         .await
         .expect_err("put back");
@@ -5054,4 +5070,86 @@ async fn keyless_coordinator_a_play_park_files_nothing_even_with_files() {
         &mut Vec::new(),
     );
     assert!(rig.holds.snapshot().is_empty());
+}
+
+#[test]
+fn auto_recheckable_hold_skips_exhausted_and_busy_holds() {
+    let base = |unproven_tries: u32, imitation_busy: bool| HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: "track-1".into(),
+        requested_by: Some("anna".into()),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![Holder {
+            user: "anna".into(),
+            unproven_tries,
+            imitation_busy,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(auto_recheckable_hold(&base(0, false)));
+    assert!(auto_recheckable_hold(&base(MAX_UNPROVEN_TRIES - 1, false)));
+    assert!(!auto_recheckable_hold(&base(MAX_UNPROVEN_TRIES, false)));
+    assert!(!auto_recheckable_hold(&base(0, true)));
+}
+
+#[tokio::test]
+async fn never_played_heart_keeps_play_instruction_after_max_unproven_tries_and_play_resets_counter() {
+    let gates = HeardGates::reading(HeardReading::OnlyHeardOrMaster);
+    let rig = rig_with(&[HeartDownloadSource::Soulseek], gates);
+    let (taken, stop) = work(&rig, sources_fail_heard_lands());
+    let key = "Track:soulseek:help:NotYetProven";
+
+    assert_eq!(
+        heart_of(&rig, "brandon").await,
+        TrackOutcome::Held(WaitingFor::NotYetProven)
+    );
+    let first = rig.holds.get(key).expect("held for a play");
+    assert_eq!(first.line.as_deref(), Some(NEVER_PLAYED));
+    assert_eq!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(NEVER_PLAYED)
+    );
+    assert_eq!(first.holders[0].unproven_tries, 1);
+
+    for attempt in 2..=MAX_UNPROVEN_TRIES {
+        let before = taken.lock().len();
+        rig.coordinator.resume_held(key);
+        until(|| taken.lock().len() > before).await;
+        until(|| !rig.coordinator.resuming.lock().contains(key)).await;
+        let record = rig.holds.get(key).expect("still held for a play");
+        assert_eq!(
+            record.line.as_deref(),
+            Some(NEVER_PLAYED),
+            "attempt {attempt} must keep the play instruction"
+        );
+        assert_eq!(
+            rig.tracker.note_of("soulseek", "help").as_deref(),
+            Some(NEVER_PLAYED),
+            "tracker row on attempt {attempt} must keep the play instruction"
+        );
+        assert_eq!(record.holders[0].unproven_tries, attempt);
+    }
+
+    let exhausted = rig.holds.get(key).expect("still held after max tries");
+    assert!(
+        !auto_recheckable_hold(&exhausted),
+        "automatic rechecks stop once MAX_UNPROVEN_TRIES is reached"
+    );
+    assert!(rig.coordinator.rechecked_holds().is_empty());
+
+    // Pause the worker so we can verify `heard_again` resets `unproven_tries` to 0 before the
+    // resumed run finishes, then let a fresh worker land the heard audio.
+    stop.cancel();
+    tokio::task::yield_now().await;
+    rig.coordinator.heard_again("help", "brandon", &heard_video());
+    let reset = rig.holds.get(key).expect("hold kept until worker resumes it");
+    assert_eq!(reset.holders[0].unproven_tries, 0);
+    assert!(auto_recheckable_hold(&reset));
+
+    let (_after_play, stop_after) = work(&rig, sources_fail_heard_lands());
+    until(|| rig.holds.snapshot().is_empty()).await;
+    stop_after.cancel();
 }

@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use octo_subsonic::SubsonicCredential;
@@ -21,7 +21,7 @@ use crate::services::prefetch::convert_rules::OwnAsk;
 use crate::services::subsonic::{CredentialVerdict, IncomingRequest, RelayError, SubsonicProxyService};
 
 /// The largest request body accepted, in bytes.
-pub(crate) const MAX_REQUEST_BODY: usize = 30_000_000;
+pub(crate) const MAX_REQUEST_BODY: usize = crate::http::rest_body::REST_BODY_LIMIT;
 
 /// One Subsonic request as an action reads it: the client's request (for the proxy, which
 /// forwards repeated keys and headers as they came), its parameters, and the request-scoped
@@ -45,9 +45,7 @@ impl SubsonicCall {
     #[allow(clippy::result_large_err)] // the error is the answer itself, sent at once
     pub async fn read(state: &AppState, req: Request) -> Result<SubsonicCall, Response> {
         let (parts, body) = req.into_parts();
-        let body = axum::body::to_bytes(body, MAX_REQUEST_BODY)
-            .await
-            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+        let body = crate::http::rest_body::read_rest_body(state, &parts, body, MAX_REQUEST_BODY).await?;
         Ok(Self::from_parts(state, &parts, body))
     }
 
@@ -174,8 +172,39 @@ pub(crate) fn is_successful_subsonic_response(body: &[u8], format: &str) -> bool
     XElement::parse(&text).is_ok_and(|root| root.attribute("status") == Some("ok"))
 }
 
-/// `None` when Navidrome accepts the caller's credentials, or the error to send (always JSON).
+/// `None` when the caller's credentials are accepted, or the error to send (always JSON).
 pub(crate) async fn check_caller(state: &AppState, call: &SubsonicCall) -> Option<Response> {
+    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
+        let bearer = crate::services::accounts::extract_bearer_header(call.headers());
+        let ip = call
+            .address
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        return match state
+            .accounts
+            .authenticate_params(&call.parameters, bearer.as_deref(), ip)
+            .await
+        {
+            crate::services::accounts::AccountAuthOutcome::Accepted(_) => None,
+            crate::services::accounts::AccountAuthOutcome::MultipleAuthMechanisms => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 43, "Multiple authentication mechanisms provided")
+                    .into_response(),
+            ),
+            crate::services::accounts::AccountAuthOutcome::RateLimited(wait) => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 0, &super::accounts::too_many_passwords(wait))
+                    .into_response(),
+            ),
+            _ => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 40, "Wrong username or password")
+                    .into_response(),
+            ),
+        };
+    }
     let mut auth = call.parameters.clone();
     auth.insert("f".into(), "json".into());
     let Some(check) = call.proxy.relay_safe("rest/ping", &auth).await else {

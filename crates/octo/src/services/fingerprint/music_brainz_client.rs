@@ -29,7 +29,12 @@ use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::{ReleaseDetails, ReleaseLookup};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
+use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
@@ -266,6 +271,10 @@ pub struct MusicBrainzClient {
     /// The questions held until MusicBrainz answers them, oldest first.
     held: Mutex<HeldQuestions>,
     /// A question held again while the re-asker waits: it tries again at once.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     nudge: Notify,
     /// What held questions came to, each kept for the next ask of that question, with when.
     settled: Mutex<VecDeque<(String, Asked, Instant)>>,
@@ -335,8 +344,14 @@ impl MusicBrainzClient {
             heart_line: tokio::sync::Mutex::new(()),
             hearts_waiting: AtomicUsize::new(0),
             not_before: Mutex::new(None),
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             answers: watch::Sender::new(0),
             held: Mutex::new(HeldQuestions::default()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             nudge: Notify::new(),
             settled: Mutex::new(VecDeque::new()),
             code_flights: Mutex::new(HashMap::new()),
@@ -496,6 +511,36 @@ impl MusicBrainzClient {
 
         let url = pure::build_recording_search_url(artist, title, duration_seconds);
         let Some(doc) = self.get(&url, "recording search").await? else {
+            return Ok(None);
+        };
+        self.cache
+            .set(key, Cached::Json(doc.clone()), 1, Self::SEARCH_TTL);
+        Ok(Some(doc))
+    }
+
+    /// Releases by album title and artist, for a Fix match an admin asked for: up to 10, in
+    /// MusicBrainz's order. Kept as long as a recording search.
+    pub async fn search_releases(
+        &self,
+        artist: &str,
+        album: &str,
+    ) -> Result<Option<Value>, MusicBrainzError> {
+        if dotnet::is_blank(album) {
+            return Ok(None);
+        }
+        let key = format!("release-search|{}", SongIdentity::match_key(artist, album));
+        if let Some(Cached::Json(cached)) = self.cache.get(&key) {
+            return Ok(Some(cached));
+        }
+        let mut query = format!("release:\"{}\"", lucene_phrase(album));
+        if !dotnet::is_blank(artist) {
+            query.push_str(&format!(" AND artist:\"{}\"", lucene_phrase(artist)));
+        }
+        let url = format!(
+            "release/?query={}&limit=10&fmt=json",
+            dotnet::escape_data_string(&query)
+        );
+        let Some(doc) = self.get(&url, "release search").await? else {
             return Ok(None);
         };
         self.cache
@@ -828,6 +873,32 @@ impl MusicBrainzClient {
         self.cache
             .set(key, Cached::Json(doc.clone()), 1, Self::ARTIST_TTL);
         Some(parse_artist_catalog_links(&doc))
+    }
+
+    /// MusicBrainz's whole answer for an artist id with its links and release groups
+    /// (`inc=url-rels+release-groups`), asked on `lane` and kept a day beside the answer
+    /// [`Self::artist_catalog_links`] keeps. Not known for an id that is not a MusicBrainz id or
+    /// one MusicBrainz has no artist under; busy when it could not be asked.
+    pub async fn artist_links_document(&self, mbid: &str, lane: Lane) -> MusicBrainzFact<Value> {
+        let id = dotnet::to_lower_invariant(mbid.trim());
+        if !pure::is_mbid(&id) {
+            return MusicBrainzFact::NotKnown;
+        }
+        let key = format!("artist-catalog-links|{id}");
+        if let Some(Cached::Json(doc)) = self.cache.get(&key) {
+            return MusicBrainzFact::Known(doc);
+        }
+        let relative = format!("artist/{id}?inc=url-rels+release-groups&fmt=json");
+        match self.ask_on(&relative, "artist links", lane).await {
+            Ok(Asked::Answer(doc)) => {
+                self.cache
+                    .set(key, Cached::Json(doc.clone()), 1, Self::ARTIST_TTL);
+                MusicBrainzFact::Known(doc)
+            }
+            Ok(Asked::NotKnown | Asked::Refused) => MusicBrainzFact::NotKnown,
+            Ok(Asked::GaveUp) => MusicBrainzFact::GaveUp,
+            Ok(Asked::Busy { .. }) | Err(_) => MusicBrainzFact::Busy,
+        }
     }
 
     /// Where the artist of this name is from, by a name search that takes only the same name
@@ -1585,6 +1656,7 @@ impl MusicBrainzClient {
     /// answers nothing: the re-asker waits for its next answer to any question, a question held
     /// again, or the end of a `Retry-After`.
     async fn re_ask_held(self: Arc<Self>) {
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         let mut answers = self.answers.subscribe();
         loop {
             let first = {
@@ -1614,6 +1686,7 @@ impl MusicBrainzClient {
 
     /// One turn of the re-asker at its oldest held question: asked again, then ended, counted as a
     /// failure, or left waiting for MusicBrainz to answer anything.
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     async fn re_ask_once(&self, question: &str, seen: u64, answers: &mut watch::Receiver<u64>) {
         #[cfg(test)]
         self.panic_if_told(question);
@@ -1692,6 +1765,7 @@ impl MusicBrainzClient {
 
     /// Waits for MusicBrainz to answer any question, for a question held again, or for the end of
     /// MusicBrainz's `Retry-After`.
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     async fn wait_for_work(&self, answers: &mut watch::Receiver<u64>) {
         let left = self.retry_after_left();
         let retry_after_ends = async move {
@@ -1700,10 +1774,13 @@ impl MusicBrainzClient {
                 None => std::future::pending::<()>().await,
             }
         };
-        tokio::select! {
-            _ = answers.changed() => {}
-            () = self.nudge.notified() => {}
-            () = retry_after_ends => {}
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
+        {
+            tokio::select! {
+                _ = answers.changed() => {}
+                () = self.nudge.notified() => {}
+                () = retry_after_ends => {}
+            }
         }
     }
 
@@ -2673,6 +2750,14 @@ fn asked_key(name: &str) -> String {
 fn names_key(artist_id: &str) -> String {
     format!("artist-names|{}", dotnet::to_lower_invariant(artist_id.trim()))
 }
+
+/// Text for inside a quoted Lucene phrase: backslashes and quotes escaped.
+fn lucene_phrase(text: &str) -> String {
+    text.trim().replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[path = "music_brainz_wanted.rs"]
+pub mod wanted;
 
 #[cfg(test)]
 #[path = "music_brainz_client_tests.rs"]

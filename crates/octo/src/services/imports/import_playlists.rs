@@ -10,7 +10,7 @@ use super::ImportList;
 use super::import_models::import_sources;
 use super::import_streaming;
 use crate::services::common::acquisition_tracker;
-use crate::services::library::NavidromePlaylistApi;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::playlists::held_playlists::{CreateOutcome, CreateRequest, HeldSlot};
 use crate::services::playlists::held_store::{HeldEntry, SongSnapshot};
 use crate::services::soulseek::SoulseekMetadataService;
@@ -60,7 +60,7 @@ pub trait PlaylistNavidrome: Send + Sync {
 
 /// The real one: Navidrome's native API as the admin.
 pub struct NavidromePlaylists {
-    pub api: Arc<NavidromePlaylistApi>,
+    pub api: Arc<dyn LibraryApi>,
     pub identity: NavidromeIdentityService,
 }
 

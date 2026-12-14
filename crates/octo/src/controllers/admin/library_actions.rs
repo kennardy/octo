@@ -419,7 +419,7 @@ async fn start_youtube_check(State(state): State<AppState>) -> Response {
     let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, settings);
     let keeper = policy
         .roster()
-        .and_then(|roster| roster.keeper(current.subsonic.admin_username.as_deref()));
+        .and_then(|roster| roster.keeper(state.settings.marks_admin().as_deref()));
     if !policy.on()
         || !settings.review_enabled
         || settings.effective_youtube_check_per_hour() == 0

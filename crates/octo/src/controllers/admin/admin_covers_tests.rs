@@ -36,7 +36,7 @@ fn side_of(picture: &[u8]) -> u32 {
 }
 
 struct Dashboard {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     folder: tempfile::TempDir,
 }
@@ -54,7 +54,7 @@ impl Dashboard {
             },
         );
         Dashboard {
-            app: app(state.clone()),
+            app: app((*state).clone()),
             state,
             folder,
         }
@@ -76,7 +76,7 @@ impl Dashboard {
         std::fs::write(&path, flac()).expect("written");
         let mut file = TagFile::open(&path).expect("opens");
         file.set_pictures(&[TagPicture::front_cover(sample_cover(), "image/jpeg")]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         self.state.download_history.record(DownloadHistoryEntry {
             artist: "Zephyr Echo".into(),
             title: "Glass".into(),

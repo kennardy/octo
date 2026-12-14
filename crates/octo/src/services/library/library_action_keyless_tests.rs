@@ -265,11 +265,11 @@ fn a_tagged_files_names_and_advisory_are_read() {
         bytes[frame * 417..frame * 417 + 4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
     }
     std::fs::write(&path, bytes).expect("written");
-    let mut file = TagFile::open(&path).expect("an MP3");
+    let mut file = octo_media::tags::TagFile::open(&path).expect("an MP3");
     file.set_title(Some("Teardrop (Live)"));
     file.set_album(Some("Mezzanine"));
     tag_writer_extras::set_advisory(&mut file, Some(1));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     let read = SoundFile::tagged(&slash_root(&path));
     assert_eq!(read.names.title.as_deref(), Some("Teardrop (Live)"));
@@ -375,6 +375,18 @@ async fn rig(keyed: bool, verify: bool) -> Rig {
     );
     rechecks.use_samples(samples);
     actions.use_kept_rechecks(Arc::new(rechecks));
+    actions.configure(|seams| {
+        seams.event_send = Some(Arc::new(|_inbox, msg| {
+            if let DriverMsg::Event {
+                event: ActionEvent::Record { ack: Some(ack), .. },
+                ..
+            } = msg
+            {
+                ack.send(AckAnswer::Saved);
+            }
+            true
+        }));
+    });
     Rig {
         _dir: dir,
         root,
@@ -408,18 +420,27 @@ impl Rig {
             .actions
             .keyless_original(request, &self.original, false)
             .await;
+        let (driver_inbox, _inbox) = root_mailbox();
         Admission {
             executor: self.actions.clone(),
             action: request.action,
             username: "admin".into(),
+            action_id: ActionKey::new("key-1".into()),
             original: self.original.clone(),
-            key: "key-1".into(),
             music_root: slash_root(&self.root),
             started_last_write: last_write_ticks(&self.original.absolute_path),
             quarantine_path: Mutex::new(None),
+            handoff: OnceLock::new(),
+            driver_inbox,
+            worker_id: WorkerId::FIRST,
             any_quality: request.anyway.is_some(),
             forgotten: Mutex::new(Vec::new()),
             picked: request.picked,
+            has_picked_id: request.picked_id.is_some(),
+            known: KnownSwap::default(),
+            fix_spec: None,
+            edit_scope: None,
+            candidate_deps: self.actions.candidate_deps(),
             keyless,
             link: Mutex::new(std::sync::Weak::new()),
         }
@@ -427,6 +448,34 @@ impl Rig {
 
     fn original_stays(&self) -> bool {
         Path::new(&self.original.absolute_path).exists()
+    }
+}
+
+/// The file's last write in .NET ticks, as the press reads it when the action starts.
+fn last_write_ticks(path: &str) -> i64 {
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .expect("the original's last write");
+    dotnet_ticks(chrono::DateTime::<Utc>::from(modified))
+}
+
+impl Admission {
+    /// The admission check as the download service runs it: under passes over the music folder.
+    async fn admit(&self, candidate: &str) -> Result<Option<String>, Exit> {
+        use crate::services::gate::{GateCancel, PointOneOutcome, TargetSet, TestGate};
+
+        let root = PathBuf::from(&self.music_root);
+        let gate = TestGate::new(&root, root.join(".unused-pool"));
+        let mut unlocked = gate.mint_unlocked();
+        let passes = match gate
+            .gate
+            .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+            .await
+        {
+            PointOneOutcome::Pass(pass) => pass.into_passes(),
+            other => panic!("expected a pass over the music folder, got {other:?}"),
+        };
+        self.admit_with_pass(&passes, candidate).await
     }
 }
 

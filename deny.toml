@@ -24,6 +24,8 @@ ignore = [
 # copyleft licence above all) fails the check until it is looked at and added here.
 allow = [
     "Apache-2.0",
+    # wasmtime and cranelift, for octo-library's test oracle only (a dev-dependency).
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
@@ -33,6 +35,8 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
+# libsqlite3-sys (MIT) builds SQLite's own C source, which is in the public domain. nix is a dependency of
+# octo-store on Linux targets only.
 # Octo's own crates are publish = false and covered by the repository's LICENSE, not checked here.
 private = { ignore = true }
 

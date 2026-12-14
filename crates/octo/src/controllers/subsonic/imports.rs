@@ -15,6 +15,7 @@ use tracing::info;
 use super::caller_checks::{SubsonicCall, is_successful_subsonic_response, listener_name};
 use crate::app::AppState;
 use crate::controllers::admin::imports::app_error;
+use crate::http::body_budget::{self, Unread};
 use crate::http::error::{AppError, AppResult, SUBSONIC_VERSION};
 use crate::http::routes::RouteSet;
 use crate::services::imports::ImportActionResult;
@@ -161,12 +162,16 @@ pub async fn import_text(State(state): State<AppState>, req: Request) -> AppResu
 /// name.
 pub async fn import_file(State(state): State<AppState>, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, IMPORT_FILE_BODY).await else {
-        return Ok(error(
-            &state,
-            0,
-            "That file is larger than 64 MB. Split it into smaller files.",
-        ));
+    let body = match body_budget::read(body, IMPORT_FILE_BODY).await {
+        Ok(body) => body,
+        Err(Unread::TooLarge) => {
+            return Ok(error(
+                &state,
+                0,
+                "That file is larger than 64 MB. Split it into smaller files.",
+            ));
+        }
+        Err(Unread::Busy) => return Ok(error(&state, 0, crate::http::rest_body::BUSY)),
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let user = match caller(&state, &call).await {
@@ -245,9 +250,9 @@ fn answer_action(state: &AppState, call: &str, result: &ImportActionResult) -> A
     Ok(octo_answer(state, "importAction", to_value(result)?).into_response())
 }
 
-/// One thing to do: addLink (url), playlist/stream/fetch (id, on), songs (id, key...), refresh
-/// (id), remove (id), pause, resume, retry (key... or none for every song not found), skip
-/// (key...), clear.
+/// One thing to do: addLink (url), playlist/stream/autoRefresh/fetch (id, on), songs (id,
+/// key...), refresh (id), remove (id), pause, resume, retry (key... or none for every song not
+/// found), skip (key...), clear.
 pub async fn import_action(State(state): State<AppState>, req: Request) -> AppResult {
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
@@ -271,6 +276,7 @@ pub async fn import_action(State(state): State<AppState>, req: Request) -> AppRe
             "addlink" => imports.add_link(&user, &url).await?,
             "playlist" => imports.set_playlist(&user, &id, on).await,
             "stream" => imports.set_streaming(&user, &id, on),
+            "autorefresh" => imports.set_auto_refresh(&user, &id, on),
             "fetch" => imports.set_get_missing(&user, &id, on),
             "songs" => imports.get_songs(&user, &id, &keys),
             "refresh" => imports.refresh(&user, &id).await?,

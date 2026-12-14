@@ -1,15 +1,17 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use indexmap::IndexMap;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 use tracing::{info, warn};
+
+use crate::services::accounts::AccountService;
 
 /// One library as Navidrome reports it. `folder` is the path Octo should use: remotePath when
 /// Navidrome supplies one (how other services see the same library), otherwise its own path.
@@ -102,8 +104,12 @@ struct Inner {
     state: Mutex<State>,
     /// `_detectGate`: one detection at a time.
     detect_gate: tokio::sync::Mutex<()>,
+    /// One admin login at a time, holding when the last one failed.
+    login_gate: tokio::sync::Mutex<Option<Instant>>,
     /// Which addresses refused `_sort=id` deep in their song list.
     walk_memory: WalkMemory,
+    /// Independent Octo accounts service, used for admin identity in `ServerMode::Octo`.
+    accounts: OnceLock<Arc<AccountService>>,
 }
 
 #[derive(Default)]
@@ -170,9 +176,17 @@ impl NavidromeIdentityService {
                 http,
                 state: Mutex::new(State::default()),
                 detect_gate: tokio::sync::Mutex::new(()),
+                login_gate: tokio::sync::Mutex::new(None),
                 walk_memory: WalkMemory::default(),
+                accounts: OnceLock::new(),
             }),
         }
+    }
+
+    /// Attaches the independent `AccountService` so `get_scan_auth()`, `admin_user_name()`, and
+    /// `has_admin_identity()` resolve Octo's owner/admin account in `ServerMode::Octo`.
+    pub fn use_accounts(&self, accounts: Arc<AccountService>) {
+        let _ = self.inner.accounts.set(accounts);
     }
 
     /// Which addresses refused `_sort=id` deep in their song list (a handle to the shared set).
@@ -208,6 +222,13 @@ impl NavidromeIdentityService {
     /// Subsonic auth triplet (u/t/s) for authenticated Subsonic calls such as startScan, or
     /// `None` if no admin identity has been captured/configured yet.
     pub fn get_scan_auth(&self) -> Option<(String, String, String)> {
+        if self.inner.settings.startup_mode().mode() == ServerMode::Octo {
+            return self
+                .inner
+                .accounts
+                .get()
+                .and_then(|accounts| accounts.first_active_admin_scan_auth());
+        }
         let state = self.inner.state.lock();
         match (&state.username, &state.subsonic_token, &state.subsonic_salt) {
             (Some(u), Some(t), Some(s)) if !u.is_empty() && !t.is_empty() && !s.is_empty() => {
@@ -219,6 +240,13 @@ impl NavidromeIdentityService {
 
     /// The user name of the admin identity, once an admin sign-in has been captured.
     pub fn admin_user_name(&self) -> Option<String> {
+        if self.inner.settings.startup_mode().mode() == ServerMode::Octo {
+            return self
+                .inner
+                .accounts
+                .get()
+                .and_then(|accounts| accounts.first_active_admin_username());
+        }
         self.inner
             .state
             .lock()
@@ -388,12 +416,19 @@ impl NavidromeIdentityService {
         }
         self.inner.state.lock().libraries = libraries.clone();
 
-        // An explicit pin wins. Absent one, behave exactly as before and take the first entry,
-        // so an existing install's download target cannot move on update. A pin that no longer
+        // An explicit pin wins. Absent one, take Navidrome's main library, the lowest number,
+        // since some Navidrome versions list libraries by name. A pin that no longer
         // matches anything Navidrome reports falls back the same way rather than stranding
         // downloads.
         let pinned = settings.subsonic.library_path.trim();
-        let mut chosen = &libraries[0];
+        let number = |library: &&NavidromeLibrary| {
+            library
+                .id
+                .as_deref()
+                .and_then(|id| id.parse::<i64>().ok())
+                .unwrap_or(i64::MAX)
+        };
+        let mut chosen = libraries.iter().min_by_key(number).unwrap_or(&libraries[0]);
         if !pinned.is_empty() {
             match libraries.iter().find(|l| l.folder == pinned) {
                 Some(found) => chosen = found,
@@ -500,6 +535,14 @@ impl NavidromeIdentityService {
     /// startup so a missing credential is one clear log line, not one silent failure per
     /// action.
     pub fn has_admin_identity(&self) -> bool {
+        let settings = self.inner.settings.current();
+        if self.inner.settings.startup_mode().is_octo() {
+            return self
+                .inner
+                .accounts
+                .get()
+                .is_some_and(|accounts| accounts.first_active_admin_username().is_some());
+        }
         if self
             .inner
             .state
@@ -510,7 +553,6 @@ impl NavidromeIdentityService {
         {
             return true;
         }
-        let settings = self.inner.settings.current();
         settings
             .subsonic
             .admin_username
@@ -524,11 +566,31 @@ impl NavidromeIdentityService {
     }
 
     /// Ensure a usable admin JWT: a captured one, else a fresh login with configured admin
-    /// creds. Returns the token or `None` when neither is available.
+    /// creds. Returns the token or `None` when neither is available. Callers that ask together
+    /// share one login and its answer: Navidrome limits logins per address, and everyone who
+    /// signs in through Octo counts against the same one.
     async fn ensure_jwt(&self) -> Option<String> {
-        if let Some(jwt) = self.inner.state.lock().jwt.clone().filter(|j| !j.is_empty()) {
+        if let Some(jwt) = self.standing_jwt() {
             return Some(jwt);
         }
+        let asked = Instant::now();
+        let mut last_failure = self.inner.login_gate.lock().await;
+        if let Some(jwt) = self.standing_jwt() {
+            return Some(jwt);
+        }
+        if last_failure.is_some_and(|at| at >= asked) {
+            return None;
+        }
+        let jwt = self.log_in_as_admin().await;
+        *last_failure = jwt.is_none().then(Instant::now);
+        jwt
+    }
+
+    fn standing_jwt(&self) -> Option<String> {
+        self.inner.state.lock().jwt.clone().filter(|j| !j.is_empty())
+    }
+
+    async fn log_in_as_admin(&self) -> Option<String> {
         let settings = self.inner.settings.current();
         let subsonic = &settings.subsonic;
         let (Some(user), Some(password), Some(url)) = (
@@ -697,10 +759,80 @@ mod tests {
             Some(("admin".into(), "tok".into(), "salt".into()))
         );
 
-        // Unpinned, the first library wins, and it is not mounted here: nothing is adopted.
+        // Unpinned, the main library wins, and it is not mounted here: nothing is adopted.
         let ids = service(&server.uri(), Some(("admin", "pw")), "");
         assert_eq!(ids.detect_music_folder(true).await, None);
         assert_eq!(ids.effective_download_path("./downloads"), "./downloads");
+    }
+
+    async fn ask_together(status: u16) -> (Vec<Option<String>>, NavidromeIdentityService, MockServer) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({
+                        "token": "jwt-1", "isAdmin": true, "username": "admin",
+                    }))
+                    .set_delay(std::time::Duration::from_millis(150)),
+            )
+            .mount(&server)
+            .await;
+        let ids = service(&server.uri(), Some(("admin", "pw")), "");
+        let answers = futures::future::join_all((0..8).map(|_| ids.ensure_admin_jwt())).await;
+        (answers, ids, server)
+    }
+
+    async fn logins(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.expect("recorded requests");
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/auth/login")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn callers_that_ask_together_share_one_login() {
+        let (answers, ids, server) = ask_together(200).await;
+        assert!(answers.iter().all(|jwt| jwt.as_deref() == Some("jwt-1")));
+        assert_eq!(logins(&server).await, 1);
+
+        ids.invalidate_admin_jwt("jwt-1");
+        assert_eq!(ids.ensure_admin_jwt().await.as_deref(), Some("jwt-1"));
+        assert_eq!(logins(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn callers_that_ask_together_share_a_refused_login_and_the_next_one_tries_again() {
+        let (answers, ids, server) = ask_together(429).await;
+        assert!(answers.iter().all(Option::is_none));
+        assert_eq!(logins(&server).await, 1);
+
+        assert_eq!(ids.ensure_admin_jwt().await, None);
+        assert_eq!(logins(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn the_main_library_is_the_music_folder_in_whatever_order_navidrome_lists_them() {
+        let (main, kids) = (
+            tempfile::tempdir().expect("temp dir"),
+            tempfile::tempdir().expect("temp dir"),
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/library"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "id": 2, "name": "Kids", "path": kids.path().to_string_lossy() },
+                { "id": 1, "name": "Music Library", "path": main.path().to_string_lossy() },
+            ])))
+            .mount(&server)
+            .await;
+        let ids = service(&server.uri(), None, "");
+        ids.capture_login(br#"{"token":"jwt","isAdmin":true,"username":"admin"}"#);
+        assert_eq!(
+            ids.detect_music_folder(true).await,
+            Some(main.path().to_string_lossy().into_owned())
+        );
     }
 
     #[tokio::test]

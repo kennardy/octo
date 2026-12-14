@@ -289,6 +289,10 @@ impl TopSongsService {
         let mut switches = reach.switches();
         let inner = Arc::downgrade(&self.inner);
         handle.spawn(async move {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "Deezer reachability watch channel; never crosses a root"
+            )]
             while switches.changed().await.is_ok() {
                 let Some(inner) = inner.upgrade() else {
                     return;

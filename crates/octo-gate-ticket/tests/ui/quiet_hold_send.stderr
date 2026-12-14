@@ -1,0 +1,76 @@
+error[E0277]: `std::sync::MutexGuard<'_, u32>` cannot be sent between threads safely
+  --> tests/ui/quiet_hold_send.rs:10:17
+   |
+10 |     assert_send(guard);
+   |     ----------- ^^^^^ `std::sync::MutexGuard<'_, u32>` cannot be sent between threads safely
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = help: within `DataMutexGuard<'_, u32>`, the trait `Send` is not implemented for `std::sync::MutexGuard<'_, u32>`
+note: required because it appears within the type `DataMutexGuard<'_, u32>`
+  --> src/thread.rs
+   |
+   | pub struct DataMutexGuard<'a, T> {
+   |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+  --> tests/ui/quiet_hold_send.rs:6:19
+   |
+ 6 | fn assert_send<T: Send>(_value: T) {}
+   |                   ^^^^ required by this bound in `assert_send`
+help: consider dereferencing here
+   |
+10 |     assert_send(*guard);
+   |                 +
+
+error[E0277]: `*const ()` cannot be sent between threads safely
+  --> tests/ui/quiet_hold_send.rs:10:17
+   |
+10 |     assert_send(guard);
+   |     ----------- ^^^^^ `*const ()` cannot be sent between threads safely
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = help: within `DataMutexGuard<'_, u32>`, the trait `Send` is not implemented for `*const ()`
+note: required because it appears within the type `PhantomData<*const ()>`
+  --> $RUST/core/src/marker.rs
+note: required because it appears within the type `QuietHold`
+  --> src/quiet.rs
+   |
+   | pub struct QuietHold {
+   |            ^^^^^^^^^
+note: required because it appears within the type `DataMutexGuard<'_, u32>`
+  --> src/thread.rs
+   |
+   | pub struct DataMutexGuard<'a, T> {
+   |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+  --> tests/ui/quiet_hold_send.rs:6:19
+   |
+ 6 | fn assert_send<T: Send>(_value: T) {}
+   |                   ^^^^ required by this bound in `assert_send`
+help: consider dereferencing here
+   |
+10 |     assert_send(*guard);
+   |                 +
+
+error[E0277]: `*const ()` cannot be sent between threads safely
+  --> tests/ui/quiet_hold_send.rs:15:17
+   |
+15 |     assert_send(hold);
+   |     ----------- ^^^^ `*const ()` cannot be sent between threads safely
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = help: within `QuietHold`, the trait `Send` is not implemented for `*const ()`
+note: required because it appears within the type `PhantomData<*const ()>`
+  --> $RUST/core/src/marker.rs
+note: required because it appears within the type `QuietHold`
+  --> src/quiet.rs
+   |
+   | pub struct QuietHold {
+   |            ^^^^^^^^^
+note: required by a bound in `assert_send`
+  --> tests/ui/quiet_hold_send.rs:6:19
+   |
+ 6 | fn assert_send<T: Send>(_value: T) {}
+   |                   ^^^^ required by this bound in `assert_send`

@@ -2,6 +2,12 @@
 //! skips without touching the disk, how failures and crashes are remembered, and new arrivals
 //! first.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use chrono::TimeZone;
@@ -1451,7 +1457,7 @@ async fn the_dashboard_says_how_far_the_profiles_are_updated() {
 
     let js = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../octo/wwwroot/admin/admin.js"
+        "/../../wwwroot/admin/admin.js"
     ))
     .expect("the dashboard script");
     let start = js.find("const sonicStates = ").expect("the analysis's states");
@@ -1739,7 +1745,7 @@ async fn an_outside_song_takes_its_tempo_and_isrc_from_its_own_tags() {
             file.set_bpm(bpm);
         }
         octo_media::tags::tag_writer_extras::set_text(&mut file, octo_media::tags::TagFields::ISRC, isrc);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     };
     let with_tag = tagged("tagged.flac", Some(96), Some("GBAAA9800001"));

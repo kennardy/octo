@@ -36,7 +36,10 @@ pub const KID_ENDPOINTS: &[&str] = &[
     "getStarred",
     "getStarred2",
     "getPlayQueue",
+    "getPlayQueueByIndex",
     "getSong",
+    "getLibraryList",
+    "previewSmartPlaylist",
 ];
 
 /// The message of the error 70 a kid profile gets for an explicit song.
@@ -57,10 +60,10 @@ pub fn is_kid(caller: &FamilyCaller) -> bool {
 /// `unrated_is_explicit`.
 pub fn is_explicit(indexed: Option<&str>, answered: Option<&str>, unrated_is_explicit: bool) -> bool {
     let mark = indexed.or(answered).unwrap_or("").trim();
-    if mark.eq_ignore_ascii_case(EXPLICIT_WORD) {
+    if mark.eq_ignore_ascii_case(EXPLICIT_WORD) || mark.eq_ignore_ascii_case("e") {
         return true;
     }
-    if mark.eq_ignore_ascii_case(CLEAN_WORD) {
+    if mark.eq_ignore_ascii_case(CLEAN_WORD) || mark.eq_ignore_ascii_case("c") {
         return false;
     }
     unrated_is_explicit
@@ -150,6 +153,16 @@ mod tests {
         assert!(!is_explicit(None, None, false));
         assert!(is_explicit(Some(""), None, true));
         assert!(!is_explicit(Some("clean"), None, true));
+    }
+
+    #[test]
+    fn kids_get_the_filter_on_library_lists() {
+        let kid = FamilyCaller::member("kid", Preset::Kid, Abilities::preset(Preset::Kid));
+        let listener = FamilyCaller::member("sam", Preset::Listener, Abilities::preset(Preset::Listener));
+        for endpoint in ["getLibraryList", "previewSmartPlaylist"] {
+            assert!(applies(&kid, endpoint), "{endpoint}");
+            assert!(!applies(&listener, endpoint), "{endpoint}");
+        }
     }
 
     #[test]

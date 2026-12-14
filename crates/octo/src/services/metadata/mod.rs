@@ -3,6 +3,9 @@
 //! hides, and the genre backfill's run state, undo journal and worker. The genre normalizer, the
 //! Accept-Language header and Apple's answers in Deezer's shape are `octo_core::metadata`.
 
+pub mod album_fill_ins;
+#[cfg(test)]
+mod album_fill_ins_tests;
 pub mod deezer_metadata_service;
 pub mod deezer_race;
 pub mod deezer_rate_limit_handler;
@@ -12,9 +15,11 @@ pub mod deezer_stand_in;
 pub mod genre_backfill_journal;
 pub mod genre_backfill_state;
 pub mod genre_backfill_worker;
+pub mod outside_wait;
 #[cfg(test)]
 pub(crate) mod race_rig;
 
+pub use album_fill_ins::{AlbumFillIns, FillIn};
 pub use deezer_metadata_service::{DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo};
 pub use deezer_race::{Raced, Searched};
 pub use deezer_rate_limit_handler::{AskFor, DeezerRateLimitHandler};
@@ -26,3 +31,4 @@ pub use genre_backfill_state::{
     GenreBackfillChange, GenreBackfillRun, GenreBackfillScope, GenreBackfillStatus, GenreBackfillStore,
 };
 pub use genre_backfill_worker::{GenreBackfillRequest, GenreBackfillWorker};
+pub use outside_wait::OutsideWait;

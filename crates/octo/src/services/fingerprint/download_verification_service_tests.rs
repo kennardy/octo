@@ -892,8 +892,7 @@ fn read_isrcs_a_file_that_is_not_there_is_empty() {
 /// ISRC atom (which ffmpeg does not write) written by the tag writer into a file ffmpeg made.
 #[test]
 fn read_isrcs_reads_every_containers_isrc_tag() {
-    if !crate::services::test_support::ffmpeg_available() {
-        eprintln!("skipped: ffmpeg is not on the PATH");
+    if !crate::services::test_audio::tools_ready(&["ffmpeg"]) {
         return;
     }
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -914,7 +913,7 @@ fn read_isrcs_reads_every_containers_isrc_tag() {
         let m4a = dir.path().join("tagged.m4a");
         let mut file = TagFile::open(&m4a).expect("ffmpeg's m4a opens");
         tag_writer_extras::set_text(&mut file, octo_media::tags::TagFields::ISRC, Some("JPU901901234"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     ffmpeg(&format!("{TONE} -c:a flac untagged.flac"));
 

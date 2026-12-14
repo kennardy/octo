@@ -69,7 +69,7 @@ impl Root {
         if advisory.is_some() {
             tag_writer_extras::set_advisory(&mut file, advisory);
         }
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     }
 
@@ -121,7 +121,11 @@ impl Root {
             Arc::new(ExplicitBackfillStore::new(None)),
             journal.clone(),
             catalog.clone(),
-            Arc::new(SettingsStore::for_tests(AppSettings::default())),
+            {
+                let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+                settings.set_raw("Library:DownloadPath", Some(&self.dir.path().to_string_lossy()));
+                settings
+            },
             ExplicitBackfillServices::default(),
         )
         .for_tests(Arc::new(move || {
@@ -134,6 +138,52 @@ impl Root {
 
 fn advisory_of(path: &str) -> Option<i32> {
     tag_writer_extras::read_advisory(&TagFile::open(path).expect("opens"))
+}
+
+#[tokio::test]
+async fn octo_mode_the_songs_come_from_library_db_and_ask_no_navidrome() {
+    let rig = crate::services::library::navidrome_song_list::octo_fixture::OctoRig::new().await;
+    let file = rig.file("Logic/America.flac");
+    rig.row(
+        "s-america",
+        "Logic/America.flac",
+        "America",
+        "Logic",
+        "Album",
+        "",
+        "e",
+    )
+    .await;
+    let library: Arc<dyn ILocalLibraryService> = rig.local();
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(Some(rig.dir.path().join("tag-edits.json")))),
+        Arc::new(FakeCatalog::default()),
+        rig.settings.clone(),
+        ExplicitBackfillServices {
+            identity: Some(Arc::new(NavidromeIdentityService::new(
+                rig.settings.clone(),
+                reqwest::Client::new(),
+            ))),
+            http: Some(reqwest::Client::new()),
+            library: Some(library),
+        },
+    );
+
+    let songs = worker
+        .songs(&CancellationToken::new())
+        .await
+        .ok()
+        .expect("listed");
+
+    assert_eq!(songs.len(), 1);
+    assert_eq!(
+        songs[0].0.path,
+        navidrome_song_list::full_path(&file.to_string_lossy())
+    );
+    assert_eq!(songs[0].0.navidrome_id.as_deref(), Some("s-america"));
+    assert_eq!(songs[0].1.as_deref(), Some("e"));
+    assert_eq!(rig.requests().await, 0, "Navidrome was not asked");
 }
 
 #[tokio::test]
@@ -191,7 +241,7 @@ async fn apply_writes_explicit_and_clean_in_place_journals_each_and_undo_takes_t
     {
         let mut file = TagFile::open(&changed).expect("opens");
         file.set_title(Some("America (edited by hand)"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
@@ -293,7 +343,7 @@ async fn undo_leaves_alone_a_mark_someone_changed_within_the_same_second_at_the_
     {
         let mut file = TagFile::open(&america).expect("opens");
         octo_media::tags::tag_writer_extras::set_advisory(&mut file, Some(2));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     std::fs::File::options()
         .write(true)
@@ -558,4 +608,135 @@ fn explicit_marks_keep_to_the_shared_library() {
         assert_eq!(kept[0].0.path, "/music/A/a.flac");
     }
     assert_eq!(worker_with(false, &[]).shared_only(listed).len(), 2);
+}
+
+#[test]
+fn music_path_uses_shared_music_folder_over_pending_save() {
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: octo_core::settings::SubsonicSettings {
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some("/start-music"));
+    let music_folder = MusicFolder::new(&settings);
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(None)),
+        Arc::new(FakeCatalog::default()),
+        Arc::clone(&settings),
+        ExplicitBackfillServices::default(),
+    )
+    .with_music_folder(music_folder.clone());
+
+    settings.set_raw("Library:DownloadPath", Some("/saved-for-restart"));
+    assert_eq!(worker.music_path(), "/start-music");
+
+    music_folder.set_for_tests("/override-music");
+    assert_eq!(worker.music_path(), "/override-music");
+}
+
+#[tokio::test]
+async fn apply_waits_for_closed_music_root_before_taking_write_gate() {
+    use crate::services::gate::test_kit::{ManualProbeSleeper, ScriptedChecker};
+    use crate::services::gate::{
+        GateOptions, GateParts, Locks, PlacementGate, ProbeSleeper, Target, TargetChecker,
+    };
+
+    let root = Root::new();
+    let song = root.flac("america.flac", "Logic", "America");
+    let pool_dir = tempfile::tempdir().expect("pool dir");
+
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    settings.set_raw("Library:DownloadPath", Some(&root.dir.path().to_string_lossy()));
+    let music_folder = MusicFolder::new(&settings);
+    let write_gate = LibraryWriteGate::new();
+    let locks = Locks::with_write_lock(write_gate.gated_lock());
+    let app_token = CancellationToken::new();
+    let base = PlacementGate::standalone_parts(
+        Arc::clone(&settings),
+        music_folder.clone(),
+        locks.clone(),
+        app_token.clone(),
+    );
+    let checker = Arc::new(ScriptedChecker::new(
+        root.dir.path().to_path_buf(),
+        pool_dir.path().to_path_buf(),
+    ));
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder.clone(),
+        locks.clone(),
+        base.spawner.clone(),
+        app_token,
+        GateOptions {
+            checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            sleeper: Some(Arc::clone(&sleeper) as Arc<dyn ProbeSleeper>),
+            file_ops: None,
+            handle_tracker: None,
+            violations: None,
+        },
+    );
+    write_gate.set_gate_parts(GateParts {
+        gate,
+        locks,
+        spawner: base.spawner,
+    });
+
+    let mut catalog = FakeCatalog::default();
+    catalog.by_name.insert(
+        "logic|america".into(),
+        CatalogTrackAnswer::found(vec![track("1", "America", "Logic", 1)]),
+    );
+    let listed = vec![(
+        ExplicitBackfillSong {
+            path: song.clone(),
+            navidrome_id: Some("nd-1".into()),
+        },
+        Some(String::new()),
+    )];
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(None)),
+        Arc::new(catalog),
+        settings,
+        ExplicitBackfillServices::default(),
+    )
+    .with_music_folder(music_folder)
+    .with_write_gate(write_gate.clone())
+    .for_tests(Arc::new(move || {
+        let listed = listed.clone();
+        Box::pin(async move { listed })
+    }));
+
+    worker
+        .run_to_end(ExplicitBackfillRequest::of(ExplicitBackfillMode::Preview))
+        .await;
+    assert_eq!(worker.current().explicit, 1);
+
+    checker.set_wait(Target::MusicRoot, "music folder offline", false);
+    let apply_fut = worker.run_to_end(ExplicitBackfillRequest::new(
+        ExplicitBackfillMode::Apply,
+        "brandon",
+    ));
+    let driver = async {
+        let _ = sleeper.wait_next_sleep().await;
+        // Write gate must NOT be held while waiting for the closed music root before begin_job.
+        assert_eq!(write_gate.job(), None);
+        assert!(
+            write_gate
+                .try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
+                .is_some()
+        );
+
+        checker.set_pass(Target::MusicRoot);
+        assert!(sleeper.release_one());
+    };
+    tokio::join!(apply_fut, driver);
+
+    assert_eq!(worker.current().status, ExplicitBackfillStatus::Completed);
+    assert_eq!(worker.current().written, 1);
+    assert_eq!(write_gate.job(), None);
 }

@@ -12,7 +12,7 @@ use super::*;
 use crate::http::pipeline::{App, build_with};
 use crate::http::routes::RouteSet;
 
-fn state(url: &str) -> AppState {
+fn state(url: &str) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(url.to_string()),
@@ -22,8 +22,8 @@ fn state(url: &str) -> AppState {
     })
 }
 
-fn app(state: AppState) -> App {
-    build_with(state, RouteSet::new())
+fn app(state: &AppState) -> App {
+    build_with(state.clone(), RouteSet::new())
 }
 
 struct Reply {
@@ -64,6 +64,21 @@ fn octo_owned_paths_are_matched_as_the_controller_matched_them() {
         ("favicon.ico", true),
         ("FAVICON.ICO", true),
         ("favicon.ico/x", false),
+        ("player", true),
+        ("player/nope.js", true),
+        ("PLAYER/foo", true),
+        ("//admin", true),
+        ("//administrator", true),
+        ("//dashboard", true),
+        ("api//admin/settings", true),
+        ("//api///admin/settings", true),
+        ("api//family/settings", true),
+        ("//family", true),
+        ("//player", true),
+        ("//assets/x.png", true),
+        ("//assets", true),
+        ("//favicon.ico", true),
+        ("//favicon.ico/x", false),
         ("rest/ping", false),
         ("api/song", false),
     ] {
@@ -95,7 +110,7 @@ async fn an_unknown_subsonic_call_is_relayed_with_its_status_body_and_allowliste
         )
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     let r = send(
         &app,
@@ -128,7 +143,7 @@ async fn a_method_the_routes_do_not_take_is_relayed_with_that_method() {
         )
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     let r = send(&app, Method::DELETE, "/rest/getAlbum?f=json&id=x", &[], "").await;
 
@@ -147,7 +162,7 @@ async fn a_json_body_is_forwarded_as_sent_with_the_parameters_in_the_query() {
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
     let body = r#"{"u": "admin", "p": "pw", "f": "json", "username": "admin"}"#;
 
     let r = send(
@@ -179,7 +194,7 @@ async fn a_native_admin_login_passing_through_is_captured() {
         .mount(&server)
         .await;
     let state = state(&server.uri());
-    let app = app(state.clone());
+    let app = app(&state);
 
     let r = send(
         &app,
@@ -204,7 +219,7 @@ async fn a_native_admin_login_passing_through_is_captured() {
 #[tokio::test]
 async fn an_unreachable_navidrome_is_the_error_envelope() {
     let address = crate::services::test_support::refused_address();
-    let app = app(state(&format!("http://{address}")));
+    let app = state(&format!("http://{address}")).map(|s| app(&s));
 
     let r = send(&app, Method::GET, "/rest/getArtists?f=json", &[], "").await;
 
@@ -220,7 +235,7 @@ async fn an_unreachable_navidrome_is_the_error_envelope() {
 #[tokio::test]
 async fn octo_owned_paths_and_the_root_are_never_relayed() {
     let server = MockServer::builder().start().await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     assert_eq!(
         send(&app, Method::GET, "/favicon.ico", &[], "").await.status,
@@ -230,6 +245,18 @@ async fn octo_owned_paths_and_the_root_are_never_relayed() {
         send(&app, Method::POST, "/%61dmin/x", &[], "").await.status,
         StatusCode::NOT_FOUND
     );
+    for uri in [
+        "///admin",
+        "///dashboard",
+        "/api//admin/settings",
+        "/api//family/settings",
+    ] {
+        assert_eq!(
+            send(&app, Method::GET, uri, &[], "").await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
     for method in [Method::GET, Method::HEAD] {
         assert_eq!(
             send(&app, method.clone(), "/", &[], "").await.status,
@@ -250,7 +277,7 @@ async fn a_post_to_the_bare_address_is_relayed() {
         .respond_with(ResponseTemplate::new(405).set_body_raw("nope", "text/plain"))
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     let r = send(&app, Method::POST, "/", &[], "").await;
 
@@ -262,7 +289,7 @@ async fn a_post_to_the_bare_address_is_relayed() {
 // ---- savePlayQueue, read for the songs fetched ahead ------------------------------------------
 
 /// A state with the songs fetched ahead on or off, and one outside song in its registry.
-fn prefetch_state(url: &str, on: bool) -> (AppState, String) {
+fn prefetch_state(url: &str, on: bool) -> (octo_gate_ticket::Guarded<AppState>, String) {
     let state = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(url.to_string()),
@@ -303,9 +330,9 @@ async fn a_saved_play_queue_is_relayed_as_it_came_and_read_for_the_songs_fetched
     let uri = "/rest/savePlayQueue?id=lib-1&id=lib-2&id=lib-3&current=lib-2&u=alice&t=tok&s=salt&v=1.16.1&c=Octo&f=json";
 
     let (off, _) = prefetch_state(&server.uri(), false);
-    let before = send(&app(off), Method::GET, uri, &[], "").await;
+    let before = send(&app(&off), Method::GET, uri, &[], "").await;
     let (on, _) = prefetch_state(&server.uri(), true);
-    let after = send(&app(on.clone()), Method::GET, uri, &[], "").await;
+    let after = send(&app(&on), Method::GET, uri, &[], "").await;
 
     assert_eq!(after.status, before.status);
     assert_eq!(after.body, before.body);
@@ -337,8 +364,8 @@ async fn a_saved_queue_that_starts_with_an_outside_song_is_answered_as_before_an
     let uri = format!(
         "/rest/savePlayQueueByIndex?id={outside}&currentIndex=0&u=alice&t=tok&s=salt&v=1.16.1&c=Octo&f=json"
     );
-    let before = send(&app(off), Method::GET, &uri, &[], "").await;
-    let after = send(&app(on.clone()), Method::GET, &uri, &[], "").await;
+    let before = send(&app(&off), Method::GET, &uri, &[], "").await;
+    let after = send(&app(&on), Method::GET, &uri, &[], "").await;
     assert_eq!(after.status, before.status);
     assert_eq!(after.body, before.body);
     crate::services::common::test_fakes::until(|| on.prefetch.saved_queue_of("alice").is_some()).await;
@@ -359,9 +386,328 @@ async fn a_saved_queue_with_a_refused_sign_in_is_not_read() {
         .await;
     let (on, outside) = prefetch_state(&server.uri(), true);
     let uri = format!("/rest/savePlayQueue?id={outside}&u=mallory&t=bad&s=salt&v=1.16.1&c=x&f=json");
-    send(&app(on.clone()), Method::GET, &uri, &[], "").await;
+    send(&app(&on), Method::GET, &uri, &[], "").await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(on.prefetch.saved_queue_of("mallory").is_none());
+}
+
+fn counted_body(total: usize, read: Arc<std::sync::atomic::AtomicUsize>) -> Body {
+    const CHUNK: usize = 64 * 1024;
+    let chunks = total.div_ceil(CHUNK);
+    let stream = futures::stream::iter((0..chunks).map(move |n| {
+        let len = CHUNK.min(total - n * CHUNK);
+        read.fetch_add(len, std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'a'; len]))
+    }));
+    Body::from_stream(stream)
+}
+
+async fn send_body(app: &App, uri: &str, content_type: &str, length: Option<usize>, body: Body) -> Reply {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", content_type);
+    if let Some(length) = length {
+        req = req.header("content-length", length.to_string());
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(body).expect("request"))
+        .await
+        .expect("infallible");
+    let (parts, body) = res.into_parts();
+    let body = body.collect().await.expect("body").to_bytes();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }
+}
+
+#[tokio::test]
+async fn rest_body_over_the_cap_is_refused_with_words_and_never_read_whole() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    for uri in [
+        "/rest/notAnAction.view?f=json",
+        "/rest/getPlaylists.view?f=json",
+        "/rest/download.view?f=json&id=1",
+        "/rest/getTranscodeStream.view?f=json&mediaId=1",
+    ] {
+        for content_type in [
+            "application/x-www-form-urlencoded",
+            "application/json",
+            "multipart/form-data; boundary=x",
+        ] {
+            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stated = send_body(
+                &app,
+                uri,
+                content_type,
+                Some(25 * 1024 * 1024),
+                counted_body(25 * 1024 * 1024, Arc::clone(&read)),
+            )
+            .await;
+            assert!(
+                stated.body.contains("That request is too large."),
+                "{uri} {content_type}: {}",
+                stated.body
+            );
+            assert!(stated.body.contains("10"), "{uri}: {}", stated.body);
+            assert!(
+                stated.body.contains(r#""octoCode":"too_large""#),
+                "{uri}: {}",
+                stated.body
+            );
+            assert!(
+                read.load(std::sync::atomic::Ordering::SeqCst) <= limit,
+                "{uri} read past the cap"
+            );
+            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let chunked = send_body(
+                &app,
+                uri,
+                content_type,
+                None,
+                counted_body(2 * limit, Arc::clone(&read)),
+            )
+            .await;
+            assert!(
+                chunked.body.contains("That request is too large."),
+                "{uri} chunked: {}",
+                chunked.body
+            );
+            assert!(read.load(std::sync::atomic::Ordering::SeqCst) <= limit + 64 * 1024);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rest_body_of_one_mebibyte_is_read() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reply = send_body(
+        &app,
+        "/rest/notAnAction.view?f=json",
+        "application/octet-stream",
+        Some(limit),
+        counted_body(limit, Arc::clone(&read)),
+    )
+    .await;
+    assert!(
+        !reply.body.contains("That request is too large."),
+        "{}",
+        reply.body
+    );
+    assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), limit);
+}
+
+#[tokio::test]
+async fn the_too_large_refusal_carries_its_octo_code_in_xml_too() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reply = send_body(
+        &app,
+        "/rest/getPlaylists.view",
+        "application/x-www-form-urlencoded",
+        Some(2 * limit),
+        counted_body(2 * limit, Arc::clone(&read)),
+    )
+    .await;
+    assert!(
+        reply.body.contains("That request is too large."),
+        "{}",
+        reply.body
+    );
+    assert!(reply.body.contains(r#"octoCode="too_large""#), "{}", reply.body);
+    assert!(reply.body.contains(r#"status="failed""#), "{}", reply.body);
+}
+
+#[tokio::test]
+async fn rest_body_sign_in_that_disagrees_with_the_query_is_refused() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let reply = send(
+        &app,
+        Method::POST,
+        "/rest/getPlaylists.view?u=a&p=x&f=json&v=1.16.1&c=t",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        "u=intruder&p=x",
+    )
+    .await;
+    assert!(reply.body.contains("Sign-in details disagree."), "{}", reply.body);
+    assert!(reply.body.contains("40"), "{}", reply.body);
+    let unregistered = send(
+        &app,
+        Method::POST,
+        "/rest/notAnAction.view?u=a&p=x&f=json",
+        &[("content-type", "application/json")],
+        r#"{"u":"intruder"}"#,
+    )
+    .await;
+    assert!(
+        unregistered.body.contains("Sign-in details disagree."),
+        "{}",
+        unregistered.body
+    );
+}
+
+/// The pipeline over every route Octo answers itself, so a `/rest` call reaches its own handler.
+fn routed_app(state: &AppState) -> App {
+    build_with(
+        state.clone(),
+        crate::http::pipeline::app_routes(&crate::http::static_files::StaticAssets::default()),
+    )
+}
+
+/// The Subsonic error code of a JSON answer, if it is one.
+fn error_code(body: &str) -> Option<i64> {
+    let doc: serde_json::Value = serde_json::from_str(body).ok()?;
+    doc.get("subsonic-response")?.get("error")?.get("code")?.as_i64()
+}
+
+const ROUTED: [&str; 6] = [
+    "/rest/search3.view?f=json&query=a",
+    "/rest/getTopSongs.view?f=json&artist=a",
+    "/rest/download.view?f=json&id=1",
+    "/rest/getTranscodeStream.view?f=json&mediaId=1",
+    "/rest/unstar.view?f=json&id=1",
+    "/rest/getStarred2.view?f=json",
+];
+
+#[tokio::test]
+async fn rest_body_refusals_come_from_every_handler_family_with_words() {
+    let state = state("http://127.0.0.1:9");
+    let app = routed_app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    for uri in ROUTED {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let large = send_body(
+            &app,
+            uri,
+            "application/x-www-form-urlencoded",
+            Some(2 * limit),
+            counted_body(2 * limit, Arc::clone(&read)),
+        )
+        .await;
+        assert_eq!(
+            large.status,
+            StatusCode::OK,
+            "{uri}: a Subsonic error, not a bare 413"
+        );
+        assert!(
+            large.body.contains("That request is too large."),
+            "{uri}: {}",
+            large.body
+        );
+        assert_eq!(error_code(&large.body), Some(10), "{uri}: {}", large.body);
+        assert!(
+            read.load(std::sync::atomic::Ordering::SeqCst) <= limit,
+            "{uri} read past the cap"
+        );
+
+        let joined = if uri.contains('?') { '&' } else { '?' };
+        let disagree = send(
+            &app,
+            Method::POST,
+            &format!("{uri}{joined}u=a&p=x&v=1.16.1&c=t"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "u=intruder&p=x",
+        )
+        .await;
+        assert_eq!(disagree.status, StatusCode::OK, "{uri}");
+        assert!(
+            disagree.body.contains("Sign-in details disagree."),
+            "{uri}: {}",
+            disagree.body
+        );
+        assert_eq!(error_code(&disagree.body), Some(40), "{uri}: {}", disagree.body);
+    }
+}
+
+#[tokio::test]
+async fn rest_body_over_the_cap_is_refused_with_words_while_a_hearts_mark_waits() {
+    let state = state("http://127.0.0.1:9");
+    state.star_on_arrival.remember_landed("ext-a", "nd-a", "alex");
+    assert!(state.star_on_arrival.marks_anyone());
+    let app = routed_app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let large = send_body(
+        &app,
+        "/rest/getAlbum.view?f=json&id=1&u=alex&p=pw&v=1.16.1&c=t",
+        "application/x-www-form-urlencoded",
+        Some(2 * limit),
+        counted_body(2 * limit, Arc::clone(&read)),
+    )
+    .await;
+    assert_eq!(large.status, StatusCode::OK, "a Subsonic error, not a bare 413");
+    assert!(
+        large.body.contains("That request is too large."),
+        "{}",
+        large.body
+    );
+    assert_eq!(error_code(&large.body), Some(10), "{}", large.body);
+    assert!(read.load(std::sync::atomic::Ordering::SeqCst) <= limit);
+}
+
+#[tokio::test]
+async fn a_large_body_outside_rest_keeps_the_relay_limit() {
+    let state = state("http://127.0.0.1:9");
+    let app = routed_app(&state);
+    let size = 2 * crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reply = send_body(
+        &app,
+        "/api/song",
+        "application/json",
+        Some(size),
+        counted_body(size, Arc::clone(&read)),
+    )
+    .await;
+    assert!(
+        !reply.body.contains("That request is too large."),
+        "{}",
+        reply.body
+    );
+    assert_ne!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        read.load(std::sync::atomic::Ordering::SeqCst),
+        size,
+        "the whole body was read for the relay"
+    );
+}
+
+#[tokio::test]
+async fn the_bare_address_follows_the_mode_octo_started_in() {
+    let state = AppState::for_tests(AppSettings {
+        server: octo_core::settings::ServerSettings {
+            mode: octo_core::settings::ServerMode::Octo,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    state.settings.fix_startup_mode();
+    let mut saved = (*state.settings.current()).clone();
+    saved.server.mode = octo_core::settings::ServerMode::Navidrome;
+    state.settings.set(saved);
+    let app = app(&state);
+    let reply = send(&app, Method::GET, "/", &[], "").await;
+    let location = reply
+        .headers
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        location, "player/",
+        "the saved Navidrome mode waits for a restart"
+    );
 }
 
 // ---- The streamed relay -----------------------------------------------------------------------
@@ -371,6 +717,10 @@ use futures::StreamExt as _;
 /// A Navidrome stand-in whose answer to every path is `headers`, then `first`, then waits until
 /// the test sends the rest through the returned sender (dropping it ends the body). Also keeps
 /// the request headers it saw.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness hold points; no gate guard held"
+)]
 async fn gated_upstream(
     status: u16,
     headers: &'static [(&'static str, &'static str)],
@@ -468,7 +818,8 @@ async fn a_library_download_streams_before_navidrome_finishes() {
         "chunk one",
     )
     .await;
-    let app = app(state(&url));
+    let state = state(&url);
+    let app = app(&state);
     let (res, first) =
         head_and_first_chunk(&app, Method::GET, &format!("/rest/download.view?id=al-1&{AUTH}")).await;
     assert_eq!(res.status(), StatusCode::OK);
@@ -489,7 +840,8 @@ async fn a_library_download_streams_before_navidrome_finishes() {
 #[tokio::test]
 async fn a_library_transcode_streams_the_same_way() {
     let (url, rest, _) = gated_upstream(200, &[("content-type", "audio/ogg")], "ogg one").await;
-    let app = app(state(&url));
+    let state = state(&url);
+    let app = app(&state);
     let (_, first) = head_and_first_chunk(
         &app,
         Method::GET,
@@ -503,7 +855,8 @@ async fn a_library_transcode_streams_the_same_way() {
 #[tokio::test]
 async fn a_download_in_another_case_streams_too() {
     let (url, rest, _) = gated_upstream(200, &[("content-type", "audio/flac")], "flac one").await;
-    let app = app(state(&url));
+    let state = state(&url);
+    let app = app(&state);
     let (_, first) =
         head_and_first_chunk(&app, Method::GET, &format!("/rest/Download.view?id=s-1&{AUTH}")).await;
     assert_eq!(&first[..], b"flac one");
@@ -514,28 +867,26 @@ async fn a_download_in_another_case_streams_too() {
 async fn the_streamed_relay_never_sends_on_the_default_client() {
     let (url, rest, _) = gated_upstream(200, &[("content-type", "audio/flac")], "whole").await;
     drop(rest);
-    let state = state(&url);
     // A default client that can send no plain http request at all: the relay must not use it.
     let unusable = reqwest::Client::builder()
         .https_only(true)
         .build()
         .expect("a client");
-    let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
-        panic!("a fresh test state is held once");
-    };
-    inner.subsonic_proxy = SubsonicProxyService::with_clients(
-        Arc::clone(&inner.settings),
-        unusable,
-        crate::services::http_client_factory::streaming_client(),
-    );
-    // The held files were built over the services the state was made with.
-    inner.held_files = std::sync::OnceLock::new();
-    let state = AppState {
-        inner: Arc::new(inner),
-    };
-    state.rewire_held_files();
+    let state = state(&url).map(|state| {
+        let mut inner = state.into_services().expect("a fresh test state is held once");
+        inner.subsonic_proxy = SubsonicProxyService::with_clients(
+            Arc::clone(&inner.settings),
+            unusable,
+            crate::services::http_client_factory::streaming_client(),
+        );
+        // The held files were built over the services the state was made with.
+        inner.held_files = std::sync::OnceLock::new();
+        let state = AppState::over(inner);
+        state.rewire_held_files();
+        state
+    });
     let reply = send(
-        &app(state),
+        &app(&state),
         Method::GET,
         &format!("/rest/download.view?id=s-1&{AUTH}"),
         &[],
@@ -560,7 +911,7 @@ async fn range_and_if_range_go_up_and_a_partial_answer_comes_back() {
     .await;
     drop(rest);
     let reply = send(
-        &app(state(&url)),
+        &app(&state(&url)),
         Method::GET,
         &format!("/rest/download.view?id=s-1&{AUTH}"),
         &[("Range", "bytes=0-4"), ("If-Range", "\"etag-1\"")],
@@ -582,7 +933,7 @@ async fn a_disabled_download_envelope_and_a_404_pass_through_unchanged() {
     let (url, rest, _) = gated_upstream(200, &[("content-type", "application/json")], envelope).await;
     drop(rest);
     let reply = send(
-        &app(state(&url)),
+        &app(&state(&url)),
         Method::GET,
         &format!("/rest/download.view?id=s-1&f=json&{AUTH}"),
         &[],
@@ -595,7 +946,7 @@ async fn a_disabled_download_envelope_and_a_404_pass_through_unchanged() {
     let (url, rest, _) = gated_upstream(404, &[("content-type", "text/plain")], "gone").await;
     drop(rest);
     let reply = send(
-        &app(state(&url)),
+        &app(&state(&url)),
         Method::GET,
         &format!("/rest/download.view?id=s-1&{AUTH}"),
         &[],
@@ -616,7 +967,7 @@ async fn head_on_a_library_song_keeps_its_length_and_type() {
     .await;
     drop(rest);
     let reply = send(
-        &app(state(&url)),
+        &app(&state(&url)),
         Method::HEAD,
         &format!("/rest/stream.view?id=library-track&{AUTH}"),
         &[],
@@ -633,7 +984,7 @@ async fn an_answer_with_no_type_gets_the_format_and_a_204_has_no_body() {
     let (url, rest, _) = gated_upstream(200, &[], "bare").await;
     drop(rest);
     let reply = send(
-        &app(state(&url)),
+        &app(&state(&url)),
         Method::GET,
         &format!("/rest/download.view?id=s-1&f=json&{AUTH}"),
         &[],
@@ -645,7 +996,7 @@ async fn an_answer_with_no_type_gets_the_format_and_a_204_has_no_body() {
     let (url, rest, _) = gated_upstream(204, &[], "ignored").await;
     drop(rest);
     let reply = send(
-        &app(state(&url)),
+        &app(&state(&url)),
         Method::GET,
         &format!("/rest/download.view?id=s-1&{AUTH}"),
         &[],

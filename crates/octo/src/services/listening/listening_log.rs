@@ -23,6 +23,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use indexmap::IndexMap;
 use octo_core::common::Clock;
 use octo_core::last_fm::last_fm_radio_state_store::user_key;
 use octo_core::models::radio::LastFmRadioPlay;
@@ -55,6 +56,10 @@ const HEART_TRAIL: TimeDelta = TimeDelta::minutes(2);
 const HEART_WAIT: TimeDelta = TimeDelta::hours(2);
 /// The most hearts kept waiting for one person.
 const HEARTS_PER_PERSON: usize = 50;
+/// Maximum number of cached artist genres retained in `listening.json`.
+const MAX_ARTIST_GENRES: usize = 20_000;
+/// Maximum number of cached album genres retained in `listening.json`.
+const MAX_ALBUM_GENRES: usize = 20_000;
 
 /// One completed play.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,9 +230,9 @@ struct Meta {
     /// Each person's name as first seen, by key.
     names: HashMap<String, String>,
     /// The genre found for an artist (by key), or "" when it has none.
-    artist_genres: HashMap<String, String>,
+    artist_genres: IndexMap<String, String>,
     /// The genre of a library album (by id), or "" when it has none.
-    album_genres: HashMap<String, String>,
+    album_genres: IndexMap<String, String>,
 }
 
 /// One write for the writer thread.
@@ -693,6 +698,11 @@ impl ListeningLog {
                 inner.meta.names.remove(key);
                 *inner.generations.entry(key.clone()).or_default() += 1;
             }
+            if user.is_none() {
+                inner.meta.artist_genres.clear();
+                inner.meta.album_genres.clear();
+                inner.meta.names.clear();
+            }
             meta_json(&inner.meta)
         };
         for key in &keys {
@@ -734,14 +744,9 @@ impl ListeningLog {
                     continue;
                 }
                 let rows = inner.users.entry(key.clone()).or_default();
-                let mut added = 0;
-                for play in plays {
-                    if !matches!(play.source.as_str(), "scrobble" | "internet-radio")
-                        || play.played_at_utc < since
-                        || play.artist.trim().is_empty()
-                        || play.title.trim().is_empty()
-                    {
-                        continue;
+                let past = plays.into_iter().filter_map(|play| {
+                    if !matches!(play.source.as_str(), "scrobble" | "internet-radio") {
+                        return None;
                     }
                     let seconds = i64::from(play.duration.unwrap_or(0).max(0));
                     // A scrobble is dated by the time the app sent, when the play started; the
@@ -751,13 +756,7 @@ impl ListeningLog {
                     } else {
                         play.played_at_utc
                     };
-                    if rows.iter().any(|row| {
-                        row.song_id == play.song_id
-                            && (row.played_at - played_at).abs() <= TimeDelta::minutes(5)
-                    }) {
-                        continue;
-                    }
-                    rows.push(Play {
+                    Some(Play {
                         cover_id: play.song_id.clone(),
                         song_id: play.song_id,
                         artist: play.artist,
@@ -769,13 +768,12 @@ impl ListeningLog {
                         played_at,
                         source: "backfill".to_string(),
                         ..Default::default()
-                    });
-                    added += 1;
-                }
+                    })
+                });
+                let added = add_past(rows, past, since);
                 if added == 0 {
                     continue;
                 }
-                rows.sort_by_key(|row| row.played_at);
                 rewrites.push((key.clone(), lines_of(rows)));
                 inner.untidy.remove(&key);
                 inner
@@ -797,6 +795,38 @@ impl ListeningLog {
         copied
     }
 
+    /// Adds plays another server kept for one person, within the days kept, while recording is on.
+    /// Returns how many were new. Blocking.
+    pub fn import(&self, user: &str, plays: Vec<Play>) -> usize {
+        let key = user_key(user);
+        if key.is_empty() || !self.recording() {
+            return 0;
+        }
+        self.ensure_loaded(&key);
+        let since = self.now() - self.keep();
+        let (added, text, meta_text) = {
+            let mut inner = self.inner.lock();
+            let rows = inner.users.entry(key.clone()).or_default();
+            let added = add_past(rows, plays.into_iter(), since);
+            if added == 0 {
+                return 0;
+            }
+            let text = lines_of(rows);
+            inner.untidy.remove(&key);
+            inner
+                .meta
+                .names
+                .entry(key.clone())
+                .or_insert_with(|| user.trim().to_string());
+            (added, text, meta_json(&inner.meta))
+        };
+        self.send(Op::Rewrite(self.user_path(&key), text));
+        if let Some(text) = meta_text {
+            self.send(Op::Rewrite(self.dir.join(META_FILE), text));
+        }
+        added
+    }
+
     /// Removes plays older than the days kept and folds the heart lines into their plays,
     /// file by file. Returns how many plays went. Blocking.
     pub fn prune(&self) -> usize {
@@ -804,7 +834,7 @@ impl ListeningLog {
         let since = self.now() - self.keep();
         let mut removed = 0;
         let mut writes = Vec::new();
-        {
+        let meta_text = {
             let mut inner = self.inner.lock();
             let untidy = std::mem::take(&mut inner.untidy);
             for (key, rows) in &mut inner.users {
@@ -816,12 +846,49 @@ impl ListeningLog {
                 removed += old;
                 writes.push((key.clone(), (!rows.is_empty()).then(|| lines_of(rows))));
             }
-        }
+            inner.hearts.retain(|_, waiting| !waiting.is_empty());
+            let live_artists = live_artist_keys(&inner);
+            let mut live_users: HashSet<String> = inner
+                .users
+                .iter()
+                .filter(|(_, rows)| !rows.is_empty())
+                .map(|(key, _)| key.clone())
+                .collect();
+            live_users.extend(inner.hearts.keys().cloned());
+            live_users.extend(inner.pending.keys().cloned());
+
+            let artists_before = inner.meta.artist_genres.len();
+            inner
+                .meta
+                .artist_genres
+                .retain(|artist, _| live_artists.contains(artist));
+            while inner.meta.artist_genres.len() > MAX_ARTIST_GENRES {
+                inner.meta.artist_genres.shift_remove_index(0);
+            }
+            let albums_before = inner.meta.album_genres.len();
+            while inner.meta.album_genres.len() > MAX_ALBUM_GENRES {
+                inner.meta.album_genres.shift_remove_index(0);
+            }
+            let names_before = inner.meta.names.len();
+            inner.meta.names.retain(|user, _| live_users.contains(user));
+
+            if inner.meta.artist_genres.len() != artists_before
+                || inner.meta.album_genres.len() != albums_before
+                || inner.meta.names.len() != names_before
+            {
+                meta_json(&inner.meta)
+            } else {
+                None
+            }
+        };
         for (key, text) in writes {
             match text {
                 Some(text) => self.send(Op::Rewrite(self.user_path(&key), text)),
                 None => self.send(Op::Remove(self.user_path(&key))),
             }
+        }
+        if let Some(text) = meta_text {
+            self.send(Op::Rewrite(self.dir.join(META_FILE), text));
         }
         removed
     }
@@ -843,6 +910,20 @@ impl ListeningLog {
         }
         let text = {
             let mut inner = self.inner.lock();
+            if !inner.meta.artist_genres.contains_key(&key)
+                && inner.meta.artist_genres.len() >= MAX_ARTIST_GENRES
+            {
+                let live_artists = live_artist_keys(&inner);
+                while inner.meta.artist_genres.len() >= MAX_ARTIST_GENRES {
+                    let victim = inner
+                        .meta
+                        .artist_genres
+                        .keys()
+                        .position(|artist| !live_artists.contains(artist))
+                        .unwrap_or(0);
+                    inner.meta.artist_genres.shift_remove_index(victim);
+                }
+            }
             inner
                 .meta
                 .artist_genres
@@ -870,6 +951,11 @@ impl ListeningLog {
         }
         let text = {
             let mut inner = self.inner.lock();
+            if !inner.meta.album_genres.contains_key(album_id) {
+                while inner.meta.album_genres.len() >= MAX_ALBUM_GENRES {
+                    inner.meta.album_genres.shift_remove_index(0);
+                }
+            }
             inner
                 .meta
                 .album_genres
@@ -1095,6 +1181,44 @@ fn settle(pending: Pending, end: DateTime<Utc>, generation: u64) -> Option<Settl
     })
 }
 
+/// Adds plays made before they could be recorded to one person's, skipping any from before `since`,
+/// any without an artist or title, and any already there: the same song within five minutes.
+/// Returns how many were added, and leaves the plays in order.
+fn add_past(rows: &mut Vec<Play>, past: impl Iterator<Item = Play>, since: DateTime<Utc>) -> usize {
+    let names = |play: &Play| {
+        [
+            play.song_id.clone(),
+            format!("{}\n{}", play.artist.to_lowercase(), play.title.to_lowercase()),
+        ]
+    };
+    let mut known: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
+    for row in rows.iter() {
+        for name in names(row) {
+            known.entry(name).or_default().push(row.played_at);
+        }
+    }
+    let before = rows.len();
+    for play in past {
+        if play.played_at < since || play.artist.trim().is_empty() || play.title.trim().is_empty() {
+            continue;
+        }
+        let names = names(&play);
+        let there = names.iter().filter_map(|name| known.get(name)).flatten();
+        if there
+            .into_iter()
+            .any(|at| (*at - play.played_at).abs() <= TimeDelta::minutes(5))
+        {
+            continue;
+        }
+        for name in names {
+            known.entry(name).or_default().push(play.played_at);
+        }
+        rows.push(play);
+    }
+    rows.sort_by_key(|row| row.played_at);
+    rows.len() - before
+}
+
 /// The plays as lines of a person's file.
 fn lines_of(rows: &[Play]) -> String {
     let mut text = String::new();
@@ -1187,6 +1311,21 @@ fn append(path: &Path, line: &str) -> std::io::Result<()> {
 /// How an artist is looked up in the genre answers: trimmed and lower-cased.
 fn artist_key(artist: &str) -> String {
     artist.trim().to_lowercase()
+}
+
+/// Every artist referenced by remaining plays or active pending drafts.
+fn live_artist_keys(inner: &Inner) -> HashSet<String> {
+    let mut live: HashSet<String> = inner
+        .users
+        .values()
+        .flat_map(|rows| rows.iter().map(|row| artist_key(&row.artist)))
+        .collect();
+    for pending in inner.pending.values() {
+        if let Some(draft) = &pending.draft {
+            live.insert(artist_key(&draft.play.artist));
+        }
+    }
+    live
 }
 
 /// A person's key as a file name: letters, digits, `.`, `_` and `-` as they are, every other

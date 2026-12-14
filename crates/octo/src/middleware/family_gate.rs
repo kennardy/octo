@@ -1,7 +1,10 @@
 //! The family gate: one layer every request passes while Family is on. It works out who is
 //! asking, signs members in to Navidrome with their hidden passwords, and puts a
 //! [`FamilyCaller`] on the request for the handlers and the family rules. With Family off it
-//! hands every request on untouched before looking at anything.
+//! hands every request on untouched before looking at anything, except under Outside music Off,
+//! when a `/rest` call meets only [`outside_off`]'s refusal and answer rule. Under Off, with
+//! Family on, the refusal runs first for every `/rest` call and an answer with no caller still
+//! goes through the outside-off rule.
 //!
 //! - **One reading**: the gate reads each request once, query and body, and puts what it read
 //!   on the request as a [`GateReading`]: the parameters every handler reads, which sign-in
@@ -64,13 +67,16 @@ use tracing::{info, warn};
 
 use crate::app::AppState;
 use crate::http::error::json_relaxed_response;
-use crate::middleware::admin_guard;
 use crate::middleware::client_address::{ClientAddress, forwarded_for};
+use crate::middleware::outside_off::{self, OUTSIDE_OFF_RULE};
+use crate::middleware::{admin_guard, has_path_prefix};
 use crate::services::family::audio_gate;
 use crate::services::family::device_registry::detected_device_id;
 use crate::services::family::member_bridge::{self, MAX_FAILURES, Rewritten, SignIn, TryKeys, Verdict};
 use crate::services::family::web_session::{self, WebClaims};
-use crate::services::family::{AnswerContext, FamilyCaller, Member, Sighting, passwords, request_rules};
+use crate::services::family::{
+    AnswerContext, AnswerRule, FamilyCaller, Member, Sighting, passwords, request_rules,
+};
 use crate::services::subsonic::IncomingRequest;
 
 mod reading;
@@ -88,7 +94,7 @@ const IMPORT_FILE_BODY: usize =
 pub(crate) fn body_limit(gate_path: &str) -> usize {
     match rest_endpoint_name(gate_path) {
         Some(name) if eq_ignore_case(name, "importFile") => IMPORT_FILE_BODY,
-        _ => MAX_BODY,
+        _ => crate::http::rest_body::REST_BODY_LIMIT,
     }
 }
 
@@ -114,7 +120,10 @@ const WEB_DEVICE_NAME: &str = "Navidrome in a browser";
 
 pub async fn family_gate(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if !state.settings.current().family.enabled {
-        return next.run(req).await;
+        if state.settings.current().subsonic.outside_music.shows_outside() {
+            return next.run(req).await;
+        }
+        return outside_off_only(&state, req, next).await;
     }
     let sent_path = req.uri().path().to_string();
     let path = gate_path(&sent_path);
@@ -132,6 +141,50 @@ pub async fn family_gate(State(state): State<AppState>, req: Request, next: Next
         return web_sign_in(state, req, next, whereabouts).await;
     }
     native(state, req, next, whereabouts, &path).await
+}
+
+async fn outside_off_only(state: &AppState, req: Request, next: Next) -> Response {
+    let path = gate_path(req.uri().path());
+    let Some(endpoint) = rest_endpoint_name(&path).map(str::to_string) else {
+        return next.run(req).await;
+    };
+    if crate::services::manage::image_in::is_upload_endpoint(&endpoint) {
+        let reading = read_once(req.uri().query(), None, &[]);
+        if let Some(refused) = outside_off::refusal(state, &endpoint, &reading.parameters()) {
+            return refused;
+        }
+        return next.run(req).await;
+    }
+    let (mut parts, body) = req.into_parts();
+    let body = match crate::http::rest_body::read_rest_body(state, &parts, body, body_limit(&path)).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
+    };
+    let content_type = header_text(&parts.headers, "content-type");
+    let reading = read_once(parts.uri.query(), content_type.as_deref(), &body);
+    let parameters = reading.parameters();
+    if let Some(refused) = outside_off::refusal(state, &endpoint, &parameters) {
+        return refused;
+    }
+    if reading.unreadable() {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
+    }
+    if !state.family_answer_rules.has(&endpoint) {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
+    }
+    without_partial_answers(&mut parts.headers);
+    let method = parts.method.clone();
+    let sent_path = parts.uri.path().to_string();
+    let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+    let nobody = FamilyCaller::unmanaged("", false);
+    let asked = Asked {
+        caller: &nobody,
+        method: &method,
+        endpoint: &endpoint,
+        path: &sent_path,
+        parameters: &parameters,
+    };
+    apply_rules(state, response, vec![OUTSIDE_OFF_RULE.clone()], &asked).await
 }
 
 /// A request path as an upstream server may end up reading it once Octo relays it, which is
@@ -172,11 +225,10 @@ pub(crate) fn gate_path(sent: &str) -> String {
     out
 }
 
-/// Whether `path` is `prefix` or below it, ignoring case, at a segment boundary.
+/// Whether `path` is `prefix` or below it, ignoring case and repeated slashes, at a segment
+/// boundary.
 fn under(path: &str, prefix: &str) -> bool {
-    path.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_path_prefix(path, prefix)
 }
 
 /// Paths with their own sign-in, or none: the dashboard, the family page and its API, and
@@ -184,6 +236,7 @@ fn under(path: &str, prefix: &str) -> bool {
 fn skipped(path: &str) -> bool {
     admin_guard::is_admin_path(path)
         || under(path, "/admin")
+        || under(path, "/dashboard")
         || under(path, "/family")
         || under(path, "/api/family")
         || under(path, "/assets")
@@ -318,13 +371,13 @@ fn web_claims(state: &AppState, token: &str) -> Option<WebClaims> {
 }
 
 /// How a Subsonic answer is written: `f`, and the `callback` of `jsonp`.
-struct Format {
+pub(crate) struct Format {
     f: String,
     callback: Option<String>,
 }
 
 impl Format {
-    fn of(parameters: &Parameters) -> Self {
+    pub(crate) fn of(parameters: &Parameters) -> Self {
         Format {
             f: parameters.get("f").map_or("xml", String::as_str).to_string(),
             callback: parameters.get("callback").cloned(),
@@ -333,10 +386,25 @@ impl Format {
 }
 
 /// A Subsonic error in the format the request asked for (`jsonp` wrapped in its callback).
-fn subsonic_error(state: &AppState, format: &Format, code: i32, message: &str) -> Response {
-    let builder = &state.subsonic_response_builder;
+pub(crate) fn subsonic_error(state: &AppState, format: &Format, code: i32, message: &str) -> Response {
+    subsonic_error_coded(state, format, code, message, None)
+}
+
+/// [`subsonic_error`] with an `octoCode` beside the code and words when `octo_code` is given, so
+/// an app can key on the refusal; Subsonic clients read only the code and words.
+pub(crate) fn subsonic_error_coded(
+    state: &AppState,
+    format: &Format,
+    code: i32,
+    message: &str,
+    octo_code: Option<&str>,
+) -> Response {
+    let error_reply = |f: &str| match octo_code {
+        None => state.subsonic_response_builder.create_error(f, code, message),
+        Some(octo_code) => coded_error(state, f, code, message, octo_code),
+    };
     if format.f == "jsonp" {
-        let reply = builder.create_error("json", code, message);
+        let reply = error_reply("json");
         let callback = format.callback.as_deref().filter(|c| {
             !c.is_empty()
                 && c.chars()
@@ -354,7 +422,38 @@ fn subsonic_error(state: &AppState, format: &Format, code: i32, message: &str) -
         return response;
     }
     let f = if format.f == "json" { "json" } else { "xml" };
-    builder.create_error(f, code, message).into_response()
+    error_reply(f).into_response()
+}
+
+/// A Subsonic `failed` answer whose `error` carries `octoCode`, shaped as the response builder's
+/// own errors are.
+fn coded_error(
+    state: &AppState,
+    f: &str,
+    code: i32,
+    message: &str,
+    octo_code: &str,
+) -> octo_subsonic::SubsonicReply {
+    use octo_subsonic::subsonic_response_builder::{SUBSONIC_NAMESPACE, SUBSONIC_VERSION};
+    use octo_subsonic::xml::XElement;
+    if f == "json" {
+        return state.subsonic_response_builder.create_json_response(json!({
+            "status": "failed",
+            "version": SUBSONIC_VERSION,
+            "error": { "code": code, "message": message, "octoCode": octo_code },
+        }));
+    }
+    octo_subsonic::SubsonicReply::xml(
+        &XElement::ns(SUBSONIC_NAMESPACE, "subsonic-response")
+            .attr("status", "failed")
+            .attr("version", SUBSONIC_VERSION)
+            .child(
+                XElement::ns(SUBSONIC_NAMESPACE, "error")
+                    .attr("code", code)
+                    .attr("message", message)
+                    .attr("octoCode", octo_code),
+            ),
+    )
 }
 
 /// A JSON refusal for Navidrome's native API and its web player's sign-in.
@@ -484,13 +583,38 @@ async fn apply_answer_rules(
     parameters: &Parameters,
 ) -> Response {
     let rules = state.family_answer_rules.for_endpoint(endpoint);
+    let asked = Asked {
+        caller,
+        method,
+        endpoint,
+        path,
+        parameters,
+    };
+    apply_rules(state, response, rules, &asked).await
+}
+
+struct Asked<'a> {
+    caller: &'a FamilyCaller,
+    method: &'a Method,
+    endpoint: &'a str,
+    path: &'a str,
+    parameters: &'a Parameters,
+}
+
+async fn apply_rules(
+    state: &AppState,
+    response: Response,
+    rules: Vec<AnswerRule>,
+    asked: &Asked<'_>,
+) -> Response {
     if rules.is_empty() {
         return response;
     }
+    let endpoint = asked.endpoint;
     let (mut parts, body) = response.into_parts();
     // A HEAD answer has no body for a rule to read, and its length would be the length of the
     // answer before the rules, so neither goes out.
-    if method == Method::HEAD {
+    if asked.method == Method::HEAD {
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.remove(header::TRANSFER_ENCODING);
         parts.headers.remove(header::CONTENT_ENCODING);
@@ -530,10 +654,10 @@ async fn apply_answer_rules(
         .map(str::to_string);
     let context = AnswerContext {
         state,
-        caller,
+        caller: asked.caller,
         endpoint,
-        path,
-        parameters,
+        path: asked.path,
+        parameters: asked.parameters,
         content_type: content_type.as_deref(),
     };
     let apply = async move {
@@ -637,9 +761,21 @@ enum Caller {
 /// A `/rest` request. `gate_path` is its path as [`gate_path`] reads it, which names the
 /// endpoint.
 async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_path: &str) -> Response {
-    let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, body_limit(gate_path)).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let (mut parts, body) = req.into_parts();
+    let upload =
+        rest_endpoint_name(gate_path).is_some_and(crate::services::manage::image_in::is_upload_endpoint);
+    let body = if upload {
+        // The picture stays unread: the gate reads and checks the query alone, and the handler
+        // reads the body only once the query's sign-in checks out.
+        parts
+            .extensions
+            .insert(crate::services::manage::image_in::UploadBody::new(body));
+        axum::body::Bytes::new()
+    } else {
+        match crate::http::rest_body::read_rest_body(&state, &parts, body, body_limit(gate_path)).await {
+            Ok(body) => body,
+            Err(refused) => return refused,
+        }
     };
     let content_type = header_text(&parts.headers, "content-type");
     let query = parts.uri.query().map(str::to_string);
@@ -664,10 +800,19 @@ async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_p
     if request.reading.unreadable() {
         return subsonic_error(&state, &request.format, 0, UNREADABLE);
     }
-    // A new device redeeming a sign-in hand-over has no sign-in yet, so nobody is named.
-    if ["redeemFamilySignIn", "getFamilySignInRedeem"]
-        .iter()
-        .any(|open| eq_ignore_case(&request.endpoint, open))
+    if let Some(refused) = outside_off::refusal(&state, &request.endpoint, &request.parameters) {
+        return refused;
+    }
+    // A new device redeeming a sign-in hand-over has no sign-in yet, and an artist or album
+    // picture link is signed in place of a sign-in, so nobody is named.
+    if [
+        "redeemFamilySignIn",
+        "getFamilySignInRedeem",
+        "getArtistImage",
+        "getAlbumImage",
+    ]
+    .iter()
+    .any(|open| eq_ignore_case(&request.endpoint, open))
     {
         return pass_rest(&state, request, next, None).await;
     }
@@ -802,10 +947,32 @@ async fn pass_rest(state: &AppState, request: RestRequest, next: Next, caller: O
     let method = parts.method.clone();
     let client = ClientAddress::of(&parts.extensions);
     let Some(caller) = caller else {
+        let off = !state.settings.current().subsonic.outside_music.shows_outside()
+            && state.family_answer_rules.has(&endpoint);
+        if off {
+            without_partial_answers(&mut parts.headers);
+        }
         parts.extensions.insert(GateReading::unchecked(
-            reading, parameters, None, None, seen, client,
+            reading,
+            parameters.clone(),
+            None,
+            None,
+            seen,
+            client,
         ));
-        return next.run(Request::from_parts(parts, Body::from(body))).await;
+        let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+        if !off {
+            return response;
+        }
+        let nobody = FamilyCaller::unmanaged("", false);
+        let asked = Asked {
+            caller: &nobody,
+            method: &method,
+            endpoint: &endpoint,
+            path: &path,
+            parameters: &parameters,
+        };
+        return apply_rules(state, response, vec![OUTSIDE_OFF_RULE.clone()], &asked).await;
     };
     let (caller, credential, checked) = match caller {
         Caller::Checked(caller) => (caller, None, true),
@@ -1080,10 +1247,11 @@ async fn member_rest(
     };
     let (mut response, outcome) = peek_outcome(next.clone().run(first).await).await;
     if outcome == Outcome::Refused {
+        let hooks = state.family.hooks(state);
         match state
             .family_bridge
             .after_refusal(
-                &state.navidrome_admin,
+                hooks.accounts.as_ref(),
                 &state.family_store,
                 &state.family_vault,
                 &user,
@@ -1380,8 +1548,9 @@ async fn pass_native(
     }
     let (mut parts, body) = req.into_parts();
     let client = ClientAddress::of(&parts.extensions);
-    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::body_budget::read(body, MAX_BODY).await {
+        Ok(body) => body,
+        Err(unread) => return unread.into_response(),
     };
     let content_type = header_text(&parts.headers, "content-type");
     let reading = read_once(parts.uri.query(), content_type.as_deref(), &body);
@@ -1501,16 +1670,19 @@ async fn web_sign_in(state: AppState, req: Request, next: Next, at: Whereabouts)
         return native_refusal(StatusCode::BAD_GATEWAY, "Navidrome is not answering.");
     };
     if answer.0 == 401
-        && let Some(retry) = state
-            .family_bridge
-            .after_refusal(
-                &state.navidrome_admin,
-                &state.family_store,
-                &state.family_vault,
-                &user,
-                &hidden,
-            )
-            .await
+        && let Some(retry) = {
+            let hooks = state.family.hooks(&state);
+            state
+                .family_bridge
+                .after_refusal(
+                    hooks.accounts.as_ref(),
+                    &state.family_store,
+                    &state.family_vault,
+                    &user,
+                    &hidden,
+                )
+                .await
+        }
         && let Some(again) = navidrome_login(&state, &parts.headers, at.peer, &user, &retry).await
     {
         answer = again;

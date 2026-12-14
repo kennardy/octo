@@ -20,11 +20,11 @@ use crate::services::test_support::{LogCapture, refused_address};
 use crate::services::updates::native_install::InstallKind;
 
 const FIXTURE: &str =
-    include_str!("../../../../../octo/wwwroot/admin/tests/fixtures/contract/browse-session.json");
+    include_str!("../../../../../wwwroot/admin/tests/fixtures/contract/browse-session.json");
 
 /// Octo with the sign-in on, its state in `dir`, and Navidrome at `navidrome` (no address when
 /// `None`).
-fn state_in(dir: &Path, navidrome: Option<&str>) -> AppState {
+fn state_in(dir: &Path, navidrome: Option<&str>) -> octo_gate_ticket::Guarded<AppState> {
     let settings = AppSettings {
         subsonic: SubsonicSettings {
             url: navidrome.map(str::to_string),
@@ -82,7 +82,9 @@ async fn the_session_answer_matches_the_contract_fixture_for_every_install() {
         .deploy
         .set(facts(InstallKind::Docker))
         .expect("facts are set once");
-    let answer = get(&app(docker), "/api/admin/browse/session").await.json();
+    let answer = get(&app((*docker).clone()), "/api/admin/browse/session")
+        .await
+        .json();
     assert_eq!(answer, fixture);
 
     for (install, log_command) in [
@@ -93,7 +95,9 @@ async fn the_session_answer_matches_the_contract_fixture_for_every_install() {
         let state = state_in(dir.path(), None);
         state.deploy.set(facts(install)).expect("facts are set once");
         let file = state.admin_recovery_code.file_path().display().to_string();
-        let answer = get(&app(state), "/api/admin/browse/session").await.json();
+        let answer = get(&app((*state).clone()), "/api/admin/browse/session")
+            .await
+            .json();
         assert_eq!(
             answer["recoveryHint"]["file"],
             file.as_str(),
@@ -204,14 +208,16 @@ async fn every_sign_in_refusal_says_the_contract_words() {
     );
 
     let dir = tempfile::tempdir().expect("a temp dir");
-    let blank = app(state_in(dir.path(), None));
+    let blank_state = state_in(dir.path(), None);
+    let blank = app((*blank_state).clone());
     let reply = sign_in(&blank, r#"{"username":"a","password":"b"}"#).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["error"], NO_NAVIDROME_ADDRESS);
 
     let other_dir = tempfile::tempdir().expect("a temp dir");
     let closed = format!("http://{}", refused_address());
-    let unreachable = app(state_in(other_dir.path(), Some(&closed)));
+    let unreachable_state = state_in(other_dir.path(), Some(&closed));
+    let unreachable = app((*unreachable_state).clone());
     let reply = sign_in(&unreachable, r#"{"username":"","password":""}"#).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert_eq!(reply.json()["error"], "Username and password are required.");
@@ -227,12 +233,8 @@ async fn every_sign_in_refusal_says_the_contract_words() {
 /// section.
 #[tokio::test]
 async fn the_family_alert_keys_are_listed_with_family_off() {
-    let settings = get(
-        &app(AppState::for_tests(AppSettings::default())),
-        "/api/admin/settings",
-    )
-    .await
-    .json();
+    let state = AppState::for_tests(AppSettings::default());
+    let settings = get(&app((*state).clone()), "/api/admin/settings").await.json();
     assert!(
         settings.get("Family").is_none(),
         "Family stays unlisted while unused"

@@ -86,7 +86,7 @@ impl wiremock::Match for SignedAsAlex {
 
 struct Family {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _dir: tempfile::TempDir,
 }
@@ -183,7 +183,7 @@ async fn family(enabled: bool) -> Family {
             quality: Default::default(),
         });
     }
-    let app = build_with(state.clone(), routes());
+    let app = build_with((*state).clone(), routes());
     Family {
         server,
         state,
@@ -1934,11 +1934,38 @@ fn the_gate_reads_a_path_as_an_upstream_server_may() {
 }
 
 #[test]
+fn skipped_and_under_match_segment_prefixes_with_repeated_slashes() {
+    for path in [
+        "/admin",
+        "///admin",
+        "///dashboard",
+        "/api/admin/settings",
+        "/api//admin/settings",
+        "/api//family/settings",
+        "///assets/logo.png",
+    ] {
+        assert!(skipped(path), "{path}");
+    }
+    for path in ["/administrator", "///dashboardx", "/api/familyx", "/rest/ping"] {
+        assert!(!skipped(path), "{path}");
+    }
+    assert!(under("/api//family/settings", "/api/family"));
+    assert!(under("///admin/index.html", "/admin"));
+    assert!(!under("/api/familyx", "/api/family"));
+}
+
+#[test]
 fn an_import_file_may_carry_a_whole_export_and_everything_else_keeps_the_usual_limit() {
     assert!(body_limit("/rest/importFile.view") > 64 * 1024 * 1024);
     assert_eq!(body_limit("/REST/importfile"), IMPORT_FILE_BODY);
-    assert_eq!(body_limit("/rest/importText"), MAX_BODY);
-    assert_eq!(body_limit("/rest/stream"), MAX_BODY);
+    assert_eq!(
+        body_limit("/rest/importText"),
+        crate::http::rest_body::REST_BODY_LIMIT
+    );
+    assert_eq!(
+        body_limit("/rest/stream"),
+        crate::http::rest_body::REST_BODY_LIMIT
+    );
 }
 
 /// A family member looks up a place like any listener: the gate signs them in with their hidden
@@ -1979,4 +2006,284 @@ async fn a_member_looks_up_a_place() {
         "{}",
         wrong.body
     );
+}
+
+mod uploads {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::post;
+
+    use super::*;
+    use crate::services::manage::image_in::{UPLOAD_LIMIT, UploadBody};
+
+    const CHUNK: usize = 64 * 1024;
+
+    fn counted_body(total: usize, read: Arc<AtomicUsize>) -> Body {
+        let pieces = total.div_ceil(CHUNK);
+        let stream = futures::stream::iter((0..pieces).map(move |n| {
+            let len = CHUNK.min(total - n * CHUNK);
+            read.fetch_add(len, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'a'; len]))
+        }));
+        Body::from_stream(stream)
+    }
+
+    /// Reads the body the gate left, as the upload routes do.
+    async fn take_upload(req: Request) -> Response {
+        let (parts, body) = req.into_parts();
+        let left = parts.extensions.get::<UploadBody>().and_then(UploadBody::take);
+        let left_by_gate = left.is_some();
+        let body = left.unwrap_or(body);
+        let length = axum::body::to_bytes(body, UPLOAD_LIMIT + 1)
+            .await
+            .map_or(0, |bytes| bytes.len());
+        axum::Json(json!({ "leftByGate": left_by_gate, "length": length })).into_response()
+    }
+
+    async fn open(_req: Request) -> Response {
+        "open".into_response()
+    }
+
+    fn upload_routes() -> RouteSet {
+        RouteSet::new()
+            .subsonic("setCover", post(take_upload))
+            .subsonic("setArtistImage", post(take_upload))
+            .subsonic("getArtistImage", get(open))
+            .subsonic("testEcho", get(echo).post(echo))
+    }
+
+    async fn upload(app: &App, uri: &str, total: usize) -> (Reply, usize) {
+        let read = Arc::new(AtomicUsize::new(0));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "image/jpeg")
+            .header("content-length", total.to_string())
+            .body(counted_body(total, Arc::clone(&read)))
+            .expect("request");
+        let res = app.clone().oneshot(req).await.expect("infallible");
+        let (parts, body) = res.into_parts();
+        let body = body.collect().await.expect("body").to_bytes();
+        let reply = Reply {
+            status: parts.status,
+            headers: parts.headers,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        };
+        (reply, read.load(Ordering::SeqCst))
+    }
+
+    const SPELLINGS: [&str; 4] = [
+        "/rest/setCover",
+        "/rest/setCover.view",
+        "/rest/setArtistImage",
+        "/rest/setArtistImage.view",
+    ];
+
+    #[tokio::test]
+    async fn upload_gate_wrong_secret_is_refused_unread() {
+        let f = family(true).await;
+        let app = build_with((*f.state).clone(), upload_routes());
+        for route in SPELLINGS {
+            let (r, read) = upload(
+                &app,
+                &format!("{route}?u=alex&p=wrong&id=al-1&f=json"),
+                UPLOAD_LIMIT,
+            )
+            .await;
+            assert_eq!(
+                r.json()["subsonic-response"]["error"]["code"],
+                40,
+                "{route}: {}",
+                r.body
+            );
+            assert_eq!(read, 0, "{route} read the picture");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_gate_paused_member_is_refused_unread() {
+        let f = family(true).await;
+        let mut alex = f.state.family_store.member("alex").expect("there");
+        alex.suspended = true;
+        f.state.family_store.upsert_member(alex);
+        let app = build_with((*f.state).clone(), upload_routes());
+        for route in SPELLINGS {
+            let (r, read) = upload(
+                &app,
+                &format!("{route}?u=alex&p={APP_SECRET}&id=al-1&f=json"),
+                UPLOAD_LIMIT,
+            )
+            .await;
+            assert_eq!(
+                r.json()["subsonic-response"]["error"]["message"],
+                "This account is paused by the family owner.",
+                "{route}"
+            );
+            assert_eq!(read, 0, "{route} read the picture");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_gate_owner_sends_the_whole_picture() {
+        let f = family(true).await;
+        let app = build_with((*f.state).clone(), upload_routes());
+        for route in SPELLINGS {
+            let (r, read) = upload(
+                &app,
+                &format!("{route}?u=winters&t=abc&s=def&id=al-1&f=json"),
+                UPLOAD_LIMIT,
+            )
+            .await;
+            assert_eq!(r.json()["length"], UPLOAD_LIMIT, "{route}: {}", r.body);
+            assert_eq!(r.json()["leftByGate"], true, "{route}");
+            assert_eq!(read, UPLOAD_LIMIT, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_gate_other_bodies_are_still_capped() {
+        let f = family(true).await;
+        let app = build_with((*f.state).clone(), upload_routes());
+        let (r, _) = upload(&app, "/rest/testEcho?u=winters&t=abc&s=def&f=json", 2 << 20).await;
+        assert!(r.body.contains("That request is too large."), "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn artist_image_link_reaches_its_route_with_no_sign_in() {
+        let f = family(true).await;
+        let app = build_with((*f.state).clone(), upload_routes());
+        let r = send(
+            &app,
+            Method::GET,
+            "/rest/getArtistImage?id=abc&v=00ff&size=300&sig=00",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body, "open");
+    }
+
+    #[tokio::test]
+    async fn artist_image_link_reaches_its_route_whatever_sign_in_a_members_app_adds() {
+        let f = family(true).await;
+        let app = build_with((*f.state).clone(), upload_routes());
+        for uri in [
+            "/rest/getArtistImage?id=abc&v=00ff&size=300&sig=00&u=alex",
+            "/rest/getArtistImage?id=abc&v=00ff&size=300&sig=00&u=alex&p=wrong&f=json",
+            "/rest/getArtistImage.view?id=abc&v=00ff&size=300&sig=00&u=alex&t=abc&s=def&c=app",
+        ] {
+            let r = send(&app, Method::GET, uri, &[], "").await;
+            assert_eq!(r.body, "open", "{uri}");
+            assert_eq!(r.status, StatusCode::OK, "{uri}");
+        }
+    }
+
+    /// Octo mode with Manage and Family on, through the real upload routes: the owner `owner`,
+    /// and the member `alex`, whose account (an admin when `admin` is) takes the hidden password
+    /// the gate signs the member in with.
+    async fn octo_family(admin: bool) -> (crate::services::manage::test_fixture::Fixture, App) {
+        let fixture = crate::services::manage::test_fixture::Fixture::start().await;
+        let state = fixture.app_state();
+        let mut on = (*state.settings.current()).clone();
+        on.family.enabled = true;
+        state.settings.set(on);
+        assert!(state.family_vault.create_key_if_missing().expect("a key"));
+        state.family_store.set_owner("owner");
+        fixture.user("alex", admin, &[]).await;
+        assert_eq!(state.accounts.is_active_admin("alex").await, admin);
+        let mut alex = crate::services::family::member_credentials::tests::member(
+            "alex",
+            state.family_vault.seal("Password123!").expect("sealed"),
+        );
+        alex.shared_libraries = SharedLibraries::All;
+        alex.account_password = passwords::seal(&state.family_vault, ACCOUNT_PASSWORD).expect("sealed");
+        state.family_store.upsert_member(alex);
+        let app = build_with(state, crate::controllers::subsonic::routes());
+        (fixture, app)
+    }
+
+    /// The role check is the upload handler's, made before it reads the body; the gate leaves
+    /// the body to it.
+    #[tokio::test]
+    async fn upload_gate_member_who_is_not_an_admin_is_refused_unread() {
+        let (_fixture, app) = octo_family(false).await;
+        for route in SPELLINGS {
+            let (r, read) = upload(
+                &app,
+                &format!("{route}?u=alex&p={APP_SECRET}&id=al-1&f=json"),
+                UPLOAD_LIMIT,
+            )
+            .await;
+            assert_eq!(
+                r.json()["subsonic-response"]["error"]["code"],
+                50,
+                "{route}: {}",
+                r.body
+            );
+            assert_eq!(
+                r.json()["subsonic-response"]["error"]["message"],
+                crate::services::manage::errors::words::NOT_ADMIN,
+                "{route}"
+            );
+            assert_eq!(read, 0, "{route} read the picture");
+        }
+    }
+
+    /// A member whose account is an admin passes the gate and the handler's role check, so the
+    /// handler reads the picture.
+    #[tokio::test]
+    async fn upload_gate_member_whose_account_is_an_admin_reaches_the_picture() {
+        let (_fixture, app) = octo_family(true).await;
+        for route in SPELLINGS {
+            let (r, read) = upload(
+                &app,
+                &format!("{route}?u=alex&p={APP_SECRET}&id=al-1&f=json"),
+                UPLOAD_LIMIT,
+            )
+            .await;
+            assert_ne!(
+                r.json()["subsonic-response"]["error"]["code"],
+                50,
+                "{route}: {}",
+                r.body
+            );
+            assert!(read > 0, "{route} never read the picture: {}", r.body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn under_outside_music_off_an_encoded_answer_loses_its_outside_rows() {
+    let f = family(true).await;
+    let mut settings = (*f.state.settings.current()).clone();
+    settings.subsonic.outside_music = octo_core::settings::OutsideMusic::Off;
+    f.state.settings.set(settings);
+    let owner = FamilyCaller::unmanaged("winters", true);
+    let plain = json!({"subsonic-response": {"status": "ok", "randomSongs": {"song": [
+        {"id": "nd-1"}, {"id": "ext-deezer-song-77"}
+    ]}}})
+    .to_string();
+    let mut parameters = Parameters::new();
+    parameters.insert("f".into(), "json".into());
+    for coding in ["gzip", "deflate", "br"] {
+        let answer = now_playing_answer(encoded(coding, plain.as_bytes()), Some(coding));
+        let out = apply_answer_rules(
+            &f.state,
+            answer,
+            &owner,
+            &Method::GET,
+            "getRandomSongs",
+            "/rest/getRandomSongs",
+            &parameters,
+        )
+        .await;
+        assert_eq!(out.status(), StatusCode::OK, "{coding}");
+        let body = out.into_body().collect().await.expect("a body").to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("nd-1") && !text.contains("ext-deezer-song-77"),
+            "{coding}: {text}"
+        );
+    }
 }

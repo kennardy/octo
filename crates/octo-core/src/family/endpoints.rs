@@ -140,6 +140,9 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     // octoStreamVersions and octoStreamVersionChanges; setStreamVersion checks the caller's role.
     ("getStreamVersionChanges", Read),
     ("getStreamVersions", Read),
+    ("getSongFixOptions", Read),
+    ("fixSong", LibraryWrite),
+    ("getSongFixStatus", Read),
     ("getPlace", Read),
     ("getAnimatedArt", Read),
     ("getTopChart", Read),
@@ -150,6 +153,8 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("importText", LibraryWrite),
     ("keepAcquisitionAnyway", LibraryWrite),
     ("libraryAction", LibraryWrite),
+    ("getAttention", Admin),
+    ("attentionAction", Admin),
     ("pickFoundSong", LibraryWrite),
     // Takes the caller's own heart back, as un-hearting does.
     ("removeAcquisition", Read),
@@ -184,6 +189,57 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("savePlaylistFolder", Read),
     ("deletePlaylistFolder", Read),
     ("setPlaylistFolder", Read),
+    // The library manager (`octoManage`): admins only.
+    ("manageEdit", Admin),
+    ("manageRemove", Admin),
+    ("getManageItem", Admin),
+    ("getManageRun", Admin),
+    ("getManageRuns", Admin),
+    ("manageUndo", Admin),
+    ("manageFinish", Admin),
+    ("manageCancel", Admin),
+    ("manageKeep", Admin),
+    ("previewMerge", Admin),
+    ("mergeArtists", Admin),
+    ("splitArtist", Admin),
+    ("manageLookup", Admin),
+    ("manageApplyMatch", Admin),
+    ("findCovers", Admin),
+    ("getCoverCandidate", Admin),
+    ("setCover", Admin),
+    ("removeCover", Admin),
+    ("setArtistImage", Admin),
+    ("removeArtistImage", Admin),
+    // The library lists (`octoLibrary`): reads of the caller's own scope. A staged selection is a
+    // short-lived note in memory; its users check scope and role when they start. The smart
+    // playlist writes and libraryBulk change only the caller's own lists and stars, and refuse
+    // ids outside the caller's library.
+    ("getLibraryList", Read),
+    ("getSmartPlaylist", Read),
+    ("previewSmartPlaylist", Read),
+    ("manageStage", Read),
+    ("saveSmartPlaylist", Read),
+    ("deleteSmartPlaylist", Read),
+    ("libraryBulk", Read),
+    ("getArtistImage", Read),
+    ("getAlbumImage", Read),
+    // Wanted (`octoWanted`): a person's own watches and requests; asking for a release or a
+    // retry adds to the library.
+    ("getWanted", Read),
+    ("findArtistForWatch", Read),
+    ("watchArtist", Read),
+    ("unwatchArtist", Read),
+    ("cancelRequest", Read),
+    ("requestRelease", LibraryWrite),
+    ("retryWanted", LibraryWrite),
+    // An admin gives the Wanted rows of a name that is no longer an account to an account.
+    ("moveWanted", Admin),
+    ("getScrobbleLinks", Read),
+    ("linkLastFm", Read),
+    ("unlinkLastFm", Read),
+    ("linkListenBrainz", Read),
+    ("unlinkListenBrainz", Read),
+    ("getDashboardAddress", Admin),
 ];
 
 /// The `/rest` endpoint a path names (`/rest/getAlbum.view` is `getAlbum`), or None for any
@@ -345,6 +401,55 @@ mod tests {
     }
 
     #[test]
+    fn every_library_manager_action_has_its_class() {
+        for name in [
+            "manageEdit",
+            "manageRemove",
+            "getManageItem",
+            "getManageRun",
+            "getManageRuns",
+            "manageUndo",
+            "manageFinish",
+            "manageCancel",
+            "manageKeep",
+            "previewMerge",
+            "mergeArtists",
+            "splitArtist",
+            "manageLookup",
+            "manageApplyMatch",
+            "findCovers",
+            "getCoverCandidate",
+            "setCover",
+            "removeCover",
+            "setArtistImage",
+            "removeArtistImage",
+            "moveWanted",
+        ] {
+            assert_eq!(rest_class(name), Some(Admin), "{name}");
+        }
+        for name in [
+            "getLibraryList",
+            "getSmartPlaylist",
+            "previewSmartPlaylist",
+            "manageStage",
+            "saveSmartPlaylist",
+            "deleteSmartPlaylist",
+            "libraryBulk",
+            "getArtistImage",
+            "getWanted",
+            "findArtistForWatch",
+            "watchArtist",
+            "unwatchArtist",
+            "cancelRequest",
+        ] {
+            assert_eq!(rest_class(name), Some(Read), "{name}");
+        }
+        for name in ["requestRelease", "retryWanted"] {
+            assert_eq!(rest_class(name), Some(LibraryWrite), "{name}");
+        }
+    }
+
+    #[test]
     fn every_audio_path_is_audio() {
         for name in [
             "stream",
@@ -478,5 +583,26 @@ mod tests {
             classify_for("/rest/removeAcquisition.view", &Method::GET, true),
             Read
         );
+    }
+
+    #[test]
+    fn song_fix_endpoints_classified() {
+        for (name, class) in [
+            ("getSongFixOptions", Read),
+            ("fixSong", LibraryWrite),
+            ("getSongFixStatus", Read),
+        ] {
+            assert_eq!(rest_class(name), Some(class), "{name}");
+            assert_eq!(
+                classify(&format!("/rest/{name}.view"), &Method::GET),
+                class,
+                "{name}"
+            );
+            assert_eq!(
+                classify_for(&format!("/rest/{name}.view"), &Method::POST, true),
+                class,
+                "{name}"
+            );
+        }
     }
 }

@@ -1,5 +1,5 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::http::StatusCode;
 use octo_core::settings::SettingsStore;
@@ -8,6 +8,8 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use super::quality_upgrade_worker::LibrarySongRow;
+use crate::services::common::MusicFolder;
+use crate::services::gate::{GatedFsError, PassSet, RootMatch, UNROOTED, gated_fs};
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -74,12 +76,39 @@ pub struct Legs {
     subsonic: Option<Candidate>,
 }
 
+impl Legs {
+    /// Legs that carry only a proved file (or none), for a library with no legs to ask.
+    pub fn proven(found: Option<ResolvedSongFile>) -> Legs {
+        Legs {
+            found,
+            native: None,
+            subsonic: None,
+        }
+    }
+}
+
 pub struct NavidromeSongPathResolver {
     identity: NavidromeIdentityService,
     library: Arc<dyn ILocalLibraryService>,
     http: reqwest::Client,
     // The Subsonic and library settings, read at the point of use.
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
+    scope: OnceLock<Arc<crate::services::family::ScopeResolver>>,
+}
+
+/// The library's folders as both modes see them: the music folder and, while personal libraries
+/// exist, the Family members folder. Consumers hold this, never the resolver itself.
+pub trait LibraryRoots: Send + Sync {
+    /// The allowed library root (`music_root` or external `members_root`) that strictly contains
+    /// `path`.
+    fn root_for(&self, path: &str) -> Option<String>;
+}
+
+impl LibraryRoots for NavidromeSongPathResolver {
+    fn root_for(&self, path: &str) -> Option<String> {
+        NavidromeSongPathResolver::root_for(self, path)
+    }
 }
 
 impl NavidromeSongPathResolver {
@@ -89,12 +118,95 @@ impl NavidromeSongPathResolver {
         http: reqwest::Client,
         settings: Arc<SettingsStore>,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, identity.clone());
         NavidromeSongPathResolver {
             identity,
             library,
             http,
             settings,
+            music_folder,
+            scope: OnceLock::new(),
         }
+    }
+
+    /// Uses the app's shared music folder instead of the one constructed in [`Self::new`].
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
+        self
+    }
+
+    /// Connects the Family scope resolver so external member folders (`Family:MembersPath`)
+    /// stay allowed whenever personal libraries exist (even after Family is turned off).
+    pub fn set_scope(&self, scope: Arc<crate::services::family::ScopeResolver>) {
+        let _ = self.scope.set(scope);
+    }
+
+    /// Whether Family personal libraries exist on this server.
+    pub fn keeps_shared(&self) -> bool {
+        self.scope
+            .get()
+            .map_or_else(|| self.settings.current().family.enabled, |s| s.keeps_shared())
+    }
+
+    /// The resolved Family members folder when personal libraries exist.
+    pub fn members_root(&self) -> Option<String> {
+        if !self.keeps_shared() {
+            return None;
+        }
+        let music = self.music_root();
+        let members = crate::services::family::members_place::resolve_in(&self.settings.current(), &music);
+        (!members.trim().is_empty()).then_some(members)
+    }
+
+    /// Every distinct root allowed to hold songs: the music root, plus the Family members root
+    /// when personal libraries exist and live outside the music root.
+    pub fn allowed_roots(&self) -> Vec<String> {
+        let music = self.music_root();
+        let mut roots = vec![music.clone()];
+        if let Some(members) = self.members_root()
+            && !is_inside(&get_full_path(&members), &music)
+            && get_full_path(&members) != get_full_path(&music)
+        {
+            roots.push(members);
+        }
+        roots
+    }
+
+    /// The allowed root (`music_root` or external `members_root`) that strictly contains `path`.
+    pub fn root_for(&self, path: &str) -> Option<String> {
+        let full = get_full_path(path);
+        let music = self.music_root();
+        if is_inside(&full, &music) {
+            return Some(music);
+        }
+        if let Some(members) = self.members_root()
+            && is_inside(&full, &members)
+        {
+            return Some(members);
+        }
+        None
+    }
+
+    /// Whether `path` lies strictly inside an allowed library root.
+    pub fn is_allowed(&self, path: &str) -> bool {
+        self.root_for(path).is_some()
+    }
+
+    /// Whether `path` sits inside FamilyPool's internal `.pool/` or `.kept/` storage folders.
+    /// Songs must never resolve directly to internal pool or kept-aside paths, and pool-internal
+    /// trash manifests must never appear as user songs in Recently removed.
+    pub fn is_pool_internal(&self, path: &str) -> bool {
+        let full = get_full_path(path);
+        let music = self.music_root();
+        let members = crate::services::family::members_place::resolve_in(&self.settings.current(), &music);
+        if members.trim().is_empty() {
+            return false;
+        }
+        let members_full = get_full_path(&members);
+        let trimmed = members_full.trim_end_matches('/');
+        let pool_dir = format!("{trimmed}/{}", crate::services::family::pool::POOL_FOLDER);
+        let kept_dir = format!("{trimmed}/{}", crate::services::family::pool::KEPT_FOLDER);
+        full == pool_dir || is_inside(&full, &pool_dir) || full == kept_dir || is_inside(&full, &kept_dir)
     }
 
     fn base_url(&self) -> Option<String> {
@@ -173,6 +285,96 @@ impl NavidromeSongPathResolver {
                 .unwrap_or("-"),
         );
         None
+    }
+
+    /// Reads `(title, artist, album)` from Navidrome without touching any filesystem path.
+    pub async fn song_tags(&self, navidrome_id: &str) -> Option<(String, String, String)> {
+        if navidrome_id.trim().is_empty() {
+            return None;
+        }
+        let candidate = match self.try_native(navidrome_id).await {
+            Some(c) => Some(c),
+            None => self.try_subsonic(navidrome_id).await,
+        }?;
+        Some((candidate.title, candidate.artist, candidate.album))
+    }
+
+    /// Pass-gated [`Self::resolve`]: routes every filesystem check through `passes`.
+    pub async fn resolve_with_pass(
+        &self,
+        passes: &PassSet,
+        navidrome_id: &str,
+    ) -> Result<Option<ResolvedSongFile>, GatedFsError> {
+        let legs = self.resolve_legs_with_pass(passes, navidrome_id).await?;
+        if let Some(found) = legs.found {
+            return Ok(Some(found));
+        }
+        self.resolve_guess_with_pass(passes, navidrome_id, &legs).await
+    }
+
+    /// Pass-gated [`Self::resolve_legs`].
+    pub async fn resolve_legs_with_pass(
+        &self,
+        passes: &PassSet,
+        navidrome_id: &str,
+    ) -> Result<Legs, GatedFsError> {
+        if navidrome_id.trim().is_empty() {
+            return Ok(Legs::default());
+        }
+        let root = self.music_root();
+
+        let native = self.try_native(navidrome_id).await;
+        if let Some(c) = native.as_ref()
+            && let Some(found) = self.verify_with_pass(passes, c, &root, false).await?
+        {
+            return Ok(Legs {
+                found: Some(found),
+                native,
+                subsonic: None,
+            });
+        }
+
+        let subsonic = self.try_subsonic(navidrome_id).await;
+        let found = match subsonic.as_ref() {
+            Some(c) => self.verify_with_pass(passes, c, &root, false).await?,
+            None => None,
+        };
+        Ok(Legs {
+            found,
+            native,
+            subsonic,
+        })
+    }
+
+    /// Pass-gated [`Self::resolve_guess`].
+    pub async fn resolve_guess_with_pass(
+        &self,
+        passes: &PassSet,
+        navidrome_id: &str,
+        legs: &Legs,
+    ) -> Result<Option<ResolvedSongFile>, GatedFsError> {
+        if navidrome_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let root = self.music_root();
+        if let Some(tags) = legs.native.as_ref().or(legs.subsonic.as_ref())
+            && let Some(found) = self.try_local_mappings_with_pass(passes, tags, &root).await?
+        {
+            return Ok(Some(found));
+        }
+
+        warn!(
+            "Library: could not resolve Navidrome id {navidrome_id} to a file under {root} (native={}, subsonic={}). No action taken.",
+            legs.native
+                .as_ref()
+                .and_then(|c| c.raw_path.as_deref())
+                .unwrap_or("-"),
+            legs.subsonic
+                .as_ref()
+                .and_then(|c| c.raw_path.as_deref())
+                .unwrap_or("-"),
+        );
+        Ok(None)
     }
 
     /// Navidrome's own view: `mf.Path`, which is library-relative, plus `libraryPath`. This is
@@ -324,6 +526,40 @@ impl NavidromeSongPathResolver {
             .is_some_and(|resolved| get_full_path(&resolved.absolute_path) == get_full_path(absolute_path))
     }
 
+    /// Pass-gated [`Self::shows_at`].
+    pub async fn shows_at_with_pass(
+        &self,
+        passes: &PassSet,
+        navidrome_id: &str,
+        absolute_path: &str,
+    ) -> Result<bool, GatedFsError> {
+        Ok(self
+            .answers_at_with_pass(passes, navidrome_id, absolute_path)
+            .await?
+            == Some(true))
+    }
+
+    /// Pass-gated [`Self::answers_at`].
+    pub async fn answers_at_with_pass(
+        &self,
+        passes: &PassSet,
+        navidrome_id: &str,
+        absolute_path: &str,
+    ) -> Result<Option<bool>, GatedFsError> {
+        let Some(song) = self.native_answer(navidrome_id).await else {
+            return Ok(None);
+        };
+        let Some(song) = song.filter(|s| !s.missing) else {
+            return Ok(Some(false));
+        };
+        let root = self.music_root();
+        let matched = self
+            .verify_with_pass(passes, &song, &root, true)
+            .await?
+            .is_some_and(|resolved| get_full_path(&resolved.absolute_path) == get_full_path(absolute_path));
+        Ok(Some(matched))
+    }
+
     /// Subsonic getSong with Octo's admin triplet.
     ///
     /// The `path` here is `fakePath(mf)`, synthesised from TAGS as Artist/Album/NN - Title.ext,
@@ -371,7 +607,7 @@ impl NavidromeSongPathResolver {
         }
 
         let full = get_full_path(&mapping.local_path);
-        if !is_inside(&full, root) {
+        if (!is_inside(&full, root) && !self.is_allowed(&full)) || self.is_pool_internal(&full) {
             return None;
         }
         let metadata = std::fs::metadata(&full).ok().filter(|m| m.is_file())?;
@@ -391,6 +627,59 @@ impl NavidromeSongPathResolver {
         })
     }
 
+    async fn try_local_mappings_with_pass(
+        &self,
+        passes: &PassSet,
+        tags: &Candidate,
+        root: &str,
+    ) -> Result<Option<ResolvedSongFile>, GatedFsError> {
+        let Some(mapping) = self
+            .library
+            .find_mapping_by_tags_with_pass(Some(&tags.artist), Some(&tags.title), Some(&tags.album), passes)
+            .await
+            .map_err(|err| match err.downcast::<GatedFsError>() {
+                Ok(gated) => gated,
+                Err(other) => GatedFsError::UnrootedIo {
+                    op: "find_mapping_by_tags",
+                    path: PathBuf::from(root),
+                    source: std::io::Error::other(other),
+                },
+            })?
+        else {
+            return Ok(None);
+        };
+        if mapping.local_path.is_empty() {
+            return Ok(None);
+        }
+
+        let full = get_full_path(&mapping.local_path);
+        if !is_inside(&full, root) {
+            return Ok(None);
+        }
+        let child = passes.for_child();
+        let probe = full.clone();
+        let stat = match gated_fs::run_blocking(move || gated_fs::stat(&child, &probe)).await {
+            Ok(stat) if stat.is_file() => stat,
+            Ok(_) => return Ok(None),
+            Err(err) if err.is_not_found() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(Some(ResolvedSongFile {
+            navidrome_id: tags.id.clone(),
+            suffix: extension(&full),
+            absolute_path: full,
+            size_bytes: stat.len() as i64,
+            title: tags.title.clone(),
+            artist: tags.artist.clone(),
+            album: tags.album.clone(),
+            duration_seconds: tags.duration,
+            source: PathSource::LocalMappings,
+            album_artist: None,
+            raw_path: None,
+            library_id: None,
+        }))
+    }
+
     /// Turn a candidate into a `ResolvedSongFile`, or `None`. Four checks, all required:
     ///
     ///   1. The path resolves INSIDE the music root, which blocks "../" and an absolute path
@@ -407,7 +696,7 @@ impl NavidromeSongPathResolver {
         for attempt in Self::candidate_paths(candidate, root) {
             let full = get_full_path(&attempt);
 
-            if !is_inside(&full, root) {
+            if (!is_inside(&full, root) && !self.is_allowed(&full)) || self.is_pool_internal(&full) {
                 continue;
             }
 
@@ -525,17 +814,131 @@ impl NavidromeSongPathResolver {
         paths
     }
 
-    /// The music root, read through the SAME accessor the downloader uses.
-    /// Subsonic:AutoDetectDownloadPath defaults true, so Library:DownloadPath is only a
-    /// fallback, and reading it directly would let this resolver and the downloader disagree
-    /// about where the library is. That disagreement is exactly how you act on the wrong
-    /// directory.
+    /// Pass-gated [`Self::verify`]: checks candidate paths and file metadata through `passes`.
+    pub(crate) async fn verify_with_pass(
+        &self,
+        passes: &PassSet,
+        candidate: &Candidate,
+        root: &str,
+        quiet: bool,
+    ) -> Result<Option<ResolvedSongFile>, GatedFsError> {
+        for attempt in Self::candidate_paths_with_pass(passes, candidate, root).await? {
+            let full = get_full_path(&attempt);
+
+            if !is_inside(&full, root) {
+                continue;
+            }
+
+            let child = passes.for_child();
+            let probe = full.clone();
+            let stat = match gated_fs::run_blocking(move || gated_fs::stat(&child, &probe)).await {
+                Ok(stat) if stat.is_file() => stat,
+                Ok(_) => continue,
+                Err(err) if err.is_not_found() => continue,
+                Err(err) => return Err(err),
+            };
+            let length = stat.len() as i64;
+
+            if candidate.size > 0 && length != candidate.size {
+                if !quiet {
+                    warn!(
+                        "Library: {full} exists but is {length} bytes and Navidrome reports {}. Refusing it, because a path built from tags can name a different file.",
+                        candidate.size
+                    );
+                }
+                continue;
+            }
+
+            if !candidate.suffix.is_empty() && !extension(&full).eq_ignore_ascii_case(&candidate.suffix) {
+                continue;
+            }
+
+            return Ok(Some(ResolvedSongFile {
+                navidrome_id: candidate.id.clone(),
+                absolute_path: full,
+                size_bytes: length,
+                title: candidate.title.clone(),
+                artist: candidate.artist.clone(),
+                album: candidate.album.clone(),
+                suffix: candidate.suffix.clone(),
+                duration_seconds: candidate.duration,
+                source: candidate.source,
+                album_artist: candidate.album_artist.clone(),
+                raw_path: candidate
+                    .raw_path
+                    .clone()
+                    .filter(|_| candidate.source == PathSource::NativeApi),
+                library_id: candidate.library_id,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Pass-gated [`Self::candidate_paths`]: routes Navidrome's reported `libraryPath` check by
+    /// whether it lies under a gated root (`gated_fs::is_dir` on a blocking thread) or outside
+    /// every gated root (`gated_fs::unrooted_with_roots` on a blocking thread under a scoped
+    /// `UNROOTED` allowlist guard).
+    pub(crate) async fn candidate_paths_with_pass(
+        passes: &PassSet,
+        candidate: &Candidate,
+        root: &str,
+    ) -> Result<Vec<String>, GatedFsError> {
+        let mut paths = Vec::new();
+        let Some(raw_path) = candidate.raw_path.as_deref().filter(|p| !p.trim().is_empty()) else {
+            return Ok(paths);
+        };
+
+        let normalized = raw_path.replace('\\', "/");
+        let segments: Vec<&str> = normalized
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return Ok(paths);
+        }
+
+        let relative = segments.join("/");
+
+        if let Some(library_path) = candidate.library_path.as_deref().filter(|l| !l.is_empty()) {
+            let is_dir = match passes.roots().match_path(Path::new(library_path)) {
+                RootMatch::Under { .. } => {
+                    let child = passes.for_child();
+                    let lp = PathBuf::from(library_path);
+                    gated_fs::run_blocking(move || gated_fs::is_dir(&child, &lp)).await?
+                }
+                RootMatch::Outside { normalized } => {
+                    let _guard = UNROOTED.allow(&normalized);
+                    gated_fs::unrooted_with_roots(passes.roots(), &normalized, None, |p| Ok(p.is_dir()))
+                        .await?
+                }
+                RootMatch::Escaped { .. } => false,
+            };
+            if is_dir {
+                paths.push(combine(library_path, &relative));
+            }
+        }
+
+        paths.push(combine(root, &relative));
+
+        if raw_path.starts_with('/') {
+            paths.push(raw_path.to_string());
+        }
+        if candidate.size > 0 {
+            for start in 1..segments.len() {
+                let tail = combine(root, &segments[start..].join("/"));
+                if !paths.contains(&tail) {
+                    paths.push(tail);
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The music root, read through the shared [`MusicFolder`] the downloader uses so the
+    /// resolver and writers never disagree about where the library lives.
     pub fn music_root(&self) -> String {
-        let configured = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        self.identity.effective_download_path(&configured)
+        self.music_folder.current_string()
     }
 
     /// A candidate from a song object. `Err` for a size or duration that is not a number, which

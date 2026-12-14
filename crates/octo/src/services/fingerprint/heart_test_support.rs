@@ -94,7 +94,7 @@ pub(crate) fn sound_flac(path: &Path, seconds: u64, sound: &[u8], isrc: Option<&
             octo_media::tags::TagFields::ISRC,
             Some(isrc),
         );
-        file.save().expect("the tag is saved");
+        file.save_fixture().expect("the tag is saved");
     }
 }
 
@@ -112,7 +112,7 @@ pub(crate) fn sound_flac_sized(path: &Path, seconds: u64, sound: &[u8], isrc: Op
             octo_media::tags::TagFields::ISRC,
             Some(isrc),
         );
-        file.save().expect("the tag is saved");
+        file.save_fixture().expect("the tag is saved");
     }
 }
 

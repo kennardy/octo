@@ -1147,6 +1147,46 @@ fn song_rows_keep_their_field_order_and_values() {
 }
 
 #[test]
+fn an_outside_song_with_several_credited_artists_lists_each_with_its_own_id() {
+    let builder = builder();
+    let duet = Song {
+        artist: "Phonk Lord, Missigno".into(),
+        credited_artists: vec!["Phonk Lord".into(), "Missigno".into()],
+        ..external_song()
+    };
+    let row = builder.convert_song_to_json(&duet);
+    assert_eq!(row["artist"], "Phonk Lord, Missigno");
+    assert_eq!(row["displayArtist"], "Phonk Lord, Missigno");
+    assert_eq!(
+        octo_core::json::to_string(&row["artists"]),
+        r#"[{"id":"Artist:Phonk Lord:","name":"Phonk Lord"},{"id":"Artist:Missigno:","name":"Missigno"}]"#
+    );
+    assert_eq!(
+        octo_core::json::to_string(&row["albumArtists"]),
+        r#"[{"id":"Artist:Phonk Lord, Missigno:","name":"Phonk Lord, Missigno"}]"#
+    );
+    assert_eq!(row["artistId"], "Artist:Phonk Lord, Missigno:");
+}
+
+#[test]
+fn an_outside_song_with_one_credited_artist_is_the_same_row_as_without_the_list() {
+    let builder = builder();
+    let plain = external_song();
+    let one = Song {
+        credited_artists: vec!["Massive Attack".into()],
+        ..external_song()
+    };
+    assert_eq!(
+        octo_core::json::to_string(&builder.convert_song_to_json(&one)),
+        octo_core::json::to_string(&builder.convert_song_to_json(&plain)),
+    );
+    assert_eq!(
+        octo_core::json::to_string(&builder.convert_song_to_json(&plain)["artists"]),
+        r#"[{"id":"Artist:Massive Attack:","name":"Massive Attack"}]"#
+    );
+}
+
+#[test]
 fn json_shape_to_xml_follows_opensubsonic_rules() {
     let data = json!({
         "id": "a1",
@@ -1379,6 +1419,7 @@ fn named_facts() -> LibraryActionsFacts<'static> {
         upgrade_sources: "Soulseek",
         album_rule: None,
         split_notes: None,
+        personal_edits: false,
     }
 }
 
@@ -1473,6 +1514,38 @@ fn library_actions_leave_the_album_rule_and_the_split_notes_out_until_there_is_o
     let bare = said(&named_facts());
     assert!(bare.get("albumRule").is_none());
     assert!(bare.get("splitNotes").is_none());
+    assert!(bare.get("personalEdits").is_none());
+
+    let personal = json_of(&builder().create_library_actions_response(
+        &LibraryActionsView {
+            enabled: true,
+            allowed: true,
+            dry_run: false,
+            actions: vec![octo_core::settings::LibraryActionDefinition {
+                action: octo_core::settings::LibraryAction::Delete,
+                enabled: true,
+                ..Default::default()
+            }],
+        },
+        keep,
+        1,
+        false,
+        "Soulseek",
+        false,
+        true,
+        true,
+        &LibraryActionsFacts {
+            personal_edits: true,
+            ..named_facts()
+        },
+    ))["subsonic-response"]["libraryActions"]
+        .clone();
+    assert_eq!(personal["admin"], json!(false));
+    assert_eq!(personal["personalEdits"], json!(true));
+    assert!(
+        personal["actions"].as_array().unwrap().contains(&json!("remove")),
+        "personalEdits caller gets remove offered for health duplicates"
+    );
 
     let note = |songs: &[&str]| SplitNote {
         songs: songs.iter().map(|id| id.to_string()).collect(),

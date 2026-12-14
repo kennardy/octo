@@ -2,6 +2,12 @@
 //! approver where they must, fetched into the family pool, and done only once the library
 //! index finds the song in the member's own library.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -425,7 +431,7 @@ async fn a_song_that_never_shows_fails_after_its_own_copy_was_tried() {
         .create("alex", "ext-test-song-4", RequestQuality::Best, None)
         .await
         .expect("made");
-    let failed = eventually_long(|| state_of(&setup, &made.id) == RequestState::Failed).await;
+    let failed = eventually(|| state_of(&setup, &made.id) == RequestState::Failed).await;
     assert!(failed, "{:?}", setup.service.get(&made.id));
     let request = setup.service.get(&made.id).expect("kept");
     assert_eq!(request.failure.as_deref(), Some(NOT_SHOWN_MESSAGE));
@@ -478,7 +484,7 @@ async fn a_copy_navidrome_shows_where_it_never_showed_the_link_is_done() {
         .create("alex", "ext-test-song-30", RequestQuality::Best, None)
         .await
         .expect("made");
-    assert!(eventually_long(|| state_of(&setup, &made.id) == RequestState::Done).await);
+    assert!(eventually(|| state_of(&setup, &made.id) == RequestState::Done).await);
     watcher.await.expect("joins");
     assert_eq!(setup.world.pool.store().link_state().unshown, 1);
     assert_eq!(
@@ -530,7 +536,7 @@ async fn a_link_missed_while_navidrome_is_still_scanning_never_counts_toward_cop
         .create("alex", "ext-test-song-32", RequestQuality::Best, None)
         .await
         .expect("made");
-    assert!(eventually_long(|| state_of(&setup, &made.id) == RequestState::Done).await);
+    assert!(eventually(|| state_of(&setup, &made.id) == RequestState::Done).await);
     watcher.await.expect("joins");
     assert_eq!(
         setup.world.pool.store().link_state().unshown,
@@ -1217,7 +1223,7 @@ async fn a_member_who_cannot_see_the_shared_library_gets_a_pool_copy_when_the_ow
     let shared = format!("{}/Artist/Album/40.flac", setup.world.music());
     // The link is made before the pool records it as Alex's, so the wait is for the record.
     assert!(
-        eventually_long(|| {
+        eventually(|| {
             std::fs::symlink_metadata(&link).is_ok()
                 && setup
                     .world
@@ -1354,17 +1360,6 @@ async fn two_such_members_share_one_pool_copy() {
     );
 }
 
-/// [`eventually`] with room for the pool to wait its whole time twice.
-async fn eventually_long(mut check: impl FnMut() -> bool) -> bool {
-    for _ in 0..200 {
-        if check() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    check()
-}
-
 // ---- Racing decisions, the weekly limit and members who leave, on many threads ---------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1428,7 +1423,7 @@ async fn approve_decline_and_cancel_at_once_settle_on_one_decision() {
     }
     let fetched = setup.fetcher.clone();
     assert!(
-        eventually_long(|| fetched.asked.lock().len() == approved).await,
+        eventually(|| fetched.asked.lock().len() == approved).await,
         "each approved request is fetched once: {} fetches for {approved}",
         fetched.asked.lock().len()
     );
@@ -1542,9 +1537,15 @@ async fn remove_as_the_family_page_does(setup: &Setup, user: &str, navidrome: Du
     setup.service.close_member(user).await;
 }
 
+/// Waits until no request is being fetched: each one holds the service from its start until it has
+/// let go of what it landed, so after this nothing more can land.
+async fn every_request_ended(setup: &Setup) -> bool {
+    eventually(|| Arc::strong_count(&setup.service) == 1).await
+}
+
 #[tokio::test]
 async fn a_download_that_lands_while_its_member_is_being_removed_is_let_go_of() {
-    let world = World::new(None);
+    let world = World::waiting(Duration::from_secs(600));
     let navidrome = navidrome_knowing(&world, &[]).await;
     world.point_at(&navidrome.uri());
     let setup = setup(world);
@@ -1557,21 +1558,66 @@ async fn a_download_that_lands_while_its_member_is_being_removed_is_let_go_of() 
     assert_eq!(made.state, RequestState::Approved);
     // The download lands while Navidrome is asked to delete their library and account.
     remove_as_the_family_page_does(&setup, "alex", Duration::from_millis(400)).await;
+    assert!(every_request_ended(&setup).await, "the request still runs");
     let world = &setup.world;
-    assert!(
-        eventually_long(|| left_of(world, "alex").is_empty()).await,
-        "{:#?}",
-        left_of(world, "alex")
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(left_of(world, "alex").is_empty(), "{:#?}", left_of(world, "alex"));
     assert_eq!(state_of(&setup, &made.id), RequestState::Cancelled);
 }
 
+/// Navidrome never showed the link, so Octo put a real copy in its place before the member left:
+/// the copy goes to the trash with everything else of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_members_copy_of_a_link_never_shown_goes_to_the_trash() {
+    let world = World::waiting(Duration::from_millis(1));
+    let navidrome = navidrome_knowing(&world, &[]).await;
+    world.point_at(&navidrome.uri());
+    let setup = setup(world);
+    setup
+        .service
+        .create("alex", "ext-test-song-62", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert!(every_request_ended(&setup).await, "the request still runs");
+    let world = &setup.world;
+    let is_copy = |path: &String| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let copies: Vec<String> = walk(&format!("{}/alex", world.members()))
+        .into_iter()
+        .filter(is_copy)
+        .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "a real copy stands where the link was: {copies:?}"
+    );
+
+    remove_as_the_family_page_does(&setup, "alex", Duration::ZERO).await;
+    assert!(left_of(world, "alex").is_empty(), "{:#?}", left_of(world, "alex"));
+    let name = copies[0].rsplit('/').next().expect("a name");
+    assert!(
+        walk(&format!("{}/.octo-trash", world.members()))
+            .iter()
+            .any(|path| path.contains("/alex/") && path.ends_with(name)),
+        "the copy can be put back"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_late_downloads_are_let_go_of_whenever_they_land() {
+    late_downloads_are_let_go_of(Duration::from_secs(600)).await;
+}
+
+/// The same with every link given up on at once, so copies take the links' places while the member
+/// is being removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_members_late_downloads_are_let_go_of_while_copies_take_their_links_places() {
+    late_downloads_are_let_go_of(Duration::from_millis(1)).await;
+}
+
+/// Asks for three songs, removes their member at sixteen different moments of the downloads, and
+/// checks that nothing of theirs is left. `max_wait` is how long a link may stay unshown.
+async fn late_downloads_are_let_go_of(max_wait: Duration) {
     for round in 0..16u64 {
-        let world = World::new(None);
+        let world = World::waiting(max_wait);
         let navidrome = navidrome_knowing(&world, &[]).await;
         world.point_at(&navidrome.uri());
         let setup = setup(world);
@@ -1592,13 +1638,11 @@ async fn a_removed_members_late_downloads_are_let_go_of_whenever_they_land() {
         }
         tokio::time::sleep(Duration::from_millis(round * 13 % 50)).await;
         remove_as_the_family_page_does(&setup, "alex", Duration::from_millis(round * 11 % 80)).await;
-        let world = &setup.world;
         assert!(
-            eventually_long(|| left_of(world, "alex").is_empty()).await,
-            "round {round}: {:#?}",
-            left_of(world, "alex")
+            every_request_ended(&setup).await,
+            "round {round}: a request still runs"
         );
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        let world = &setup.world;
         assert!(
             left_of(world, "alex").is_empty(),
             "round {round}: {:#?}",
@@ -1705,4 +1749,240 @@ async fn a_member_whose_music_goes_to_shared_takes_the_familys_copy_there_as_one
     assert!(std::fs::symlink_metadata(&sams).is_err());
     let alexs = format!("{}/alex/Artist/Album/7.flac", setup.world.members());
     assert!(std::fs::symlink_metadata(&alexs).is_err());
+}
+
+#[tokio::test]
+async fn song_request_waiting_for_pool_lets_go_when_member_removed() {
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    // Close the pool gate so linking after download lands parks holding nothing.
+    tg.checker.set_wait(Target::Pool, "pool offline", false);
+
+    let setup = setup(world);
+    let made = setup
+        .service
+        .create("alex", "ext-test-song-42", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(made.state, RequestState::Approved);
+    assert!(
+        eventually(|| !setup.fetcher.asked.lock().is_empty()).await,
+        "download ran"
+    );
+
+    // Member leaves while the request is waiting for the pool gate to open.
+    setup.world.family.remove_member("alex");
+    setup.service.close_member("alex").await;
+
+    // Reopen the pool gate: the waiting request wakes, sees withdrawal, and lets go of the file.
+    tg.checker.set_pass(Target::Pool);
+    let pooled = format!("{}/Artist/Album/42.flac", setup.world.pool.pool_root_path());
+    assert!(
+        eventually(|| !std::path::Path::new(&pooled).exists()).await,
+        "withdrawn request must let go of landed pool file once pool reopens"
+    );
+    let link = format!("{}/alex/Artist/Album/42.flac", setup.world.members());
+    assert!(std::fs::symlink_metadata(&link).is_err());
+    assert!(setup.world.pool.store().get(&pooled).is_none());
+}
+
+#[tokio::test]
+async fn request_promote_waits_holding_nothing_and_stops_when_withdrawn() {
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    music_to_shared(&world, "alex", Preset::Member, 3);
+    let setup = setup(world);
+
+    let pooled = setup.world.pool_file("Artist/Album/88.flac", 12);
+    let song = setup.catalog.song("test", "88").await.expect("a song");
+    setup
+        .world
+        .pool
+        .placed(&pooled, &song, "test", "88", &["sam".to_string()], false)
+        .await;
+
+    // Close MusicRoot so the promote request parks holding no pool claim or naming lock.
+    tg.checker.set_wait(Target::MusicRoot, "music offline", false);
+    let made = setup
+        .service
+        .create("alex", "ext-test-song-88", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(made.state, RequestState::Approved);
+    assert!(
+        eventually(|| tg.checker.checks_for(Target::MusicRoot) > 0).await,
+        "promote checked MusicRoot and parked"
+    );
+
+    // Pool claim and naming lock must be free while waiting.
+    let u = tg.mint_unlocked();
+    let lref = crate::services::gate::locks::LocksRef::from_unlocked(&u);
+    assert!(lref.try_pool_claim(&[&pooled]).is_some());
+    assert!(lref.try_naming_lock().is_some());
+
+    // Member leaves while parked: request stops without moving the file when MusicRoot reopens.
+    setup.world.family.remove_member("alex");
+    setup.service.close_member("alex").await;
+    tg.checker.set_pass(Target::MusicRoot);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        std::path::Path::new(&pooled).is_file(),
+        "withdrawn promote must not move the pool file"
+    );
+    assert_eq!(state_of(&setup, &made.id), RequestState::Cancelled);
+}
+
+#[tokio::test]
+async fn upgrade_request_deadline_extends_across_music_root_outage() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    struct DelayedUpgradeFetcher {
+        ready: Mutex<Option<Result<(), String>>>,
+    }
+
+    #[async_trait]
+    impl RequestFetcher for DelayedUpgradeFetcher {
+        fn in_flight(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        async fn song(&self, _: &str, _: &str, _: &str, _: RequestQuality, _: Option<&Song>) -> Fetched {
+            Fetched::Failed("unused".into())
+        }
+        async fn album(&self, _: &str, _: &str, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn upgrade(&self, _: &str, _: &str, _: &RequestFacts) -> bool {
+            true
+        }
+        fn upgrade_result(&self, _: &str) -> Option<Result<(), String>> {
+            self.ready.lock().clone()
+        }
+        async fn import(&self, _: &str, _: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+    }
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    tg.checker.set_wait(Target::MusicRoot, "music offline", false);
+    let mut u_seed = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_seed, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    let fetcher = Arc::new(DelayedUpgradeFetcher {
+        ready: Mutex::new(None),
+    });
+    let service = RequestService::with_timing(
+        RequestParts {
+            settings: world.settings.clone(),
+            family: world.family.clone(),
+            requests: Arc::new(RequestStore::in_memory()),
+            personal: Arc::new(PersonalLibrary::new(
+                world.settings.clone(),
+                world.family.clone(),
+                world.index.clone(),
+                world.pool.clone(),
+            )),
+            catalog: Arc::new(Catalog::default()),
+            fetcher: Arc::clone(&fetcher) as Arc<dyn RequestFetcher>,
+            stars: world.stars.clone(),
+            events: Arc::new(FamilyEvents::new()),
+            playlists: world.playlists.clone(),
+        },
+        RequestTiming {
+            poll: Duration::from_millis(10),
+            upgrade_wait: Duration::from_millis(40),
+        },
+    );
+
+    let made = service
+        .create(
+            "alex",
+            "shared-song-9",
+            RequestQuality::Flac,
+            Some(RequestKind::Upgrade),
+        )
+        .await
+        .expect("upgrade request created");
+    assert_eq!(made.state, RequestState::Approved);
+
+    // Wait longer than base upgrade_wait while MusicRoot is closed: must NOT time out.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        service.get(&made.id).expect("kept").state,
+        RequestState::Approved,
+        "upgrade_wait must extend across MusicRoot outage"
+    );
+
+    // Mark upgrade complete and reopen MusicRoot: request finishes as Done.
+    *fetcher.ready.lock() = Some(Ok(()));
+    tg.checker.set_pass(Target::MusicRoot);
+    let mut u_open = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_open, Target::MusicRoot, &GateCancel::none())
+        .await;
+    assert!(
+        eventually(|| service.get(&made.id).expect("kept").state == RequestState::Done).await,
+        "upgrade request should complete as Done once MusicRoot reopens"
+    );
+}
+
+#[tokio::test]
+async fn under_stream_only_requests_are_refused_and_a_waiting_one_stays_waiting() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let setup = setup(World::new(None));
+    let waiting = setup
+        .service
+        .create("sam", "ext-test-song-8", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(waiting.state, RequestState::Pending);
+    set_outside_music(&setup.world.settings, OutsideMusic::StreamOnly);
+
+    let refused = setup
+        .service
+        .create("sam", "ext-test-song-9", RequestQuality::Best, None)
+        .await
+        .expect_err("refused");
+    assert_eq!((refused.code, refused.message.as_str()), (50, STREAM_ONLY_SAVES));
+    let import = setup
+        .service
+        .create_import("sam", "list-1", RequestFacts::default())
+        .expect_err("refused");
+    assert_eq!((import.code, import.message.as_str()), (50, STREAM_ONLY_SAVES));
+    let approve = setup
+        .service
+        .approve(&waiting.id, "winters", None)
+        .expect_err("refused");
+    assert_eq!((approve.code, approve.message.as_str()), (50, STREAM_ONLY_SAVES));
+    assert_eq!(state_of(&setup, &waiting.id), RequestState::Pending);
+    assert!(setup.fetcher.asked.lock().is_empty());
+    assert_eq!(
+        setup.service.requests_of("sam").len(),
+        1,
+        "only the one made before"
+    );
+
+    set_outside_music(&setup.world.settings, OutsideMusic::StreamAndSave);
+    let approved = setup
+        .service
+        .approve(&waiting.id, "winters", None)
+        .expect("approved");
+    assert_eq!(approved.state, RequestState::Approved);
 }

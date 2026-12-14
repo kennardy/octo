@@ -10,10 +10,12 @@ use octo_core::fingerprint::heart_gate::{
     Acceptance, AcquisitionOrigin, ExpectedSeconds, GateVerdict, HeardReading, HeardRecording, HeartGate,
     Refusal, TagClaim, WaitingFor,
 };
+use octo_core::fingerprint::name_check::fold_forms;
 use octo_core::fingerprint::verification::{AnswerReading, Reading, core_title, length_fits};
 use parking_lot::Mutex;
 
 use super::AcquisitionHeld;
+use crate::services::gate::library_read::open_tags;
 
 /// One catalog track of a hearted album and the recording it must prove to be.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -292,13 +294,17 @@ pub fn tracks_wait_line(held: usize) -> String {
 
 /// Whether a file's own title tag and length fit a catalog track: the same core title, and a
 /// length within max(7 s, 4%) of the track's (the title alone when the catalog gives no length).
-/// A file with no title tag or no length fits nothing.
+/// A file with no title tag or no length fits nothing. Both titles are folded first, as the heart
+/// compares titles, so an en dash or a full-width bracket cuts a tail as a plain one does: Lidarr
+/// tags MusicBrainz's "Drexler’s Apt – Aftermath, Afternoon" for the catalog's "Drexler's Apt. -
+/// Aftermath, Afternoon".
 pub fn fits(track: &AlbumGateTrack, title: Option<&str>, seconds: Option<i32>) -> bool {
     let (Some(title), Some(seconds)) = (title, seconds.filter(|seconds| *seconds > 0)) else {
         return false;
     };
-    let core = core_title(title);
-    if core.is_empty() || core != core_title(&track.title) {
+    let folded_core = |title: &str| core_title(&fold_forms(title));
+    let core = folded_core(title);
+    if core.is_empty() || core != folded_core(&track.title) {
         return false;
     }
     track
@@ -309,7 +315,7 @@ pub fn fits(track: &AlbumGateTrack, title: Option<&str>, seconds: Option<i32>) -
 
 /// One file's own title tag and length, as [`fits`] reads them.
 pub fn title_and_length(path: &str) -> (Option<String>, Option<i32>) {
-    match octo_media::tags::TagFile::open(path) {
+    match open_tags(path) {
         Ok(file) => (
             file.title().filter(|title| !title.trim().is_empty()),
             Some(file.duration_seconds()).filter(|seconds| *seconds > 0),

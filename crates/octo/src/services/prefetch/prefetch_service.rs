@@ -19,6 +19,7 @@ use octo_core::common::Clock;
 use octo_core::settings::{PrefetchSettings, SettingsStore};
 use parking_lot::Mutex;
 use serde::Serialize;
+#[allow(clippy::disallowed_types, reason = "worker wakes at loop top holding nothing")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
@@ -27,10 +28,12 @@ use super::converted_copies::ConvertedCopies;
 use super::play_source::PlaySources;
 use super::preview_copies::PreviewCopies;
 use super::queue_window::{SavedQueue, next_after, window};
-use super::store::{PrefetchStore, free_bytes, prepare_folder};
-use crate::services::common::base_download_service::AheadBusy;
+use super::store::{PrefetchStore, free_bytes, prepare_folder, prepare_folder_with_pass};
+use crate::services::common::base_download_service::{AheadBusy, DownloadGateClosed};
+use crate::services::common::track_acquisition_queue::QueueGateClosed;
 use crate::services::common::{DownloadConcurrency, HeartAcquisitionCoordinator, TrackAcquisitionQueue};
 use crate::services::family::{FamilyCaller, LibraryWriteGate, audio_gate};
+use crate::services::gate::{Exit, GateCancel, GateCancelled, LoopOutcome, Target, TargetSet};
 use crate::services::i_download_service::{Ahead, IDownloadService};
 use crate::services::library::GeneratedPlaylistService;
 use crate::services::local::ILocalLibraryService;
@@ -211,6 +214,7 @@ pub struct PrefetchService {
     parts: PrefetchParts,
     state: Mutex<State>,
     sources: PlaySources,
+    #[allow(clippy::disallowed_types, reason = "worker wakes at loop top holding nothing")]
     wake: Notify,
     mixes: OnceLock<Arc<GeneratedPlaylistService>>,
     copies: OnceLock<Arc<PreviewCopies>>,
@@ -222,12 +226,21 @@ pub struct PrefetchService {
 
 impl PrefetchService {
     pub fn new(parts: PrefetchParts) -> Arc<Self> {
+        if let Some(gate_parts) = parts.queue.gate_parts() {
+            parts.store.set_gate_parts(gate_parts);
+        }
         let sources = PlaySources::new(parts.clock.clone());
+        #[allow(
+            clippy::disallowed_types,
+            clippy::disallowed_methods,
+            reason = "worker wakes at loop top holding nothing"
+        )]
+        let wake = Notify::new();
         Arc::new(PrefetchService {
             parts,
             state: Mutex::new(State::default()),
             sources,
-            wake: Notify::new(),
+            wake,
             mixes: OnceLock::new(),
             copies: OnceLock::new(),
             converted: OnceLock::new(),
@@ -419,7 +432,7 @@ impl PrefetchService {
             Some(caller) => caller.managed,
             None => self.parts.write_gate.is_member(Some(user)),
         };
-        !managed || self.parts.write_gate.play_target(Some(user)).is_some()
+        !managed || self.parts.write_gate.decide(Some(user)).target().is_some()
     }
 
     /// Radio offered these songs: with Scope RadioOnly, only such songs are fetched ahead.
@@ -495,13 +508,20 @@ impl PrefetchService {
             settings.scope,
             |song| radio.is_radio(song),
         );
+        let outside_shown = self
+            .parts
+            .settings
+            .current()
+            .subsonic
+            .outside_music
+            .shows_outside();
         let mut wanted: Vec<(String, String, String)> = Vec::new();
         for song in upcoming {
             let (outside, provider, external_id) = self.parts.library.parse_song_id(&song);
             let (Some(provider), Some(external_id)) = (provider, external_id) else {
                 continue;
             };
-            if !outside {
+            if !outside || !outside_shown {
                 continue;
             }
             if self.wanted(&provider, &external_id).await {
@@ -763,10 +783,61 @@ impl PrefetchService {
             .map_or(1, |c| c.current().max(1) as usize)
     }
 
+    /// Whether work is currently parked waiting for the music folder.
+    fn music_folder_parked(&self) -> bool {
+        self.parts
+            .queue
+            .gate_parts()
+            .is_some_and(|parts| parts.gate.parked(Target::MusicRoot) > 0)
+    }
+
+    /// Prepares the prefetch folder through the placement gate when it lives inside a gated root,
+    /// or through the unrooted allowlist otherwise.
+    async fn prepare_folder_checked(&self, folder: &std::path::Path) -> Result<bool, &'static str> {
+        if let Some(gate_parts) = self.parts.queue.gate_parts()
+            && let Some(target) = gate_parts.gate.root_of(folder)
+        {
+            let gate = Arc::clone(&gate_parts.gate);
+            let folder = folder.to_path_buf();
+            let cancel = GateCancel::none();
+            return gate_parts
+                .spawner
+                .run_top(move |mut unlocked| async move {
+                    let mut state = ();
+                    match gate
+                        .outer_loop(
+                            &mut unlocked,
+                            TargetSet::single(target),
+                            &cancel,
+                            &mut state,
+                            move |_locks, passes, _state| {
+                                let folder = folder.clone();
+                                Box::pin(async move {
+                                    prepare_folder_with_pass(&folder, passes).map_err(Exit::from)
+                                })
+                            },
+                        )
+                        .await
+                    {
+                        LoopOutcome::Done(owns) => Ok(owns),
+                        LoopOutcome::GateClosed(_) | LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                            Err("Waiting for the music folder")
+                        }
+                        LoopOutcome::JudgedError(_) => Ok(false),
+                    }
+                })
+                .await;
+        }
+        Ok(prepare_folder(folder).unwrap_or(false))
+    }
+
     /// Why no new song may start now, in words, or None when one may.
     async fn paused(&self, settings: &PrefetchSettings) -> Option<String> {
         if !settings.enabled {
             return Some("Off".to_string());
+        }
+        if self.music_folder_parked() {
+            return Some("Waiting for the music folder".to_string());
         }
         if self.stopped(settings) {
             return Some("Waiting for someone to play something".to_string());
@@ -780,8 +851,12 @@ impl PrefetchService {
         if !self.parts.queue.is_idle() {
             return Some("Hearts and plays download first".to_string());
         }
-        if !prepare_folder(&self.folder()).unwrap_or(false) {
-            return Some("The folder has other files in it; choose an empty one".to_string());
+        match self.prepare_folder_checked(&self.folder()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Some("The folder has other files in it; choose an empty one".to_string());
+            }
+            Err(waiting) => return Some(waiting.to_string()),
         }
         if free_bytes(&self.folder()).is_some_and(|free| free < settings.effective_min_free_bytes()) {
             return Some("The disk is nearly full".to_string());
@@ -871,9 +946,14 @@ impl PrefetchService {
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         while !stopping.is_cancelled() {
             self.step().await;
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "worker wakes at loop top holding nothing"
+            )]
+            let woken = self.wake.notified();
             tokio::select! {
                 _ = stopping.cancelled() => break,
-                _ = self.wake.notified() => {}
+                _ = woken => {}
                 _ = tokio::time::sleep(TICK) => {}
             }
         }
@@ -904,7 +984,8 @@ impl PrefetchService {
             }
             self.parts
                 .store
-                .sweep(settings.effective_keep_days(), settings.effective_cache_bytes());
+                .sweep_gated(settings.effective_keep_days(), settings.effective_cache_bytes())
+                .await;
             if let Some(copies) = self.copies.get().cloned() {
                 let swept = Arc::clone(&copies);
                 let _ = tokio::task::spawn_blocking(move || swept.sweep()).await;
@@ -960,7 +1041,7 @@ impl PrefetchService {
     /// With DownloadOnPlay on: the next song coming up is queued as the play it will be, once no
     /// play is waiting, so it never takes a real play's place. One at a time, as plays are.
     fn queue_next_play(&self, settings: &PrefetchSettings) {
-        if self.stopped(settings) || self.parts.queue.waiting_plays() > 0 {
+        if self.stopped(settings) || self.music_folder_parked() || self.parts.queue.waiting_plays() > 0 {
             return;
         }
         let job = {
@@ -997,7 +1078,10 @@ impl PrefetchService {
         let kept = self.copies.get().map_or(0, |copies| copies.kept_bytes());
         let cap = settings.effective_cache_bytes().saturating_sub(kept);
         if self.parts.store.over(cap) {
-            self.parts.store.sweep(settings.effective_keep_days(), cap);
+            self.parts
+                .store
+                .sweep_gated(settings.effective_keep_days(), cap)
+                .await;
             if self.parts.store.over(cap) {
                 return false;
             }
@@ -1039,11 +1123,19 @@ impl PrefetchService {
             Ok(Ahead::AlreadyYours { .. }) => {
                 self.state.lock().resting.insert(key, now + RETRY_AFTER);
             }
-            // Stopped because getting songs ahead was turned off: tried again once it is on.
-            Err(_) if token.is_cancelled() => {}
+            // Stopped because getting songs ahead was turned off or shutting down.
+            Err(e) if token.is_cancelled() || is_gate_cancelled(&e) => {}
             // A heart or a play is downloading it already, into the library.
             Err(e) if e.downcast_ref::<AheadBusy>().is_some() => {
                 self.state.lock().resting.insert(key, now + RETRY_AFTER);
+            }
+            // Target folder is unavailable: end at once with the unreachable rest and hold no slot.
+            Err(e) if is_gate_closed(&e) => {
+                let words = format!("{e:#}");
+                info!("Could not download {key} ahead: {words}");
+                let mut state = self.state.lock();
+                state.resting.insert(key.clone(), now + RETRY_UNREACHABLE_AFTER);
+                state.resting_for_mornye.remove(&key);
             }
             Err(e) => {
                 let words = format!("{e:#}");
@@ -1155,6 +1247,21 @@ impl PrefetchService {
             }
         }
     }
+}
+
+/// Whether a failure was caused by gate cancellation during shutdown or stop.
+fn is_gate_cancelled(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<GateCancelled>().is_some())
+}
+
+/// Whether a failure reports that the target folder is unavailable.
+fn is_gate_closed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<DownloadGateClosed>().is_some()
+            || cause.downcast_ref::<QueueGateClosed>().is_some()
+    })
 }
 
 /// Whether a failure is a source that could not be reached at all (refused, timed out).

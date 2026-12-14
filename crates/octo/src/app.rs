@@ -22,8 +22,8 @@
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use octo_core::common::Clock;
@@ -32,19 +32,20 @@ use octo_core::places::PlaceIndex;
 use octo_core::settings::{AppSettings, RestartTracker, SettingsFileWriter, SettingsStore};
 use octo_core::tagging::{CatalogLookup, FingerprintVerifier, ReleaseIdentifier, ReleaseLookup, TagPreview};
 use octo_media::audio::{AudioFingerprinter, ILoudnessMeter, LoudnessMeter, SpectrumAnalyzer};
-use octo_media::tags::TagWriterExtras;
 use octo_subsonic::SubsonicResponseBuilder;
 use tokio_util::sync::CancellationToken;
 
+use crate::services::accounts::{ACCOUNTS_DB, ACCOUNTS_KEY_FILE, AccountService};
 use crate::services::admin::{
     AdminRecoveryCode, AdminRoleCheck, BrowseSessionStore, DirectoryBrowser, SignInThrottle,
 };
 use crate::services::common::{
-    AcquisitionActivity, AcquisitionTracker, AcquisitionWorker, CacheCleanupService, CatalogBlanks,
-    DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks, DownloadServices,
-    ExternalSearchService, FamilyHooks, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeldStars,
-    MeterPreview, SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome,
-    StarOnArrival, TrackAcquisitionQueue, TrackerServices, member_visibility,
+    AcquisitionActivity, AcquisitionTracker, AcquisitionWorker, AlbumWalks, CacheCleanupService,
+    CatalogBlanks, DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks,
+    DownloadServices, ExternalSearchService, FamilyHooks, GateParkedStore, HeartAcquisitionCoordinator,
+    HeartCoordinatorExtras, HeldStars, MeterPreview, MusicFolder, SongFinder, SongFinderServices,
+    SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome, StarOnArrival, TrackAcquisitionQueue,
+    TrackerServices, member_visibility,
 };
 use crate::services::cover_art::{
     AlbumCoverFinder, CoverArtAggregator, CoverArtArchiveLookup, CoverUpgradeJournal, CoverUpgradeServices,
@@ -54,6 +55,7 @@ use crate::services::cover_art::{
 use octo_media::cover::CoverArtService;
 
 use crate::services::apple::{AppleCatalog, ApplePace, PaceConfig, ServerStore};
+use crate::services::backup::{BackupRegistry, BackupSeams, BackupService, ScryptParams, StoreSource};
 use crate::services::charts::{AppleMusicPages, ChartCountryStore, ChartsWarmWorker, GenreNames};
 use crate::services::common::HeartGates;
 use crate::services::common::IAcquisitionActivity;
@@ -62,8 +64,9 @@ use crate::services::common::album_gates::AlbumGates;
 use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork};
 use crate::services::family::LibraryWriteGate as FamilyWriteGate;
 use crate::services::family::family_playlist_store::FamilyKept;
+use crate::services::family::pool::MemberStars;
 use crate::services::family::request_service::{
-    FamilyEvents, LiveRequestCatalog, LiveRequestFetcher, RequestParts, RequestService,
+    FamilyEvents, FixRequestRunner, LiveRequestCatalog, LiveRequestFetcher, RequestParts, RequestService,
 };
 use crate::services::family::{
     AnswerRules, AudioGate, DeviceRegistry, FamilyPlacement, FamilyPlaylistStore, FamilyPool,
@@ -80,9 +83,18 @@ use crate::services::fingerprint::{
     AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter, DownloadVerificationService,
     MusicBrainzClient,
 };
+use crate::services::gate::file_lock::{file_locks, streams};
+use crate::services::gate::library_read::LockedFacts;
+use crate::services::gate::tag_journal::FileTagJournal;
+use crate::services::gate::tag_journal::TagJournal;
+use crate::services::gate::{
+    GateOptions, GateParts, Locks, PlacementGate, RootSpawner, TargetChecker, UNROOTED,
+};
+use crate::services::health::keep_marks::MemberMarks;
 use crate::services::health::keep_marks::{KeepMarks, KeepMarksParts};
 use crate::services::health::library_health_service::HealthDuplicateFixer;
 use crate::services::health::member_marks::NavidromeMemberMarks;
+use crate::services::health::member_marks::{OwnMemberMarks, OwnMemberStars};
 use crate::services::health::{HealthServices, LibraryHealthService};
 use crate::services::http_client_factory;
 use crate::services::i_download_service::IDownloadService;
@@ -99,6 +111,7 @@ use crate::services::library::album_rule::{
     DEFAULT_ALBUM_PID, LibraryRule, NavidromeRuleSettings, RuleSource, ServerInfoFn, classify,
 };
 use crate::services::library::artist_country::{self, ArtistCountryLookup, CountryLibrary};
+use crate::services::library::bad_copy_registry::{BAD_COPIES_FILENAME, BadCopyRegistry};
 use crate::services::library::edit_written::{EditWritten, LibraryWrittenSources};
 use crate::services::library::explicit_backfill::{
     ExplicitBackfill, ExplicitBackfillServices, ExplicitBackfillStore,
@@ -106,11 +119,13 @@ use crate::services::library::explicit_backfill::{
 use crate::services::library::for_you_lists::NewReleasesBuilder;
 use crate::services::library::generated_playlist_service::ForYouServices;
 use crate::services::library::join_evidence::JournalJoins;
+use crate::services::library::library_api::{LibraryApi, LibraryApiSlot, LibraryKind, NavidromeLibraryApi};
 use crate::services::library::library_edit_service::{
     LibraryEditService, LibraryEditServices, LibraryRescan,
 };
 use crate::services::library::library_review_sweep_worker::SweepVerification;
 use crate::services::library::library_review_sweep_worker::{CatalogSweepClip, KeylessSweep};
+use crate::services::library::library_review_sweep_worker::{OtherListeners, OwnOtherListeners};
 use crate::services::library::library_snapshot::{ScanMark, ScanProbe};
 use crate::services::library::library_tag_edits::TagEditJournal;
 use crate::services::library::library_write_gate::LibraryWriteGate;
@@ -118,9 +133,18 @@ use crate::services::library::library_youtube_check::{
     AppYoutubeChecker, LibraryYoutubeCheck, YoutubeCheckStore,
 };
 use crate::services::library::navidrome_song_list;
+use crate::services::library::own_library_api::LibraryStore;
+use crate::services::library::own_library_api::{OwnLibraryApi, OwnLibraryParts};
 use crate::services::library::tidy::worker::ListSongs;
 use crate::services::library::tidy::{TidyJournal, TidyServices, TidyStore, TidyWorker};
 use crate::services::library::upgrade_queue::{KeptRechecks, UpgradeAsk};
+use crate::services::library::{
+    ActionDrivers, CandidateCheckDeps, FixJobObserver, FixSpecStore, HeartOwnership, LibraryActionExecutor,
+    LibraryActionExecutorParts, LibraryActionJournal, LibraryActionPlaylistWorker, LibraryActionQuarantine,
+    LibraryActionRatingWorker, LibraryOwnership, MissingRows, NavidromePlaylistApi,
+    NavidromeSongPathResolver, NoticeQueue, OwnershipNavidrome, RejectionStore, SongAnswers, SongFixParts,
+    SongFixService, UpgradeQueue, UpgradeSources,
+};
 use crate::services::library::{AlbumOwnership, AlbumRuleReader, GeneratedPlaylistService, LibrarySnapshot};
 use crate::services::library::{ChartPlaylistService, LibraryMatchCache};
 use crate::services::library::{
@@ -129,12 +153,6 @@ use crate::services::library::{
     LibraryReviewSweepWorker, MusicBrainzRecordingFacts, MusicBrainzReleaseTracks, NavidromeOtherListeners,
     NoticePlaylistWorker, QualityUpgradeStore, QualityUpgradeWorker, ReviewSweepStore, SnapshotSweepLibrary,
     UpgradeWorker, UpgradeWorkerParts,
-};
-use crate::services::library::{
-    HeartOwnership, LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionJournal,
-    LibraryActionPlaylistWorker, LibraryActionQuarantine, LibraryActionRatingWorker, LibraryOwnership,
-    MissingRows, NavidromePlaylistApi, NavidromeSongPathResolver, NoticeQueue, OwnershipNavidrome,
-    RejectionStore, SongAnswers, UpgradeQueue, UpgradeSources,
 };
 use crate::services::lidarr::{
     ILidarrHeartAcquisitionService, ILidarrTrackFetcher, LidarrAlbumClaims, LidarrClient,
@@ -148,12 +166,21 @@ use crate::services::lyrics::{
     LyricsChoiceService, LyricsChoiceStore, LyricsLibraryStore, LyricsLibraryWorker, LyricsPathRemap,
     LyricsService, LyricsSidecarWriter, LyricsUndoJournal, lyrics_http,
 };
+use crate::services::manage::edit_journal::EditJournal;
+use crate::services::manage::service::{
+    ManageClock, ManageParts, ManageService, SystemClock as ManageSystemClock,
+};
 use crate::services::metadata::{
     DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo, DeezerRateLimitHandler,
     DeezerRateLimiter, DeezerReach, DeezerStandIn, DoorInfos,
 };
 use crate::services::metadata::{GenreBackfillJournal, GenreBackfillStore, GenreBackfillWorker};
 use crate::services::notifications::{DiscordSink, INotificationSink, NotificationService, NtfySink};
+use crate::services::own_library::carry::{CarryWake, CarryWorker};
+use crate::services::own_library::clock::SystemClock;
+use crate::services::own_library::service::{KnownReplacements, WriteParts, missing_kind};
+use crate::services::own_library::service::{NavidromeParts, OwnLibraryService, Seams, ServiceParts};
+use crate::services::own_library::state::StoreState;
 use crate::services::playlists::caps::PlaylistCaps;
 use crate::services::playlists::held_playlists::{
     AdminNavidrome, AppHeldLibrary, HeldParts, HeldPlaylists, HeldSlot, HeldTiming,
@@ -165,9 +192,11 @@ use crate::services::prefetch::{
     AppKeepReadySources, HeardSampleParts, HeardSamples, KeepReadyService, KeepReadyStore, PrefetchParts,
     PrefetchService, PrefetchStore, PrefetchedFiles, PreviewCopies,
 };
+use crate::services::radio::song_radio_service::SWEEP_EVERY;
 use crate::services::radio::{
-    IRadioSource, LastFmRadioSource, ListenBrainzRadioSource, RadioOutcomeStore, RadioSourceSet,
-    SongRadioService, SoundsAlikeRadioSource, YouTubeMusicRadioSource,
+    IRadioSource, LastFmRadioSource, LibraryRadio, ListenBrainzRadioSource, OpenMusicGraphRadioSource,
+    OpenMusicGraphStore, OpenMusicGraphUpdater, RadioOutcomeStore, RadioSourceSet, SongRadioService,
+    SoundsAlikeRadioSource, YouTubeMusicRadioSource, build_graph_http_client,
 };
 use crate::services::sonic::{
     BackfillOn, BackfillPace, ISonicClient, NavidromeSonicLibrary, SonicAnalysisWorker, SonicClient,
@@ -188,6 +217,7 @@ use crate::services::subsonic::{
 };
 use crate::services::updates::ReleaseCheck;
 use crate::services::updates::UpdateHost;
+use crate::services::user_data::{USERDATA_DB, UserDataService};
 use crate::services::validation::{
     IStartupValidator, StartupValidationOrchestrator, SubsonicStartupValidator,
 };
@@ -198,16 +228,63 @@ use crate::workers::WorkerSupervisor;
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
 
 /// Cheap to clone; handlers and workers receive it by value.
+///
+/// The services are held as a trait object, so that `AppState` is `Send` by that object alone.
+/// Held as `Arc<AppInner>`, the compiler walks every service again for each handler, worker and
+/// trait object that holds a state, and a build of this crate needs gigabytes more memory.
 #[derive(Clone)]
 pub struct AppState {
-    pub inner: Arc<AppInner>,
+    inner: Arc<dyn Services>,
+}
+
+const _: () = assert!(
+    size_of::<AppState>() == size_of::<Arc<dyn Services>>(),
+    "AppState must hold its services as a trait object only"
+);
+
+trait Services: Send + Sync {
+    fn get(&self) -> &AppInner;
+
+    #[cfg(test)]
+    fn get_mut(&mut self) -> &mut AppInner;
+
+    #[cfg(test)]
+    fn take(self: Arc<Self>) -> Option<AppInner>;
+}
+
+impl Services for AppInner {
+    fn get(&self) -> &AppInner {
+        self
+    }
+
+    #[cfg(test)]
+    fn get_mut(&mut self) -> &mut AppInner {
+        self
+    }
+
+    #[cfg(test)]
+    fn take(self: Arc<Self>) -> Option<AppInner> {
+        Arc::into_inner(self)
+    }
 }
 
 impl Deref for AppState {
     type Target = AppInner;
 
     fn deref(&self) -> &AppInner {
-        &self.inner
+        self.inner.get()
+    }
+}
+
+/// An [`AppState`] held weakly, for work that must not keep the server's services alive.
+#[derive(Clone)]
+pub struct WeakAppState {
+    inner: Weak<dyn Services>,
+}
+
+impl WeakAppState {
+    pub fn upgrade(&self) -> Option<AppState> {
+        self.inner.upgrade().map(|inner| AppState { inner })
     }
 }
 
@@ -275,6 +352,17 @@ pub struct AppInner {
     pub subsonic_proxy: SubsonicProxyService,
     /// `NavidromeIdentityService` (a cheap handle).
     pub navidrome_identity: NavidromeIdentityService,
+    /// `MusicFolder`: the music folder Octo writes into and reads from, built once at start and
+    /// resolved live through `navidrome_identity`.
+    pub music_folder: MusicFolder,
+    /// `PlacementGate`: checks whether the music folder and family pool are on their real disks.
+    pub placement_gate: Arc<PlacementGate>,
+    /// Borrow-checked lock bundle shared across gated services.
+    pub gate_locks: Locks,
+    /// Spawns root tasks carrying fresh `Unlocked` capabilities bound to `gate_locks`.
+    pub root_spawner: RootSpawner,
+    /// Dedicated OS thread running all in-flight library action drivers.
+    pub action_drivers: Arc<ActionDrivers>,
     /// `SubsonicDiscoveryService`.
     pub subsonic_discovery: Arc<SubsonicDiscoveryService>,
     /// `CredentialCheck`.
@@ -286,10 +374,11 @@ pub struct AppInner {
     /// `LocalLibraryService`: `.mappings.json` in the configured download directory, and the
     /// scan trigger.
     pub local_library: Arc<dyn ILocalLibraryService>,
-    /// `NavidromeSongPathResolver`.
-    pub navidrome_song_path_resolver: Arc<NavidromeSongPathResolver>,
-    /// `NavidromePlaylistApi`.
-    pub navidrome_playlist_api: Arc<NavidromePlaylistApi>,
+    /// The library's songs and files: Navidrome's resolver, or Octo's own library.
+    pub navidrome_song_path_resolver: Arc<dyn LibraryApi>,
+    /// The library's playlists and marks: Navidrome's native API, or Octo's own library. The same
+    /// object as `navidrome_song_path_resolver`.
+    pub navidrome_playlist_api: Arc<dyn LibraryApi>,
     /// `LibrarySnapshot`: the whole library through Navidrome's song list, kept 5 minutes.
     pub library_snapshot: Arc<LibrarySnapshot>,
     /// `AlbumRuleReader`: how the library server groups songs into albums.
@@ -365,6 +454,10 @@ pub struct AppInner {
     /// The lists a listener opened that are not radio lists, which the next songs after a play
     /// are read from too.
     pub next_up_lists: Arc<crate::services::soulseek::next_up_lists::NextUpLists>,
+    /// The catalog albums that fill in library albums' missing songs, remembered per album.
+    pub album_fill_ins: crate::services::metadata::AlbumFillIns,
+    /// How long pages wait for the outside catalogs: shortened for a while after they missed one.
+    pub outside_wait: crate::services::metadata::OutsideWait,
     /// `LocalCoverCache`: library covers kept on disk in `<config>/cover-cache/`, each size cut
     /// from one copy.
     pub local_cover_cache: Arc<LocalCoverCache>,
@@ -373,6 +466,23 @@ pub struct AppInner {
     /// `PrefetchService`: upcoming songs fetched ahead into the prefetch folder
     /// (`Prefetch:Folder`, or `<config>/prefetch`); its loop is the "PrefetchService" worker.
     pub prefetch: Arc<PrefetchService>,
+    /// `OwnLibraryService`: Octo's own index of the music folder (`OwnLibrary:Enabled`), in
+    /// `<config>/library.db` (`Store::path` names the live file); its loop is the "OwnLibrary" worker, and the host closes its
+    /// store after the shutdown drain.
+    pub own_library: Arc<OwnLibraryService>,
+    /// `BackupService`: on-box SQLite snapshots (`<config>/backups/`), encrypted backup downloads,
+    /// and staged startup restores (`<config>/pending-restore/`); its loop is the "BackupSnapshots" worker.
+    pub backup: Arc<BackupService>,
+    /// `AccountService`: independent Octo user accounts, sealed passwords (`accounts.key`),
+    /// API keys, JWTs, and Subsonic/OpenSubsonic authentication (`accounts.db`).
+    pub accounts: Arc<AccountService>,
+    /// `UserDataService`: per-user stars, ratings, play counts, playlists, smart playlists,
+    /// play queues, bookmarks, shares, internet radio stations, per-player caps (`userdata.db`),
+    /// and ephemeral Now Playing sessions.
+    pub user_data: Arc<UserDataService>,
+    /// `ManageService`: the library manager's lists, smart playlists, edit runs and art, over
+    /// `library.db`. Octo mode only; None in Navidrome mode.
+    pub manage: Option<Arc<ManageService>>,
     /// `PreviewCopies`: whole copies of outside songs' previews, `<config>/preview-copies`.
     pub preview_copies: Arc<PreviewCopies>,
     /// `ConvertedCopies`: songs found online made in the format a client asks for,
@@ -415,6 +525,8 @@ pub struct AppInner {
     /// `LastFmService`, with its own HTTP client: the web service the radio and the search bar
     /// read, its Accept-Language captured at startup.
     pub last_fm: Arc<LastFmService>,
+    /// Album notes for Octo mode's `getAlbumInfo`, kept in `info-cache.db`.
+    pub album_notes: Arc<crate::services::album_notes::AlbumNotes>,
     /// `LastFmScrobbleService` ("lastfm-scrobble" client): the scrobble queue and the
     /// dashboard's Connect flow, saving sessions through `settings_writer`.
     pub last_fm_scrobbles: Arc<LastFmScrobbleService>,
@@ -466,6 +578,11 @@ pub struct AppInner {
     pub lidarr_hearts: Arc<dyn ILidarrHeartAcquisitionService>,
     /// `TrackAcquisitionQueue`: permanent-copy fetches, drained by the "AcquisitionWorker" worker.
     pub track_acquisition_queue: Arc<TrackAcquisitionQueue>,
+    /// `GateParkedStore`: parked requests, pending member settles, and leftover move folders,
+    /// `<config>/gate-parked.json`.
+    pub gate_parked_store: Arc<GateParkedStore>,
+    /// `AlbumWalks`: persisted Album-mode background walks, `<config>/album-walks.json`.
+    pub album_walks: Arc<AlbumWalks>,
     /// `AcquisitionActivity`: whether anything is downloading.
     pub acquisition_activity: Arc<AcquisitionActivity>,
     /// `AcquisitionTracker`: where each hearted download has got to, in memory.
@@ -509,6 +626,7 @@ pub struct AppInner {
     pub last_fm_radio_refresh_worker: Arc<LastFmRadioRefreshWorker>,
     /// `RadioSourceSet`: every radio source (`IRadioSource`), asked together.
     pub radio_sources: Arc<RadioSourceSet>,
+    pub music_graph: Arc<OpenMusicGraphUpdater>,
     /// `SongRadioService`: getSimilarSongs over the sources; each request hands it its own
     /// resolver.
     pub song_radio: Arc<SongRadioService>,
@@ -600,9 +718,14 @@ pub struct AppInner {
     /// `LibraryEditService`: the apps' Library health fixes, tags written in place, albums
     /// joined, covers added, and a removed song put back.
     pub library_edits: Arc<LibraryEditService>,
+    pub bad_copies: Arc<BadCopyRegistry>,
+    pub song_fix: Arc<SongFixService>,
     /// `LibraryHealthService`: Library health for the dashboard, the app's checks and fixes run
     /// on the server.
     pub library_health: Arc<LibraryHealthService>,
+    /// `AttentionHub`: the Needs attention list, built on demand and rebuilt when what it reads
+    /// moves.
+    pub attention: Arc<crate::services::manage::attention::hub::AttentionHub>,
     /// `ImportService`, over the import stores (`imports.json`, `imports-trickle.json`) and the
     /// trickle (`TrickleWorker`): the "ImportService" and "TrickleWorker" workers.
     pub imports: Arc<crate::services::imports::ImportService>,
@@ -650,6 +773,8 @@ pub struct AppInner {
     pub family_write_gate: Arc<FamilyWriteGate>,
     /// Members' requests for a copy.
     pub family_request_service: Arc<RequestService>,
+    /// Wakes the Wanted release worker and carries download ends and Retry asks to it.
+    pub wanted_wake: Arc<crate::services::manage::release_worker::ReleaseWake>,
     /// Request events, for pushes and the apps.
     pub family_events: Arc<FamilyEvents>,
     /// Sign-ins made from members' current hidden passwords, for work done later as a member.
@@ -788,11 +913,17 @@ fn wire_written_files(
     stores.edit_written.bind(Arc::new(LibraryWrittenSources::new(
         Arc::clone(snapshot),
         navidrome.navidrome_song_path_resolver.clone(),
+        navidrome.song_path_roots.clone(),
     )));
-    // Members' own songs are written too, so the memory settles them by their rows as well.
+    // Members' own songs are written too, so the memory settles them by their rows as well. It reads
+    // the snapshot, so the snapshot holds it weakly: neither keeps the other alive.
     snapshot.on_still_read_whole({
-        let written = Arc::clone(&stores.edit_written);
-        Arc::new(move |index| written.settle(index))
+        let written = Arc::downgrade(&stores.edit_written);
+        Arc::new(move |index| {
+            if let Some(written) = written.upgrade() {
+                written.settle(index);
+            }
+        })
     });
     album_rule.use_joins(Arc::new(JournalJoins::new(stores.tag_edit_journal.clone())));
 }
@@ -813,17 +944,9 @@ fn library_health(
     scope: &ScopeResolver,
     config_dir: Option<&Path>,
 ) -> Arc<LibraryHealthService> {
-    // The admin's marks are read with Octo's admin sign-in, each member's with their own.
-    let members = NavidromeMemberMarks::new(
-        Arc::clone(settings),
-        navidrome.http.clone(),
-        Arc::clone(&stores.family_store),
-        Arc::new(MemberCredentials::new(
-            Arc::clone(&stores.family_store),
-            Arc::clone(&stores.family_vault),
-            Arc::clone(settings),
-        )),
-    );
+    // The admin's (in Octo mode the keeper's) marks come through the library; every other
+    // listener's through the member marks.
+    let members = Arc::clone(&navidrome.member_marks);
     let keep_marks = Arc::new(KeepMarks::new(KeepMarksParts {
         api: navidrome.navidrome_playlist_api.clone(),
         resolver: navidrome.navidrome_song_path_resolver.clone(),
@@ -832,10 +955,11 @@ fn library_health(
         library: navidrome.local_library.clone(),
         executor: Arc::clone(executor),
         settings: Arc::clone(settings),
-        members: Some(Arc::new(members)),
+        members: Some(members),
         write_gate: Some(stores.library_write_gate.clone()),
     }));
     keep_marks.use_edit_written(stores.edit_written.clone());
+    keep_marks.use_family_pool(navidrome.family_pool_service.clone());
     // Every way out of the trash reaches a duplicate fix's undo through keep-marks.
     edits.use_kept_undo(keep_marks.kept_undo());
     let health = LibraryHealthService::new(
@@ -931,6 +1055,9 @@ fn library_edits(
             edit_written: Some(stores.edit_written.clone()),
         },
     ));
+    edits.use_family_pool(Arc::clone(&navidrome.family_pool_service));
+    edits.use_bad_copy_registry(Arc::clone(&stores.bad_copies));
+    edits.use_id_registry(Arc::clone(&stores.external_id_registry));
     (rescan, edits)
 }
 
@@ -973,7 +1100,7 @@ fn keep_ready_service(
     library: &Arc<dyn ILocalLibraryService>,
     prefetch: &Arc<PrefetchService>,
     held: &crate::services::playlists::held_playlists::HeldSlot,
-    playlists: &Arc<crate::services::library::NavidromePlaylistApi>,
+    playlists: &Arc<dyn LibraryApi>,
 ) -> Arc<KeepReadyService> {
     let sources = AppKeepReadySources {
         settings: settings.clone(),
@@ -1009,6 +1136,7 @@ struct Tagging {
     tag_preview: Arc<TagPreview>,
     download_verification: Arc<DownloadVerificationService>,
     download_cover_resolver: Arc<DownloadCoverResolver>,
+    candidate_deps: Arc<CandidateCheckDeps>,
 }
 
 impl Tagging {
@@ -1018,7 +1146,7 @@ impl Tagging {
         let spectrum_analyzer = Arc::new(SpectrumAnalyzer::new());
         let release_identifier = Arc::new(ReleaseIdentifier::new(
             Arc::clone(settings),
-            Arc::new(TagWriterExtras),
+            Arc::new(LockedFacts),
             Some(Arc::clone(&clients.music_brainz) as Arc<dyn ReleaseLookup>),
             Some(Arc::clone(&clients.deezer_metadata) as Arc<dyn CatalogLookup>),
         ));
@@ -1032,7 +1160,7 @@ impl Tagging {
         let tag_preview = Arc::new(TagPreview::new(
             Arc::clone(settings),
             Arc::clone(&release_identifier),
-            Arc::new(TagWriterExtras),
+            Arc::new(LockedFacts),
             Some(Arc::clone(&download_verification) as Arc<dyn FingerprintVerifier>),
             Some(Arc::new(MeterPreview(Arc::clone(&loudness_meter)))),
             Arc::new(CatalogBlanks),
@@ -1044,6 +1172,10 @@ impl Tagging {
             Arc::clone(settings),
             Some(Arc::clone(&clients.itunes_cover_art)),
         ));
+        let candidate_deps = Arc::new(CandidateCheckDeps {
+            fingerprinter: Arc::clone(&audio_fingerprinter),
+            ..CandidateCheckDeps::new()
+        });
         Tagging {
             loudness_meter,
             audio_fingerprinter,
@@ -1052,6 +1184,7 @@ impl Tagging {
             tag_preview,
             download_verification,
             download_cover_resolver,
+            candidate_deps,
         }
     }
 }
@@ -1062,6 +1195,7 @@ struct DownloadDeps<'a> {
     tagging: &'a Tagging,
     lyrics: &'a Arc<LyricsSidecarWriter>,
     soulseek_client: &'a SoulseekClient,
+    gate_parts: &'a GateParts,
     /// Whether hearts and plays are judged by the heart gate.
     heart_gate: bool,
 }
@@ -1116,8 +1250,13 @@ impl Acquisition {
         let family_on = Arc::clone(settings);
         let track_acquisition_queue = Arc::new(
             TrackAcquisitionQueue::new()
-                .with_fair_turns(Arc::new(move || family_on.current().family.enabled)),
+                .with_fair_turns(Arc::new(move || family_on.current().family.enabled))
+                .with_settings(Arc::clone(settings))
+                .with_gate_parts(downloads.gate_parts.clone())
+                .with_parked_store(Arc::clone(&stores.gate_parked))
+                .with_picks(Arc::clone(&stores.download_picks)),
         );
+        track_acquisition_queue.prepare_startup_parked();
         let acquisition_activity = Arc::new(AcquisitionActivity::new(track_acquisition_queue.clone()));
         let acquisition_tracker = Arc::new(AcquisitionTracker::new(
             Some(TrackerServices {
@@ -1179,11 +1318,11 @@ impl Acquisition {
         let lidarr_client = Arc::new(LidarrClient::new(settings.clone()));
         let lidarr_album_claims = Arc::new(LidarrAlbumClaims::new());
         let lidarr_import_handoff = Arc::new(LidarrImportHandoff::new());
-        let lidarr_fetcher = Arc::new(LidarrTrackFetcher::new(
+        let lidarr_fetcher = Arc::new(LidarrTrackFetcher::with_music_folder(
             lidarr_client.clone(),
             settings.clone(),
-            navidrome.navidrome_identity.clone(),
             lidarr_album_claims.clone(),
+            navidrome.music_folder.clone(),
         ));
         let lidarr_track_fetcher: Arc<dyn ILidarrTrackFetcher> = lidarr_fetcher.clone();
 
@@ -1233,6 +1372,9 @@ impl Acquisition {
                         album_gates: Some(album_gates.clone()),
                         id_registry: Some(stores.external_id_registry.clone()),
                         lengths: clients.lengths.clone(),
+                        music_folder: Some(navidrome.music_folder.clone()),
+                        gate_parts: Some(downloads.gate_parts.clone()),
+                        album_walks: Some(Arc::clone(&stores.album_walks)),
                     },
                     SoulseekDownloadParts {
                         slskd: downloads.soulseek_client.clone(),
@@ -1249,6 +1391,9 @@ impl Acquisition {
                 );
                 // A play's own pick registers as a flight a settle joins.
                 backend.use_pick_flights(stores.stream_size_warmer.flights());
+                backend.use_bad_copy_registry(Arc::clone(&stores.bad_copies));
+                backend.use_fix_specs(Arc::clone(&stores.fix_specs));
+                backend.use_candidate_deps(Arc::clone(&downloads.tagging.candidate_deps));
                 (
                     download_base.clone() as Arc<dyn IDownloadService>,
                     Some(backend),
@@ -1271,12 +1416,12 @@ impl Acquisition {
             .download_verification
             .use_resolver(stores.you_tube_resolver.clone());
 
-        let lidarr_heart_service = LidarrHeartAcquisitionService::new(
+        let lidarr_heart_service = LidarrHeartAcquisitionService::with_music_folder(
             lidarr_client.clone(),
             music_metadata.clone(),
             clients.deezer_metadata.clone(),
             settings.clone(),
-            navidrome.navidrome_identity.clone(),
+            navidrome.music_folder.clone(),
             integrations.notifications.clone(),
             LidarrHeartExtras {
                 tracker: Some(acquisition_tracker.clone()),
@@ -1305,10 +1450,11 @@ impl Acquisition {
                 gates: downloads
                     .heart_gate
                     .then(|| downloads.tagging.download_verification.clone() as Arc<dyn HeartGates>),
+                gate_parts: Some(downloads.gate_parts.clone()),
             },
         );
         // A replacement's fetch is picked and followed as a heart's search is.
-        lidarr_fetcher.use_replacements(Arc::new(lidarr_heart_service.clone()));
+        lidarr_fetcher.use_replacements(lidarr_heart_service.replacements());
         // A pick a restart cut short before its search is put back, and every search a restart
         // cut short is followed on.
         lidarr_heart_service.resume_after_restart();
@@ -1431,14 +1577,16 @@ impl Acquisition {
                     );
                 })
             }));
-            let kept = kept_rechecks.clone();
+            let kept = Arc::downgrade(&kept_rechecks);
             stores
                 .external_id_registry
                 .on_heard(Arc::new(move |id: &str, _: &str, _: &HeardRecord| {
-                    let (kept, id) = (kept.clone(), id.to_string());
-                    tokio::spawn(async move {
-                        kept.song_event(SoulseekMetadataService::PROVIDER_NAME, &id).await
-                    });
+                    if let Some(kept) = kept.upgrade() {
+                        let id = id.to_string();
+                        tokio::spawn(async move {
+                            kept.song_event(SoulseekMetadataService::PROVIDER_NAME, &id).await
+                        });
+                    }
                 }));
         }
         let heart_acquisition_coordinator = HeartAcquisitionCoordinator::new(
@@ -1570,6 +1718,7 @@ impl Acquisition {
             lidarr_indexers.on_still_fetched(heart_acquisition_coordinator.still_fetched_hook());
             // A turn withdrawn after the chain that failed has gone asks the same of the tracker.
             acquisition_tracker.use_fetches(heart_acquisition_coordinator.still_fetched_hook());
+            acquisition_tracker.use_settings(settings.clone());
             // A held song streamed again brings a new heard source to the holds that wait on one.
             let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
             stores.external_id_registry.on_heard(Arc::new(
@@ -1641,6 +1790,44 @@ impl Acquisition {
         // The album hearts a restart interrupted start again (the owners' with the resumer, the
         // members' once Family's places are ready), and their albums are known to the registry.
         heart_acquisition_coordinator.use_album_hearts(stores.album_hearts.clone());
+        // Check family request approval before re-entering parked request settles after restart.
+        {
+            let family_requests = Arc::clone(&stores.family_requests);
+            heart_acquisition_coordinator.use_request_approval_check(Arc::new(move |id: &str| {
+                family_requests
+                    .get(id)
+                    .is_some_and(|r| r.state == octo_core::family::request::RequestState::Approved)
+            }));
+        }
+        // Connect Album-mode background walks to heart take-back and late-load journal recovery.
+        if let Some(base) = &base_download {
+            struct CoordinatorWalkTakeBackHook(std::sync::Weak<HeartAcquisitionCoordinator>);
+            impl crate::services::common::WalkTakeBackHook for CoordinatorWalkTakeBackHook {
+                fn register_walk(
+                    &self,
+                    provider: &str,
+                    trigger_song: &str,
+                    person: &str,
+                    stop: CancellationToken,
+                ) -> Box<dyn Send + Sync> {
+                    Box::new(self.0.upgrade().map(|coordinator| {
+                        coordinator.register_walk_run(provider, trigger_song, person, stop)
+                    }))
+                }
+            }
+            base.set_walk_take_back(Arc::new(CoordinatorWalkTakeBackHook(Arc::downgrade(
+                &heart_acquisition_coordinator,
+            ))));
+            base.set_held_settle_queue(Arc::clone(&track_acquisition_queue));
+            let weak_base = Arc::downgrade(base);
+            stores.album_walks.set_late_load_handler(Arc::new(move |records| {
+                if let Some(base) = weak_base.upgrade() {
+                    for rec in records {
+                        base.spawn_resumed_album_walk(rec);
+                    }
+                }
+            }));
+        }
         let song_finder = Arc::new(SongFinder::new(SongFinderServices {
             settings: Some(settings.clone()),
             upgrade_queue: Some(upgrade_queue.clone()),
@@ -1707,19 +1894,21 @@ impl Acquisition {
         verification: &Arc<DownloadVerificationService>,
     ) {
         let rounds = Arc::clone(verification);
-        let worker = Arc::new(
-            AcquisitionWorker::new(
-                self.track_acquisition_queue.clone(),
-                self.download_service.clone(),
-                stores.external_id_registry.clone(),
-                notifications.clone(),
-                Some(stores.download_concurrency.clone()),
-                settings.clone(),
-            )
-            .with_family(self.family_pool_service.clone() as Arc<dyn FamilyPlacement>)
-            .with_tracker(self.acquisition_tracker.clone())
-            .with_end_rounds(Arc::new(move |key: &str| rounds.pause_acquisition(key))),
-        );
+        let mut worker = AcquisitionWorker::new(
+            self.track_acquisition_queue.clone(),
+            self.download_service.clone(),
+            stores.external_id_registry.clone(),
+            notifications.clone(),
+            Some(stores.download_concurrency.clone()),
+            settings.clone(),
+        )
+        .with_family(self.family_pool_service.clone() as Arc<dyn FamilyPlacement>)
+        .with_tracker(self.acquisition_tracker.clone())
+        .with_end_rounds(Arc::new(move |key: &str| rounds.pause_acquisition(key)));
+        if let Some(base) = &self.base_download {
+            worker = worker.with_base_download(Arc::clone(base));
+        }
+        let worker = Arc::new(worker);
         workers.register("AcquisitionWorker", move |stopping| worker.clone().run(stopping));
         let resumer = Arc::new(
             SoulseekHoldResumer::new(
@@ -1803,12 +1992,31 @@ struct NavidromeServices {
     http: reqwest::Client,
     subsonic_proxy: SubsonicProxyService,
     navidrome_identity: NavidromeIdentityService,
+    music_folder: MusicFolder,
+    local_library_impl: Arc<LocalLibraryService>,
     local_library: Arc<dyn ILocalLibraryService>,
-    navidrome_song_path_resolver: Arc<NavidromeSongPathResolver>,
-    navidrome_playlist_api: Arc<NavidromePlaylistApi>,
+    navidrome_song_path_resolver: Arc<dyn LibraryApi>,
+    navidrome_playlist_api: Arc<dyn LibraryApi>,
+    /// The music folder's allowed roots, the Family members folder among them, in both modes: the
+    /// Navidrome library's path resolver, and what a member's own library trashes against.
+    song_path_roots: Arc<NavidromeSongPathResolver>,
+    /// The library the two fields above answer from; filled with Octo's own library after it is
+    /// built (Octo mode).
+    library_slot: Arc<LibraryApiSlot>,
+    /// Navidrome's native API, for the own library's Navidrome follower. None in Octo mode.
+    navidrome_api: Option<Arc<NavidromePlaylistApi>>,
+    member_stars: Arc<dyn MemberStars>,
+    member_marks: Arc<dyn MemberMarks>,
+    other_listeners: Arc<dyn OtherListeners>,
     startup_validation: Arc<StartupValidationOrchestrator>,
     navidrome_admin: Arc<NavidromeAdmin>,
     library_index: Arc<LibraryIndex>,
+    /// Told whenever Octo starts a Navidrome scan, for the own library's scan follow.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the own-library scan follower reads Navidrome over HTTP"
+    )]
+    own_library_scan: Arc<tokio::sync::Notify>,
     library_scope: ScopeResolver,
     family_pool_service: Arc<FamilyPool>,
     personal_library: Arc<PersonalLibrary>,
@@ -1821,17 +2029,29 @@ impl NavidromeServices {
     fn build(
         settings: &Arc<SettingsStore>,
         stores: &Stores,
+        music_folder: MusicFolder,
         create_download_directory: bool,
         more_validators: Vec<Arc<dyn IStartupValidator>>,
+        accounts: &Arc<AccountService>,
+        user_data: &Arc<UserDataService>,
     ) -> Self {
         let http = http_client_factory::default_client();
         let navidrome_identity = NavidromeIdentityService::new(Arc::clone(settings), http.clone());
-        let library_index = Arc::new(LibraryIndex::new(
-            navidrome_identity.clone(),
-            http.clone(),
-            Arc::clone(settings),
-            Arc::new(tokio::sync::Notify::new()),
-        ));
+        music_folder.attach_identity(navidrome_identity.clone());
+        #[allow(
+            clippy::disallowed_types,
+            reason = "a scan notice; the index reads Navidrome over HTTP"
+        )]
+        let index_scan_notify = Arc::new(tokio::sync::Notify::new());
+        let library_index = Arc::new(
+            LibraryIndex::new(
+                navidrome_identity.clone(),
+                http.clone(),
+                Arc::clone(settings),
+                index_scan_notify,
+            )
+            .with_music_folder(music_folder.clone()),
+        );
         let family_store = Arc::clone(&stores.family_store);
         library_index.keep_reading_while(move || family_store.has_personal_libraries());
         let library_scope = ScopeResolver::new(
@@ -1839,28 +2059,106 @@ impl NavidromeServices {
             Arc::clone(&stores.family_store),
             Arc::clone(&library_index),
         );
-        let library = LocalLibraryService::new(
+        #[allow(
+            clippy::disallowed_types,
+            reason = "a scan notice; the own-library scan follower reads Navidrome over HTTP"
+        )]
+        let own_library_scan = Arc::new(tokio::sync::Notify::new());
+        let library = LocalLibraryService::with_music_folder(
             Arc::clone(settings),
             http.clone(),
             Arc::clone(&stores.external_id_registry),
             navidrome_identity.clone(),
+            music_folder.clone(),
         )
-        .with_scan_notice(library_index.scan_notice());
+        .with_scan_notice(library_index.scan_notice())
+        .with_scan_notice(Arc::clone(&own_library_scan));
         if create_download_directory {
             library.create_download_directory();
         }
-        let local_library: Arc<dyn ILocalLibraryService> = Arc::new(library);
-        let mut validators: Vec<Arc<dyn IStartupValidator>> = vec![Arc::new(SubsonicStartupValidator::new(
-            // Deliberately the URL Octo started with, not the live one.
-            settings.current().subsonic.url.clone(),
-            http.clone(),
-        ))];
+        let local_library_impl = Arc::new(library);
+        let local_library: Arc<dyn ILocalLibraryService> = local_library_impl.clone();
+        let mut validators: Vec<Arc<dyn IStartupValidator>> = Vec::new();
+        if !settings.startup_mode().is_octo() {
+            validators.push(Arc::new(SubsonicStartupValidator::new(
+                // Deliberately the URL Octo started with, not the live one.
+                settings.current().subsonic.url.clone(),
+                http.clone(),
+            )));
+        }
         validators.extend(more_validators);
+        let octo = settings.startup_mode().is_octo();
+        let library_slot = LibraryApiSlot::new(if octo {
+            LibraryKind::Octo
+        } else {
+            LibraryKind::Navidrome
+        });
+        let navidrome_api = (!octo).then(|| {
+            Arc::new(NavidromePlaylistApi::new(
+                http.clone(),
+                navidrome_identity.clone(),
+                Arc::clone(settings),
+            ))
+        });
+        let song_path_roots = Arc::new(
+            NavidromeSongPathResolver::new(
+                navidrome_identity.clone(),
+                Arc::clone(&local_library),
+                http.clone(),
+                Arc::clone(settings),
+            )
+            .with_music_folder(music_folder.clone()),
+        );
+        song_path_roots.set_scope(Arc::new(library_scope.clone()));
+        if let Some(api) = &navidrome_api {
+            library_slot.fill(NavidromeLibraryApi::both(
+                Arc::clone(api),
+                Arc::clone(&song_path_roots),
+            ));
+        }
+        let library: Arc<dyn LibraryApi> = library_slot.clone();
+        let member_credentials = Arc::new(MemberCredentials::new(
+            Arc::clone(&stores.family_store),
+            Arc::clone(&stores.family_vault),
+            Arc::clone(settings),
+        ));
+        let member_stars: Arc<dyn MemberStars> = if octo {
+            Arc::new(OwnMemberStars::new(Arc::clone(user_data)))
+        } else {
+            Arc::new(NavidromeMemberStars::new(
+                Arc::clone(settings),
+                http.clone(),
+                Arc::clone(&member_credentials),
+            ))
+        };
+        let member_marks: Arc<dyn MemberMarks> = if octo {
+            Arc::new(OwnMemberMarks::new(
+                Arc::clone(settings),
+                Arc::clone(accounts),
+                Arc::clone(user_data),
+            ))
+        } else {
+            Arc::new(NavidromeMemberMarks::new(
+                Arc::clone(settings),
+                http.clone(),
+                Arc::clone(&stores.family_store),
+                Arc::clone(&member_credentials),
+            ))
+        };
+        let other_listeners: Arc<dyn OtherListeners> = if octo {
+            Arc::new(OwnOtherListeners::new(Arc::clone(accounts), Arc::clone(settings)))
+        } else {
+            Arc::new(NavidromeOtherListeners::new(
+                Arc::new(NavidromeAdmin::new(
+                    navidrome_identity.clone(),
+                    http.clone(),
+                    Arc::clone(settings),
+                )),
+                Arc::clone(&stores.family_store),
+            ))
+        };
         // The family pool and members' own libraries. Nothing of it acts while Family is off.
-        let configured_download_path = settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        let shared_identity = navidrome_identity.clone();
+        let shared_music_folder = music_folder.clone();
         let family_pool_service = FamilyPool::new(PoolParts {
             settings: Arc::clone(settings),
             store: Arc::clone(&stores.family_pool),
@@ -1868,16 +2166,8 @@ impl NavidromeServices {
             index: Arc::clone(&library_index),
             library: Arc::clone(&local_library),
             playlists: Arc::clone(&stores.family_playlists),
-            stars: Arc::new(NavidromeMemberStars::new(
-                Arc::clone(settings),
-                http.clone(),
-                Arc::new(MemberCredentials::new(
-                    Arc::clone(&stores.family_store),
-                    Arc::clone(&stores.family_vault),
-                    Arc::clone(settings),
-                )),
-            )),
-            shared_root: Box::new(move || shared_identity.effective_download_path(&configured_download_path)),
+            stars: Arc::clone(&member_stars),
+            shared_root: Box::new(move || shared_music_folder.current_string()),
         });
         // Promotions, shared copies and relayouts take the music folder gate's share, so none of
         // them names a file while a library job moves folders.
@@ -1898,17 +2188,14 @@ impl NavidromeServices {
             personal_library,
             family_write_gate,
             subsonic_proxy: SubsonicProxyService::new(Arc::clone(settings)),
-            navidrome_song_path_resolver: Arc::new(NavidromeSongPathResolver::new(
-                navidrome_identity.clone(),
-                Arc::clone(&local_library),
-                http.clone(),
-                Arc::clone(settings),
-            )),
-            navidrome_playlist_api: Arc::new(NavidromePlaylistApi::new(
-                http.clone(),
-                navidrome_identity.clone(),
-                Arc::clone(settings),
-            )),
+            navidrome_song_path_resolver: Arc::clone(&library),
+            navidrome_playlist_api: library,
+            song_path_roots,
+            library_slot,
+            navidrome_api,
+            member_stars,
+            member_marks,
+            other_listeners,
             startup_validation: Arc::new(StartupValidationOrchestrator::new(validators)),
             navidrome_admin: Arc::new(NavidromeAdmin::new(
                 navidrome_identity.clone(),
@@ -1916,12 +2203,158 @@ impl NavidromeServices {
                 Arc::clone(settings),
             )),
             library_index,
+            own_library_scan,
             library_scope,
             navidrome_identity,
+            music_folder,
+            local_library_impl,
             local_library,
             http,
         }
     }
+}
+
+/// The own library's parts from the services built before it.
+fn own_library_parts(
+    settings: &Arc<SettingsStore>,
+    config_dir: &Path,
+    navidrome: &NavidromeServices,
+    stores: &Stores,
+    gate: GateParts,
+    seams: Seams,
+) -> ServiceParts {
+    let registry = Arc::clone(&stores.external_id_registry);
+    ServiceParts {
+        settings: Arc::clone(settings),
+        config_dir: config_dir.to_path_buf(),
+        navidrome: navidrome.navidrome_api.as_ref().map(|api| NavidromeParts {
+            identity: navidrome.navidrome_identity.clone(),
+            admin: Arc::clone(&navidrome.navidrome_admin),
+            api: Arc::clone(api),
+        }),
+        reserved: Arc::new(move |id: &str| registry.peek(id).is_some()),
+        kick: Arc::clone(&navidrome.own_library_scan),
+        music_folder: navidrome.music_folder.clone(),
+        gate,
+        seams,
+    }
+}
+
+/// Starts an approved fix request in `song_fix`. The fix service owns the request service this is
+/// given to, so it is held weakly: neither keeps the other alive.
+fn fix_runner(song_fix: &Arc<SongFixService>) -> FixRequestRunner {
+    let song_fix = Arc::downgrade(song_fix);
+    Arc::new(move |song_id, spec, owner| {
+        let song_fix = song_fix.clone();
+        Box::pin(async move {
+            let could_not = || "Could not start fixing this song.".to_string();
+            let service = song_fix.upgrade().ok_or_else(could_not)?;
+            match service.start_approved_fix_request(&song_id, &spec, &owner).await {
+                Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => {
+                    Err(snapshot.detail.unwrap_or_else(could_not))
+                }
+                Ok(_) => Ok(()),
+                Err(err) => Err(err.message),
+            }
+        })
+    })
+}
+
+/// Has library radio index a listener's library again once Octo's own library changes. The radio
+/// holds the library weakly, so neither keeps the other alive.
+fn follow_own_library(song_radio: &SongRadioService, own_library: &Arc<OwnLibraryService>) {
+    if let Some(library_radio) = song_radio.library_radio() {
+        let own_library = Arc::downgrade(own_library);
+        library_radio.follow_library(Arc::new(move || {
+            own_library.upgrade().map_or(0, |library| library.total_commits())
+        }));
+    }
+}
+
+/// Fills the library slot with Octo's own library when nothing filled it at build (Octo mode).
+fn fill_own_library_api(
+    navidrome: &NavidromeServices,
+    own_library: &Arc<OwnLibraryService>,
+    accounts: &Arc<AccountService>,
+    user_data: &Arc<UserDataService>,
+    settings: &Arc<SettingsStore>,
+) {
+    if navidrome.library_slot.is_filled() {
+        return;
+    }
+    let source = Arc::clone(own_library);
+    navidrome
+        .library_slot
+        .fill(Arc::new(OwnLibraryApi::new(OwnLibraryParts {
+            library: Arc::new(move || {
+                let source = Arc::clone(&source);
+                Box::pin(async move { source.request_store().await })
+            }),
+            user_data: Arc::clone(user_data),
+            accounts: Arc::clone(accounts),
+            settings: Arc::clone(settings),
+            music_folder: navidrome.music_folder.clone(),
+        })));
+}
+
+/// Octo's library manager, in Octo mode only. It reads the own library's store as the library
+/// slot does (or `library` when a test sets one), keeps its run backups under the data folder,
+/// and reads files under the system root the own library reads under.
+#[allow(clippy::too_many_arguments)]
+fn manage_service(
+    settings: &Arc<SettingsStore>,
+    own_library: &Arc<OwnLibraryService>,
+    accounts: &Arc<AccountService>,
+    user_data: &Arc<UserDataService>,
+    family: &Arc<FamilyPool>,
+    config_dir: &Path,
+    library: Option<LibraryStore>,
+    clock: Option<Arc<dyn ManageClock>>,
+) -> Option<Arc<ManageService>> {
+    if !settings.startup_mode().is_octo() {
+        return None;
+    }
+    let library = library.unwrap_or_else(|| {
+        let source = Arc::clone(own_library);
+        Arc::new(move || source.live_store())
+    });
+    Some(ManageService::new(ManageParts {
+        library,
+        own_library: Arc::clone(own_library),
+        user_data: Arc::clone(user_data),
+        accounts: Arc::clone(accounts),
+        settings: Arc::clone(settings),
+        family: Some(Arc::clone(family)),
+        data_dir: config_dir.to_path_buf(),
+        sys_root: PathBuf::from("/"),
+        clock: clock.unwrap_or_else(|| Arc::new(ManageSystemClock)),
+    }))
+}
+
+/// The write funnel's journal and, in Octo mode, the same journal for the run engine: Manage's
+/// edit journal over the file journal (armed runs keep their intents in `edit_file`), else the
+/// file journal alone. The edit journal reads `library` when a test sets one, else the own
+/// library's store, held weakly: the journal lives in the own library's write hooks, so a strong
+/// hold would keep both alive for good.
+fn edit_journal(
+    config_dir: &Path,
+    own_library: &Arc<OwnLibraryService>,
+    octo: bool,
+    library: Option<LibraryStore>,
+    runtime: tokio::runtime::Handle,
+) -> (Arc<dyn TagJournal>, Option<Arc<EditJournal>>) {
+    let files = FileTagJournal::open(config_dir).expect("the tag write journal folder");
+    if !octo {
+        return (Arc::new(files), None);
+    }
+    let library = library.unwrap_or_else(|| {
+        let source = Arc::downgrade(own_library);
+        Arc::new(move || source.upgrade().and_then(|own| own.live_store()))
+    });
+    let journal = Arc::new(
+        EditJournal::open(config_dir, files, library, runtime).expect("the edit run journal folder"),
+    );
+    (Arc::clone(&journal) as Arc<dyn TagJournal>, Some(journal))
 }
 
 /// The dashboard sign-in's services: the throttle, the recovery code beside the settings, and
@@ -1964,6 +2397,10 @@ struct Stores {
     download_concurrency: Arc<DownloadConcurrency>,
     download_picks: Arc<DownloadPicks>,
     soulseek_holds: Arc<SoulseekHoldStore>,
+    /// Parked downloads, pending member settles, and leftover folders, `gate-parked.json`.
+    gate_parked: Arc<GateParkedStore>,
+    /// Album-mode background walks, `album-walks.json`.
+    album_walks: Arc<AlbumWalks>,
     /// Each person's album hearts whose chain has not run every source, `album-hearts.json`.
     album_hearts: Arc<crate::services::common::album_heart_store::AlbumHeartStore>,
     /// Mornye's check episodes and the songs it refused while paused, `mornye-check.json`.
@@ -1984,6 +2421,8 @@ struct Stores {
     directory_browser: Arc<DirectoryBrowser>,
     browse_sessions: Arc<BrowseSessionStore>,
     rejected_peers: Arc<RejectedPeerRegistry>,
+    bad_copies: Arc<BadCopyRegistry>,
+    fix_specs: Arc<FixSpecStore>,
     release_check: Arc<ReleaseCheck>,
     subsonic_response_builder: Arc<SubsonicResponseBuilder>,
     library_action_journal: Arc<LibraryActionJournal>,
@@ -2118,6 +2557,8 @@ impl Stores {
             download_concurrency: Arc::new(DownloadConcurrency::new(settings.clone())),
             download_picks: Arc::new(DownloadPicks::default()),
             soulseek_holds,
+            gate_parked: Arc::new(GateParkedStore::new(Some(config_dir.join("gate-parked.json")))),
+            album_walks: Arc::new(AlbumWalks::new(Some(config_dir.join("album-walks.json")))),
             album_hearts: Arc::new(crate::services::common::album_heart_store::AlbumHeartStore::new(
                 Some(config_dir.join("album-hearts.json")),
             )),
@@ -2145,13 +2586,16 @@ impl Stores {
                 config_dir.join("browse-sessions.json"),
             ))),
             rejected_peers,
+            bad_copies: Arc::new(BadCopyRegistry::new(Some(config_dir.join(BAD_COPIES_FILENAME)))),
+            fix_specs: Arc::new(FixSpecStore::new()),
             release_check: Arc::new(ReleaseCheck::new(
                 config_dir.join("update").join("release.json"),
                 settings.clone(),
             )),
-            library_action_journal: Arc::new(LibraryActionJournal::with_path(Some(
-                config_dir.join("library-actions.json"),
-            ))),
+            library_action_journal: Arc::new(LibraryActionJournal::with_path_and_settings(
+                Some(config_dir.join("library-actions.json")),
+                &settings.current().gate,
+            )),
             tag_edit_journal: Arc::new(TagEditJournal::new(Some(config_dir.join("tag-edits.json")))),
             edit_written: EditWritten::load(Some(config_dir.join("edit-written-v2.json"))),
             library_write_gate: LibraryWriteGate::new(),
@@ -2209,10 +2653,6 @@ impl Stores {
         });
         let release_check = self.release_check.clone();
         workers.register("ReleaseCheck", move |token| release_check.clone().run(token));
-        let journal = self.library_action_journal.clone();
-        workers.register("LibraryActionJournal", move |token| {
-            journal.clone().run_flusher(token)
-        });
         let written = self.edit_written.clone();
         workers.register("EditWrittenStore", move |token| {
             written.clone().run_flusher(token)
@@ -2548,20 +2988,25 @@ fn build_tidy(
     lyrics_remap: LyricsPathRemap,
     quarantine: &Arc<LibraryActionQuarantine>,
 ) -> Arc<TidyWorker> {
-    let (identity, http, list_settings) = (
+    let (identity, http, list_settings, music_folder, local_library) = (
         navidrome.navidrome_identity.clone(),
         navidrome.http.clone(),
         settings.clone(),
+        navidrome.music_folder.clone(),
+        navidrome.local_library.clone(),
     );
     let list_songs: ListSongs = Arc::new(move || {
-        let (identity, http, settings) = (identity.clone(), http.clone(), list_settings.clone());
+        let (identity, http, settings, music_folder, local_library) = (
+            identity.clone(),
+            http.clone(),
+            list_settings.clone(),
+            music_folder.clone(),
+            local_library.clone(),
+        );
         Box::pin(async move {
-            let base = settings.current().subsonic.url.clone();
-            let configured = settings
-                .raw("Library:DownloadPath")
-                .unwrap_or_else(|| "./downloads".to_string());
-            let root = identity.effective_download_path(&configured);
-            navidrome_song_list::list(Some(&identity), Some(&http), base.as_deref(), &root).await
+            let root = music_folder.current_string();
+            let own = local_library.own_store();
+            navidrome_song_list::list_for(&settings, own, Some(&identity), Some(&http), &root).await
         })
     });
     Arc::new(
@@ -2598,7 +3043,8 @@ fn build_tidy(
                 lyrics_remap: Some(lyrics_remap),
             },
         )
-        .with_write_gate(stores.library_write_gate.clone()),
+        .with_write_gate(stores.library_write_gate.clone())
+        .with_music_folder(navidrome.music_folder.clone()),
     )
 }
 
@@ -2641,7 +3087,8 @@ impl GenreAndCoverJobs {
                 settings.clone(),
                 Some(navidrome.local_library.clone()),
             )
-            .with_write_gate(write_gate.clone()),
+            .with_write_gate(write_gate.clone())
+            .with_music_folder(navidrome.music_folder.clone()),
         );
 
         // The cover upgrade: same shape as the genre backfill. Its journal keeps every replaced
@@ -2658,18 +3105,21 @@ impl GenreAndCoverJobs {
             clients.deezer_metadata.clone(),
             navidrome.http.clone(),
         ));
-        let cover_upgrade_worker = Arc::new(CoverUpgradeWorker::new(
-            cover_upgrade_store.clone(),
-            cover_upgrade_journal.clone(),
-            album_cover_finder.clone(),
-            settings.clone(),
-            CoverUpgradeServices {
-                library: Some(navidrome.local_library.clone()),
-                identity: Some(Arc::new(navidrome.navidrome_identity.clone())),
-                http: Some(navidrome.http.clone()),
-                write_gate: Some(write_gate.clone()),
-            },
-        ));
+        let cover_upgrade_worker = Arc::new(
+            CoverUpgradeWorker::new(
+                cover_upgrade_store.clone(),
+                cover_upgrade_journal.clone(),
+                album_cover_finder.clone(),
+                settings.clone(),
+                CoverUpgradeServices {
+                    library: Some(navidrome.local_library.clone()),
+                    identity: Some(Arc::new(navidrome.navidrome_identity.clone())),
+                    http: Some(navidrome.http.clone()),
+                    write_gate: Some(write_gate.clone()),
+                },
+            )
+            .with_music_folder(navidrome.music_folder.clone()),
+        );
         // Marking the library explicit or clean: a preview, then the writes it found, journaled
         // in tag-edits.json like the apps' edits so a run (or one song) can be undone.
         let explicit_backfill_store = Arc::new(ExplicitBackfillStore::new(
@@ -2688,7 +3138,8 @@ impl GenreAndCoverJobs {
                 },
             )
             .with_write_gate(write_gate.clone())
-            .with_library_scope(navidrome.library_scope.clone()),
+            .with_library_scope(navidrome.library_scope.clone())
+            .with_music_folder(navidrome.music_folder.clone()),
         );
         genre_backfill_worker.use_edit_written(Arc::clone(edit_written));
         cover_upgrade_worker.use_edit_written(Arc::clone(edit_written));
@@ -2766,7 +3217,7 @@ impl Imports {
     ) -> Imports {
         use crate::services::imports::{
             ImportMatcher, ImportParts, ImportPlaylists, ImportService, ImportStore, NavidromePlaylists,
-            SpotifyLinkReader, TrickleQueue, TrickleServices, TrickleWorker,
+            SpotifyLinkReader, TrickleQueue, TrickleServices, TrickleWorker, YouTubeLinkReader,
         };
         let file = |name: &str| config_dir.map(|dir| dir.join(name));
         let queue = Arc::new(TrickleQueue::new(file("imports-trickle.json")));
@@ -2807,6 +3258,7 @@ impl Imports {
             }))
             .with_held(Arc::clone(&held_slot)),
             links: Arc::new(SpotifyLinkReader::new(SpotifyLinkReader::client())),
+            youtube_links: YouTubeLinkReader::from_settings(settings).map(Arc::new),
             settings: settings.clone(),
             tracker: Some(acquisition.acquisition_tracker.clone()),
         });
@@ -2931,6 +3383,7 @@ impl SoulseekServices {
         stores: &Stores,
         clients: &MetadataClients,
         last_fm: &Arc<LastFmService>,
+        music_folder: &MusicFolder,
     ) -> Self {
         // The client deliberately keeps the address and login Octo started with.
         let client = SoulseekClient::new(&settings.current().soulseek);
@@ -2954,7 +3407,11 @@ impl SoulseekServices {
                 Arc::clone(&clients.cover_art_aggregator),
                 Some(Arc::clone(last_fm) as Arc<dyn LastFmTrackLengths>),
             )),
-            validator: Arc::new(SoulseekStartupValidator::new(settings, client.clone())),
+            validator: Arc::new(SoulseekStartupValidator::new(
+                settings,
+                client.clone(),
+                music_folder.clone(),
+            )),
             client,
         }
     }
@@ -2972,6 +3429,7 @@ struct Radio {
     refresh_worker: Arc<LastFmRadioRefreshWorker>,
     generated_playlists: Arc<GeneratedPlaylistService>,
     sources: Arc<RadioSourceSet>,
+    music_graph: Arc<OpenMusicGraphUpdater>,
     song_radio: Arc<SongRadioService>,
     outcomes: Arc<RadioOutcomeStore>,
     sonic_store: Arc<SonicStore>,
@@ -3042,6 +3500,39 @@ impl Radio {
                 .with_pacing(std::time::Duration::ZERO, ListenBrainzRadioClient::MAX_QUEUE_WAIT),
             None => ListenBrainzRadioClient::new(settings.clone()),
         });
+        let (bundled_graph, bundled_graph_source, built_in_graph_fallback, graph_named_by_env) = {
+            use crate::services::radio::open_music_graph_store::{
+                BUNDLED_GRAPH_FILE_ENV, GraphSource, built_in_graph_beside_binary, bundled_graph_file,
+            };
+            match overrides.music_graph_bundled.clone() {
+                Some(bundled) => (bundled, GraphSource::BuiltIn, None, false),
+                None if std::env::var(BUNDLED_GRAPH_FILE_ENV).is_ok_and(|value| !value.trim().is_empty()) => {
+                    (
+                        bundled_graph_file(),
+                        GraphSource::Named,
+                        built_in_graph_beside_binary(),
+                        true,
+                    )
+                }
+                None => (bundled_graph_file(), GraphSource::BuiltIn, None, false),
+            }
+        };
+        let music_graph_store = Arc::new(OpenMusicGraphStore::with_bundled_as(
+            config_dir,
+            bundled_graph,
+            bundled_graph_source,
+            built_in_graph_fallback,
+        ));
+        if !music_graph_store.is_mounted() && !graph_named_by_env {
+            tracing::warn!(
+                "No Octo Music Graph beside the binary or in the config folder, so radio goes without it. Download the file named in music-graph.pin once into the config folder, then click Update now on the dashboard's Radio page."
+            );
+        }
+        let music_graph = Arc::new(OpenMusicGraphUpdater::new(
+            music_graph_store.clone(),
+            settings.clone(),
+            build_graph_http_client(),
+        ));
         let source_list: Vec<Arc<dyn IRadioSource>> = vec![
             Arc::new(LastFmRadioSource::new(integrations.last_fm.clone())),
             Arc::new(YouTubeMusicRadioSource::new(
@@ -3049,6 +3540,10 @@ impl Radio {
                 settings.clone(),
             )),
             Arc::new(ListenBrainzRadioSource::new(listen_brainz, settings.clone())),
+            Arc::new(OpenMusicGraphRadioSource::new(
+                music_graph_store.clone(),
+                settings.clone(),
+            )),
             Arc::new(SoundsAlikeRadioSource::new(sonic_store.clone(), settings.clone())),
         ];
         let sources = Arc::new(RadioSourceSet::new(
@@ -3056,6 +3551,7 @@ impl Radio {
             settings.clone(),
             Some(outcomes.clone()),
         ));
+        let library_radio = Arc::new(LibraryRadio::new(music_graph_store, settings.clone()));
         let song_radio = Arc::new(
             SongRadioService::new(
                 sources.clone(),
@@ -3063,13 +3559,15 @@ impl Radio {
                 Some(sonic_store.clone()),
                 Some(outcomes.clone()),
             )
-            .with_family(stores.family_store.clone()),
+            .with_family(stores.family_store.clone())
+            .with_library_radio(library_radio.clone()),
         );
         let state = Arc::new(LastFmRadioStateStore::new(
             config_dir.join("lastfm-radio-state.json"),
             settings.clone(),
             stores.external_id_registry.clone(),
         ));
+        library_radio.use_plays(state.clone());
         let refresh_queue = Arc::new(LastFmRadioRefreshQueue::new());
         let sessions = Arc::new(LastFmRadioStreamSessionStore::new());
         let cache = Arc::new(match &overrides.radio_cache_dir {
@@ -3160,7 +3658,8 @@ impl Radio {
             })
             .with_countries(country_library)
             .with_family(stores.family_store.clone())
-            .with_last_fm(integrations.last_fm.clone()),
+            .with_last_fm(integrations.last_fm.clone())
+            .with_library_radio(library_radio),
         );
         Radio {
             state,
@@ -3173,6 +3672,7 @@ impl Radio {
             refresh_worker,
             generated_playlists,
             sources,
+            music_graph,
             song_radio,
             outcomes,
             sonic_store,
@@ -3210,6 +3710,14 @@ impl Radio {
         workers.register("RadioOutcomeStore", move |stopping| {
             outcomes.clone().run_flusher(stopping)
         });
+        let music_graph = self.music_graph.clone();
+        workers.register("OpenMusicGraphUpdater", move |stopping| {
+            music_graph.clone().run_scheduler(stopping)
+        });
+        let song_radio = self.song_radio.clone();
+        workers.register("SongRadioSweep", move |stopping| {
+            song_radio.clone().run_sweeper(SWEEP_EVERY, stopping)
+        });
     }
 }
 
@@ -3232,6 +3740,7 @@ impl LibraryActions {
         acquisition: &Acquisition,
         soulseek_link: Arc<dyn ISoulseekLink>,
         spectrum: Arc<SpectrumAnalyzer>,
+        candidate_deps: Arc<CandidateCheckDeps>,
         answers: SongAnswers,
     ) -> Self {
         let notice_queue = stores.notice_queue.clone();
@@ -3258,6 +3767,10 @@ impl LibraryActions {
         executor.use_kept_rechecks(acquisition.kept_rechecks.clone());
         executor.use_master(Arc::new(HeardMasterCheck::new(stores.heard_samples.clone())));
         executor.use_edit_written(stores.edit_written.clone());
+        executor.use_family_pool(Arc::clone(&navidrome.family_pool_service));
+        executor.use_bad_copy_registry(Arc::clone(&stores.bad_copies));
+        executor.use_fix_specs(Arc::clone(&stores.fix_specs));
+        executor.use_candidate_deps(candidate_deps);
         let rating_worker = Arc::new(LibraryActionRatingWorker::new(
             executor.clone(),
             navidrome.subsonic_proxy.clone(),
@@ -3355,7 +3868,8 @@ impl Charts {
         .with_library_matches(Arc::clone(&library_matches));
         let warm = Arc::new(
             ChartsWarmWorker::new(top_songs.clone(), playlists.clone(), Clock::system())
-                .with_people((*navidrome.navidrome_admin).clone()),
+                .with_people((*navidrome.navidrome_admin).clone())
+                .with_settings(settings.clone()),
         );
         Charts {
             top_songs,
@@ -3380,6 +3894,10 @@ impl Charts {
 /// What a handler test swaps for fakes. Anything left `None` is the production service.
 #[derive(Default)]
 pub struct TestServices {
+    /// The `library.db` the Manage service reads, in place of the own library's (Octo mode).
+    pub manage_library: Option<LibraryStore>,
+    /// The clock the Manage service reads (a test clock).
+    pub manage_clock: Option<Arc<dyn ManageClock>>,
     /// `IMusicMetadataService` (a test's mock).
     pub metadata: Option<Arc<dyn IMusicMetadataService>>,
     /// Where `LastFmService` sends its calls (the fake `ws.audioscrobbler.com`).
@@ -3415,6 +3933,12 @@ pub struct TestServices {
     pub sonic_client: Option<Arc<dyn ISonicClient>>,
     /// Where `ListenBrainzRadioClient` sends its labs and API calls, unpaced.
     pub listen_brainz_radio_urls: Option<(String, String)>,
+    /// The music graph the install carries, in place of `data/music-graph/` beside the binary
+    /// and `OCTO_MUSIC_GRAPH_FILE`. Handler tests set `Some(None)` when they name none, so the
+    /// shell's environment never reaches them; only production leaves it `None`.
+    pub music_graph_bundled: Option<Option<PathBuf>>,
+    /// Where `ListenBrainzService` sends token checks and listen submissions (a test's mock server).
+    pub listen_brainz_api_base: Option<String>,
     /// `Admin:SignIn`. None runs the test with the sign-in off, for the tests of what an
     /// endpoint does rather than who may call it; the sign-in tests set it.
     pub sign_in: Option<String>,
@@ -3434,8 +3958,21 @@ pub struct TestServices {
     pub apple_catalog_base_url: Option<String>,
     /// The clock the crash report store reads (the system's when `None`), so a test moves time.
     pub crash_clock: Option<Clock>,
+    /// Where library artist info is looked up (a test's mock server); None attaches no lookups.
+    pub artist_info_hosts: Option<crate::services::library_server::artist_info::ArtistInfoHosts>,
+    /// The clock the browse session store reads (the system's when `None`), so a test moves time.
+    pub browse_sessions_clock: Option<Clock>,
     /// The server's log file (a file beside the test's config folder when `None`).
     pub log_file: Option<crate::logging::LogFile>,
+    /// The own library's seams (production's when `None`); a test that turns the library on
+    /// gives its music folder, extractor and clocks here and starts the worker itself.
+    pub own_library: Option<Arc<dyn Fn() -> Seams + Send + Sync>>,
+    /// Custom placement-gate checker (production's default checker when `None`).
+    pub gate_checker: Option<Arc<dyn TargetChecker>>,
+    /// When `true`, skips calling `library_action_executor.start_runtime()` during test setup so
+    /// a test can assert behavior before startup adoption publishes `reconciled`.
+    pub hold_action_reconcile: bool,
+    pub candidate_deps: Option<Arc<CandidateCheckDeps>>,
 }
 
 /// MusicBrainz at a test's mock server, paced for a test that runs in seconds.
@@ -3559,20 +4096,8 @@ impl LibraryJobs {
                 navidrome.navidrome_song_path_resolver.clone(),
                 executor.clone(),
                 navidrome.navidrome_playlist_api.clone(),
-                Some(Arc::new(NavidromeMemberMarks::new(
-                    Arc::clone(settings),
-                    navidrome.http.clone(),
-                    Arc::clone(&stores.family_store),
-                    Arc::new(MemberCredentials::new(
-                        Arc::clone(&stores.family_store),
-                        Arc::clone(&stores.family_vault),
-                        Arc::clone(settings),
-                    )),
-                ))),
-                Arc::new(NavidromeOtherListeners::new(
-                    navidrome.navidrome_admin.clone(),
-                    stores.family_store.clone(),
-                )),
+                Some(Arc::clone(&navidrome.member_marks)),
+                Arc::clone(&navidrome.other_listeners),
             ))),
         );
         recheck_when_acoust_id_turns_on(&clients.acoust_id, &library_review_sweep_worker);
@@ -3675,15 +4200,7 @@ impl FamilyRequests {
                 registry: stores.external_id_registry.clone(),
             }),
             fetcher,
-            stars: Arc::new(NavidromeMemberStars::new(
-                Arc::clone(settings),
-                navidrome.http.clone(),
-                Arc::new(MemberCredentials::new(
-                    Arc::clone(&stores.family_store),
-                    Arc::clone(&stores.family_vault),
-                    Arc::clone(settings),
-                )),
-            )),
+            stars: Arc::clone(&navidrome.member_stars),
             events: Arc::clone(&events),
             playlists: Arc::clone(&stores.family_playlists),
         });
@@ -3755,6 +4272,12 @@ impl AppInner {
         self.listen_brainz.use_member_credentials(Arc::clone(credentials));
         self.last_fm_radio_streams
             .use_audio_gate(Arc::clone(&self.family_audio));
+        self.admin_role_check.use_accounts(Arc::clone(&self.accounts));
+        self.credential_check
+            .use_accounts(Arc::clone(&self.accounts), Arc::clone(&self.settings));
+        self.request_identity
+            .use_accounts(Arc::clone(&self.accounts), Arc::clone(&self.settings));
+        self.navidrome_identity.use_accounts(Arc::clone(&self.accounts));
     }
 
     /// Begins a graceful shutdown.
@@ -3780,12 +4303,15 @@ impl AppInner {
             tracing::warn!("FAMILY family.key could not be made: {e}");
         }
         self.start_library_index();
-        let caps = Arc::new(PlayerCaps::new(
-            self.settings.clone(),
-            self.family_store.clone(),
-            self.navidrome_admin.clone(),
-            self.family_devices.clone(),
-        ));
+        let caps = Arc::new(
+            PlayerCaps::new(
+                self.settings.clone(),
+                self.family_store.clone(),
+                self.navidrome_admin.clone(),
+                self.family_devices.clone(),
+            )
+            .with_accounts(self.accounts.clone()),
+        );
         self.workers
             .register("FamilyPlayerCaps", move |token| caps.clone().run(token));
         let store = self.family_store.clone();
@@ -3828,22 +4354,29 @@ impl AppInner {
 /// Waits until Family is on (its setting changed by any means: the Family page, the dashboard,
 /// or `settings.json` edited by hand), then starts its work. Ends then, when the state is gone,
 /// or on shutdown.
-async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationToken) -> anyhow::Result<()> {
-    let Some(mut changes) = state.upgrade().map(|inner| inner.settings.subscribe()) else {
+async fn watch_for_family(state: WeakAppState, token: CancellationToken) -> anyhow::Result<()> {
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings or lookup broadcast"
+    )]
+    let Some(mut changes) = state.upgrade().map(|state| state.settings.subscribe()) else {
         return Ok(());
     };
     loop {
         match state.upgrade() {
             None => return Ok(()),
-            Some(inner) if inner.settings.current().family.enabled => {
-                AppState::from_inner(inner).start_family();
+            Some(state) if state.settings.current().family.enabled => {
+                state.start_family();
                 return Ok(());
             }
             Some(_) => {}
         }
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
+        let changed_fut = changes.changed();
         tokio::select! {
             () = token.cancelled() => return Ok(()),
-            changed = changes.changed() => {
+            changed = changed_fut => {
                 if changed.is_err() {
                     return Ok(());
                 }
@@ -3853,6 +4386,41 @@ async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationT
 }
 
 impl AppState {
+    /// The state over `services`.
+    pub(crate) fn over(services: AppInner) -> AppState {
+        AppState {
+            inner: Arc::new(services),
+        }
+    }
+
+    /// A weak hold on this state.
+    pub fn downgrade(&self) -> WeakAppState {
+        WeakAppState {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    /// The services, to swap some, while nothing else holds this state.
+    #[cfg(test)]
+    pub(crate) fn services_mut(&mut self) -> Option<&mut AppInner> {
+        Arc::get_mut(&mut self.inner).map(Services::get_mut)
+    }
+
+    /// The services themselves, when nothing else holds this state.
+    #[cfg(test)]
+    pub(crate) fn into_services(self) -> Option<AppInner> {
+        self.inner.take()
+    }
+
+    /// Returns the server's placement gate, borrow-checked locks, and root spawner as one bundle.
+    pub fn gate_parts(&self) -> GateParts {
+        GateParts::new(
+            Arc::clone(&self.placement_gate),
+            self.gate_locks.clone(),
+            self.root_spawner.clone(),
+        )
+    }
+
     /// How this Octo is deployed, as `host::run` read it at startup, or an `other` install on
     /// port 8080 for a state nothing set facts on.
     pub fn deploy_facts(&self) -> crate::services::admin::deploy_facts::DeployFacts {
@@ -3881,12 +4449,11 @@ impl AppState {
         self.crash_reports
             .set_removed_hook(Arc::new(move |removed| panics.release_removed(removed)));
         if with_worker {
-            let weak = Arc::downgrade(&self.inner);
+            let weak = self.downgrade();
             register_stop_worker(&self.workers, move || {
                 let weak = weak.clone();
                 async move {
-                    if let Some(inner) = weak.upgrade() {
-                        let state = AppState { inner };
+                    if let Some(state) = weak.upgrade() {
                         let _ = crate::controllers::crash_reports::panics::ingest_pending(
                             &state,
                             IngestMode::Stop,
@@ -3974,10 +4541,10 @@ impl AppState {
     /// family work that needs the whole state: the link probe, the new-device notices and
     /// keeping members' libraries in step with Navidrome's.
     pub fn start_family(&self) {
-        if !self.inner.start_family() {
+        if !AppInner::start_family(self) {
             return;
         }
-        let weak = Arc::downgrade(&self.inner);
+        let weak = self.downgrade();
         self.workers.register("FamilyWork", move |token| {
             crate::services::family::family_service::run_family_work(weak.clone(), token)
         });
@@ -3992,9 +4559,9 @@ impl AppState {
             return;
         }
         if self.family_store.has_personal_libraries() {
-            self.inner.start_library_index();
+            self.start_library_index();
         }
-        let weak = Arc::downgrade(&self.inner);
+        let weak = self.downgrade();
         self.workers
             .register("FamilySwitch", move |token| watch_for_family(weak.clone(), token));
     }
@@ -4019,9 +4586,23 @@ impl AppState {
         let lists = self.list_changed.clone();
         self.generated_playlists
             .on_draws_saved(Arc::new(move || lists.flush()));
-        let held = self.held_files();
+        self.wire_mapping_paths();
+        if let Some(manage) = self.manage.as_ref() {
+            let attention = Arc::clone(&self.attention);
+            manage.on_change(Arc::new(move || attention.bump()));
+        }
+    }
+
+    /// Has the held files forget the lengths of files whose mapping changed. They read the local
+    /// library, so its hook holds them weakly: neither keeps the other alive.
+    fn wire_mapping_paths(&self) {
+        let held = Arc::downgrade(&self.held_files());
         self.local_library
-            .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+            .on_mapping_paths(Arc::new(move |paths: &[String]| {
+                if let Some(held) = held.upgrade() {
+                    held.forget_lengths(paths);
+                }
+            }));
     }
 
     /// Wires the held files as [`Self::wire_answers`] and [`Self::wire_bpm`] wire them, for a test
@@ -4029,9 +4610,7 @@ impl AppState {
     /// they are built again over the stores it holds now.
     #[cfg(test)]
     pub(crate) fn rewire_held_files(&self) {
-        let held = self.held_files();
-        self.local_library
-            .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+        self.wire_mapping_paths();
         self.held_files().set_bpm(self.sonic_worker.transitions().clone());
     }
 
@@ -4064,11 +4643,6 @@ impl AppState {
         ));
     }
 
-    /// The state around an existing inner, for work that keeps only a weak hold on it.
-    pub(crate) fn from_inner(inner: Arc<AppInner>) -> AppState {
-        AppState { inner }
-    }
-
     /// The production state over a loaded settings store. Workers are registered here but not
     /// started; [`crate::host::run`] starts them once the listener is bound.
     ///
@@ -4091,6 +4665,10 @@ impl AppState {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        UNROOTED.allow_permanent(&config_dir);
+        UNROOTED.allow_permanent(std::env::temp_dir().join("octo-cache"));
+        UNROOTED.allow_permanent(std::env::temp_dir().join("octo-staging"));
+        UNROOTED.allow_permanent(std::env::temp_dir().join("octo-prefetch"));
         let settings = Arc::new(settings);
         let stores = Stores::build(&settings, &config_dir);
         // Matches survive a restart, so a library is not sent back to Apple album by album.
@@ -4143,7 +4721,9 @@ impl AppState {
         workers.register("AcoustIdLinkPoller", move |stopping| {
             acoust_id.clone().run_link_poller(stopping)
         });
-        let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
+        let music_folder = MusicFolder::new(&settings);
+        let soulseek =
+            SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm, &music_folder);
         let metadata_service: Arc<dyn IMusicMetadataService> = soulseek.metadata.clone();
         // The Share my library switch: keeps slskd.yml's share list to it, and checks every 10
         // minutes.
@@ -4151,7 +4731,39 @@ impl AppState {
         workers.register("SoulseekShareSwitch", move |stopping| {
             share_switch.clone().run(stopping)
         });
-        let navidrome = NavidromeServices::build(&settings, &stores, true, vec![soulseek.validator]);
+        // Built before the library services: in Octo mode the member marks, member stars and
+        // other listeners read them.
+        let accounts = AccountService::new(&config_dir, Clock::system());
+        let user_data = UserDataService::new(&config_dir, Clock::system());
+        let navidrome = NavidromeServices::build(
+            &settings,
+            &stores,
+            music_folder,
+            true,
+            vec![soulseek.validator],
+            &accounts,
+            &user_data,
+        );
+        // The app's own stop, shared by the placement gate, root spawner, and downloads tracker.
+        let lifetime = CancellationToken::new();
+        let gate_locks = Locks::new();
+        let gate_spawner = RootSpawner::new(gate_locks.clone(), lifetime.clone());
+        let placement_gate = PlacementGate::new(
+            Arc::clone(&settings),
+            navidrome.music_folder.clone(),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+            lifetime.clone(),
+        );
+        let gate_parts = GateParts::new(
+            Arc::clone(&placement_gate),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+        );
+        stores.library_write_gate.set_gate_parts(gate_parts.clone());
+        navidrome.family_pool_service.set_gate_parts(gate_parts.clone());
+        navidrome.local_library.start_initial_load(gate_parts.clone());
+        let action_drivers = Arc::new(ActionDrivers::start().expect("octo-action-drivers thread"));
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -4181,6 +4793,11 @@ impl AppState {
             LibraryActionQuarantine::new(settings.clone())
                 .with_trash_folders_file(config_dir.join("trash-folders.json")),
         );
+        navidrome.personal_library.set_quarantine_services(
+            Arc::clone(&library_action_quarantine),
+            navidrome.song_path_roots.clone(),
+            stores.library_write_gate.clone(),
+        );
         let tidy_worker = build_tidy(
             &settings,
             Some(&config_dir),
@@ -4208,6 +4825,7 @@ impl AppState {
                 tagging: &tagging,
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
+                gate_parts: &gate_parts,
                 heart_gate: true,
             },
             None,
@@ -4219,6 +4837,10 @@ impl AppState {
             &integrations.notifications,
             &tagging.download_verification,
         );
+        if let Some(base) = &acquisition.base_download {
+            base.resume_album_walks();
+            base.recover_replacements_at_start();
+        }
         let library_actions = LibraryActions::build(
             &settings,
             &stores,
@@ -4227,11 +4849,17 @@ impl AppState {
             &acquisition,
             soulseek.link.clone(),
             tagging.spectrum_analyzer.clone(),
+            tagging.candidate_deps.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
+        library_actions.executor.set_gate_parts(gate_parts.clone());
+        library_actions
+            .executor
+            .set_action_drivers(Arc::clone(&action_drivers));
         library_actions
             .executor
             .use_replacement_r(tagging.download_verification.clone());
+        library_actions.executor.start_runtime();
         library_actions.register_workers(&workers);
         let library_jobs = LibraryJobs::build(
             &settings,
@@ -4369,6 +4997,7 @@ impl AppState {
             &album_rule,
             &library_snapshot,
         );
+        library_actions.executor.use_rescan(Arc::clone(&library_rescan));
         let library_health = library_health(
             &settings,
             &library_snapshot,
@@ -4427,23 +5056,26 @@ impl AppState {
                 },
             )),
         );
-        library_actions
-            .executor
-            .use_version_checker(library_identity_sweep.clone()
-                as Arc<dyn crate::services::library::version_check::VersionChecker>);
+        library_actions.executor.use_version_checker(
+            &(library_identity_sweep.clone()
+                as Arc<dyn crate::services::library::version_check::VersionChecker>),
+        );
         let identity_sweep = library_identity_sweep.clone();
         workers.register("LibraryIdentitySweep", move |stopping| {
             identity_sweep.clone().run(stopping)
         });
+        // Handed to Needs attention once the state is built, for its Empty trash.
+        let trash_sweep;
         {
             use crate::services::library::quarantine_sweep_worker::{
                 QuarantineSweepParts, QuarantineSweepWorker, TrashRoots, TrashRootsFn, after_sweep_step,
             };
 
-            // The trash is emptied by its retention setting on every server, whatever library
+            // The trash is emptied by its retention setting in Navidrome mode, whatever library
             // actions, action playlists or Family are set to: the music folder's trash and the
-            // members' folder's, wherever each is at the tick. Registered here only, never in a
-            // test state.
+            // members' folder's, wherever each is at the tick. In Octo mode the timed sweep
+            // deletes nothing; only Empty trash does. Registered here only, never in a test
+            // state.
             let roots: TrashRootsFn = {
                 let resolver = navidrome.navidrome_song_path_resolver.clone();
                 let pool = navidrome.family_pool_service.clone();
@@ -4458,6 +5090,7 @@ impl AppState {
                 missing_rows: Arc::new(MissingRows::new(navidrome.navidrome_admin.clone())),
                 settings: settings.clone(),
                 roots,
+                placement_gate: Arc::clone(&placement_gate),
             });
             if let Some(keep) = library_health.keep_marks().cloned() {
                 sweep = sweep.with_after_sweep(after_sweep_step(move |folders, stop| {
@@ -4466,6 +5099,7 @@ impl AppState {
                 }));
             }
             let sweep = Arc::new(sweep);
+            trash_sweep = Some(Arc::clone(&sweep));
             workers.register("QuarantineSweep", move |stopping| {
                 Arc::clone(&sweep).run(stopping)
             });
@@ -4526,9 +5160,300 @@ impl AppState {
             let keep_ready = keep_ready.clone();
             workers.register("KeepReady", move |stopping| keep_ready.clone().run(stopping));
         }
-        // The app's own stop, which the downloads' tracker reads: a stop decides no row.
-        let lifetime = CancellationToken::new();
+        let own_library_seams = if settings.startup_mode().is_octo() {
+            Seams {
+                mode: crate::services::own_library::service::Mode::Octo,
+                folder_known: true,
+                ..Seams::real()
+            }
+        } else {
+            Seams::real()
+        };
+        let own_library = OwnLibraryService::new(own_library_parts(
+            &settings,
+            &config_dir,
+            &navidrome,
+            &stores,
+            gate_parts,
+            own_library_seams,
+        ));
+        navidrome
+            .local_library_impl
+            .use_own_library(Arc::clone(&own_library));
+        navidrome
+            .library_index
+            .attach_own_library(Arc::clone(&own_library));
+        own_library.set_trash_notes(missing_kind::trash_notes(
+            Arc::clone(&library_actions.quarantine),
+            Arc::clone(&stores.library_action_journal),
+        ));
+        navidrome
+            .family_pool_service
+            .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
+        library_actions
+            .executor
+            .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
+        library_edits.use_own_library(Arc::clone(&own_library));
+        library_actions.executor.use_own_library(Arc::clone(&own_library));
+        let song_fix = Arc::new(SongFixService::new(SongFixParts {
+            settings: Arc::clone(&settings),
+            resolver: navidrome.navidrome_song_path_resolver.clone(),
+            local_library: navidrome.local_library.clone(),
+            library_edits: Arc::clone(&library_edits),
+            personal_library: navidrome.personal_library.clone(),
+            family_request_service: Arc::clone(&family_requests.service),
+            upgrade_queue: Arc::clone(&acquisition.upgrade_queue),
+            upgrade_sources: Arc::clone(&acquisition.upgrade_sources),
+            action_journal: Arc::clone(&stores.library_action_journal),
+            bad_copies: Arc::clone(&stores.bad_copies),
+            rejected_peers: Arc::clone(&stores.rejected_peers),
+            id_registry: Arc::clone(&stores.external_id_registry),
+            song_finder: Arc::clone(&acquisition.song_finder),
+            lyrics_service: Arc::clone(&lyrics.service),
+            lyrics_choices: Arc::clone(&lyrics.choice_store),
+            candidate_deps: Arc::clone(&tagging.candidate_deps),
+        }));
+        library_jobs
+            .upgrade_worker
+            .use_fix_observer(Arc::clone(&song_fix) as Arc<dyn FixJobObserver>);
+        family_requests.service.use_fix_runner(fix_runner(&song_fix));
+        let (journal, run_journal) = edit_journal(
+            &config_dir,
+            &own_library,
+            settings.startup_mode().is_octo(),
+            None,
+            tokio::runtime::Handle::current(),
+        );
+        let writes = own_library.install_write_hooks(WriteParts {
+            journal,
+            locks: file_locks(),
+            streams: streams(),
+            stream_wait: Duration::from_secs(10 * 60),
+            cancel: lifetime.clone(),
+            rescan: Arc::clone(&library_rescan),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        // Octo mode repairs torn tag writes in the "ManageRuns" worker, right before Manage settles
+        // its runs.
+        if !settings.startup_mode().is_octo() {
+            let (own_library, env) = (own_library.clone(), Arc::clone(&writes.env));
+            workers.register("TagWriteRecovery", move |stopping| {
+                let (own_library, env) = (own_library.clone(), Arc::clone(&env));
+                async move {
+                    own_library.recover_tag_writes(env, &stopping).await;
+                    Ok(())
+                }
+            });
+        }
+        if let Some(sink) = writes.sink.clone() {
+            workers.register("MusicWriteReports", move |stopping| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.run(stopping).await;
+                    Ok(())
+                }
+            });
+        }
+        let carry_wake = CarryWake::new();
+        own_library.set_carry_wake(Arc::clone(&carry_wake));
+        {
+            let own_library = own_library.clone();
+            workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
+        }
+        fill_own_library_api(&navidrome, &own_library, &accounts, &user_data, &settings);
+        charts.warm.attach_accounts(Arc::clone(&accounts));
+        if settings.startup_mode().is_octo() {
+            let (own_library, user_data, carry_wake) = (
+                own_library.clone(),
+                Arc::clone(&user_data),
+                Arc::clone(&carry_wake),
+            );
+            workers.register("CarryWorker", move |stopping| {
+                let (own_library, user_data, carry_wake) = (
+                    own_library.clone(),
+                    Arc::clone(&user_data),
+                    Arc::clone(&carry_wake),
+                );
+                async move {
+                    // The library store opens when the own library starts; the worker reads it.
+                    let state = own_library.state();
+                    tokio::select! {
+                        _ = state.wait_for(|now| now.store == StoreState::Open) => {}
+                        () = stopping.cancelled() => return Ok(()),
+                    }
+                    let Some(library) = own_library.live_store() else {
+                        anyhow::bail!("the library store closed before the carry worker began");
+                    };
+                    CarryWorker::new(library, user_data, carry_wake, Arc::new(SystemClock))
+                        .run(stopping)
+                        .await
+                }
+            });
+        }
+        if settings.startup_mode().is_octo() {
+            crate::services::playlist_files::register(
+                &workers,
+                own_library.clone(),
+                Arc::clone(&user_data),
+                Arc::clone(&accounts),
+                Arc::clone(&settings),
+            );
+        }
+        imports
+            .service
+            .attach_own_library(Arc::clone(&own_library), Arc::clone(&settings));
+        {
+            #[allow(
+                clippy::disallowed_types,
+                reason = "background auto-reconcile trigger on trickle landing"
+            )]
+            let trickle_reconcile = Arc::new(tokio::sync::Notify::new());
+            let notify_on_trickle = Arc::clone(&trickle_reconcile);
+            imports.trickle.on_finished(Arc::new(move |job| {
+                if job.state == crate::services::imports::import_models::import_track_states::DONE {
+                    notify_on_trickle.notify_one();
+                }
+            }));
+            let rec_own = Arc::clone(&own_library);
+            let rec_accounts = Arc::clone(&accounts);
+            let rec_user_data = Arc::clone(&user_data);
+            workers.register("MigrationAutoReconciler", move |stopping| {
+                let rec_own = Arc::clone(&rec_own);
+                let rec_accounts = Arc::clone(&rec_accounts);
+                let rec_user_data = Arc::clone(&rec_user_data);
+                let trickle_reconcile = Arc::clone(&trickle_reconcile);
+                async move {
+                    crate::services::migration::drive_migration_reconciler_loop(
+                        rec_own,
+                        rec_accounts,
+                        rec_user_data,
+                        trickle_reconcile,
+                        stopping,
+                        Duration::from_millis(400),
+                    )
+                    .await;
+                    Ok(())
+                }
+            });
+        }
+        let library_server = crate::services::library_server::LibraryServer::new_with_external_ids(
+            Arc::clone(&own_library),
+            Arc::clone(&accounts),
+            Arc::clone(&user_data),
+            Arc::clone(&settings),
+            Arc::clone(&stores.external_id_registry),
+        );
+        library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        follow_own_library(&radio.song_radio, &own_library);
+        {
+            use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
+            let artist_info = ArtistInfoService::new(ArtistInfoParts {
+                config_dir: config_dir.to_path_buf(),
+                settings: Arc::clone(&settings),
+                own_library: Arc::clone(&own_library),
+                last_fm: Arc::clone(&integrations.last_fm),
+                deezer: Arc::clone(&clients.deezer_metadata),
+                music_brainz: Arc::clone(&clients.music_brainz),
+                apple: Arc::clone(charts.top_songs.apple()),
+                music_graph: Arc::clone(radio.music_graph.store()),
+                hosts: Default::default(),
+            });
+            library_server.set_artist_info(Arc::clone(&artist_info));
+            workers.register("ArtistInfo", move |stopping| artist_info.clone().run(stopping));
+        }
+        navidrome.subsonic_proxy.set_local_upstream(library_server);
+        let backup_registry = Arc::new(BackupRegistry::with_defaults());
+        backup_registry.register_dir("artist-images");
+        backup_registry.register_dir("playlist-images");
+        backup_registry.register_dir("station-images");
+        {
+            let lib = own_library.clone();
+            let fallback_path = own_library.db_path();
+            backup_registry.register_store(
+                "library",
+                crate::services::own_library::service::LIBRARY_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || lib.live_store()),
+                    fallback_path,
+                },
+            );
+        }
+        {
+            let accts = accounts.clone();
+            let fallback_path = accounts.db_path();
+            backup_registry.register_store(
+                "accounts",
+                ACCOUNTS_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || accts.live_store()),
+                    fallback_path,
+                },
+            );
+            backup_registry.register_file(ACCOUNTS_KEY_FILE);
+        }
+        {
+            let ud = user_data.clone();
+            let fallback_path = user_data.db_path();
+            backup_registry.register_store(
+                "userdata",
+                USERDATA_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || ud.live_store()),
+                    fallback_path,
+                },
+            );
+        }
+        let backup = BackupService::new(
+            config_dir.clone(),
+            settings.clone(),
+            backup_registry,
+            Clock::system(),
+        );
+        {
+            let backup = backup.clone();
+            workers.register("BackupSnapshots", move |stopping| {
+                backup.clone().run_snapshot_worker(stopping)
+            });
+        }
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
+        let manage = manage_service(
+            &settings,
+            &own_library,
+            &accounts,
+            &user_data,
+            &navidrome.family_pool_service,
+            &config_dir,
+            None,
+            None,
+        );
+        if let Some(manage) = &manage {
+            manage
+                .engine
+                .set_plan_sets(Arc::new(crate::services::manage::merge::file_set));
+            manage.set_action_history(
+                stores.library_action_journal.clone(),
+                crate::services::manage::app_trash::shown_trash(&library_edits),
+            );
+        }
+        if let (Some(manage), Some(journal)) = (&manage, &run_journal) {
+            let own_library = own_library.clone();
+            let (manage, journal, env) = (Arc::clone(manage), Arc::clone(journal), Arc::clone(&writes.env));
+            workers.register("ManageRuns", move |stopping| {
+                let own_library = own_library.clone();
+                let (manage, journal, env) = (Arc::clone(&manage), Arc::clone(&journal), Arc::clone(&env));
+                async move {
+                    // Recovery reads the library store, which opens when the own library starts.
+                    let state = own_library.state();
+                    tokio::select! {
+                        _ = state.wait_for(|now| now.store == StoreState::Open) => {}
+                        () = stopping.cancelled() => return Ok(()),
+                    }
+                    manage.start_runs(journal, env, stopping.clone());
+                    stopping.cancelled().await;
+                    Ok(())
+                }
+            });
+        }
         let inner = AppInner {
             settings_writer,
             restart_tracker: Arc::new(restart_tracker),
@@ -4556,6 +5481,7 @@ impl AppState {
             places: Arc::new(PlaceIndex::new(
                 crate::controllers::subsonic::places::places_file(&config_dir),
             )),
+            manage,
             lifetime,
             download_history: stores.download_history,
             download_concurrency: stores.download_concurrency,
@@ -4572,6 +5498,8 @@ impl AppState {
             held_files: std::sync::OnceLock::new(),
             list_changed: stores.list_changed.clone(),
             next_up_lists: Arc::new(crate::services::soulseek::next_up_lists::NextUpLists::new()),
+            album_fill_ins: crate::services::metadata::AlbumFillIns::new(),
+            outside_wait: crate::services::metadata::OutsideWait::new(),
             local_cover_cache: stores.local_cover_cache,
             radio_queues: stores.radio_queues,
             prefetch,
@@ -4579,6 +5507,10 @@ impl AppState {
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
             heard_samples: stores.heard_samples,
+            own_library,
+            backup,
+            accounts,
+            user_data,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
@@ -4594,6 +5526,11 @@ impl AppState {
             http: navidrome.http,
             subsonic_proxy: navidrome.subsonic_proxy,
             navidrome_identity: navidrome.navidrome_identity,
+            music_folder: navidrome.music_folder,
+            placement_gate,
+            gate_locks,
+            root_spawner: gate_spawner,
+            action_drivers,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),
@@ -4619,6 +5556,7 @@ impl AppState {
             ambient_palettes: Arc::new(crate::services::admin::AmbientPaletteService::new()),
             fetched_covers: Arc::new(crate::services::admin::FetchedCovers::new()),
             last_fm: integrations.last_fm,
+            album_notes: Arc::new(crate::services::album_notes::AlbumNotes::new(&config_dir)),
             last_fm_scrobbles: integrations.last_fm_scrobbles,
             listen_brainz: integrations.listen_brainz,
             notifications: integrations.notifications,
@@ -4639,6 +5577,8 @@ impl AppState {
             lidarr_track_fetcher: acquisition.lidarr_track_fetcher,
             lidarr_hearts: acquisition.lidarr_hearts,
             track_acquisition_queue: acquisition.track_acquisition_queue,
+            gate_parked_store: stores.gate_parked,
+            album_walks: stores.album_walks,
             acquisition_activity: acquisition.acquisition_activity,
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,
@@ -4659,6 +5599,7 @@ impl AppState {
             last_fm_radio_warmup: radio.warmup,
             last_fm_radio_refresh_worker: radio.refresh_worker,
             radio_sources: radio.sources,
+            music_graph: radio.music_graph,
             song_radio: radio.song_radio,
             radio_outcomes: radio.outcomes,
             sonic_store: radio.sonic_store,
@@ -4695,7 +5636,10 @@ impl AppState {
             fingerprint_sweep_verifier: library_jobs.fingerprint_sweep_verifier,
             library_rescan,
             library_edits,
+            bad_copies: stores.bad_copies,
+            song_fix,
             library_health,
+            attention: Arc::new(crate::services::manage::attention::hub::AttentionHub::new()),
             imports: imports.service,
             family_vault: stores.family_vault,
             family_store: stores.family_store,
@@ -4722,6 +5666,7 @@ impl AppState {
             personal_library: navidrome.personal_library.clone(),
             family_write_gate: navidrome.family_write_gate.clone(),
             family_request_service: family_requests.service,
+            wanted_wake: crate::services::manage::release_worker::ReleaseWake::new(),
             family_events: family_requests.events,
             crash_reports: Arc::new(crate::services::crash_reports::store::CrashStore::open(
                 config_dir.join("crash-reports"),
@@ -4736,27 +5681,55 @@ impl AppState {
             library_index_started: AtomicBool::new(false),
         };
         inner.use_member_credentials();
-        let state = AppState {
-            inner: Arc::new(inner),
-        };
+        let state = AppState::over(inner);
         state.wire_family();
         state.wire_answers();
         state.wire_bpm();
         state.start_family();
         state.watch_family_switch();
+        {
+            // A song the trickle finished, fetched or not, can move the import kinds.
+            let attention = Arc::clone(&state.attention);
+            imports
+                .trickle
+                .on_finished(Arc::new(move |_job| attention.bump()));
+        }
+        if let Some(sweep) = trash_sweep {
+            state.attention.set_trash_sweep(sweep);
+        }
         state.wire_crash_reports(true);
+        crate::services::manage::wanted_live::wire(&state, true);
+        crate::services::manage::wanted_attention::wire(&state);
         state
     }
 
     /// A state for handler tests: `settings` as the live snapshot, no configuration behind it,
     /// and a settings writer, the update folder and the state files pointed at a fresh directory in the temp
     /// directory that nothing creates until a test writes. No workers are registered.
-    pub fn for_tests(settings: AppSettings) -> AppState {
+    ///
+    /// Returned inside [`octo_gate_ticket::Guarded`] so any gate invariant violation recorded on
+    /// any task fails the test on drop.
+    pub fn for_tests(settings: AppSettings) -> octo_gate_ticket::Guarded<AppState> {
         Self::for_tests_with(settings, TestServices::default())
     }
 
-    /// [`AppState::for_tests`] with some services swapped for a test's fakes.
-    pub fn for_tests_with(settings: AppSettings, overrides: TestServices) -> AppState {
+    /// [`AppState::for_tests`] with some services swapped for a test's fakes, wrapped in
+    /// [`octo_gate_ticket::Guarded`] so recorded violations fail the test on drop.
+    pub fn for_tests_with(
+        settings: AppSettings,
+        overrides: TestServices,
+    ) -> octo_gate_ticket::Guarded<AppState> {
+        let (state, guard) = Self::for_tests_with_inner(settings, overrides);
+        octo_gate_ticket::Guarded::new(state, guard)
+    }
+
+    fn for_tests_with_inner(
+        settings: AppSettings,
+        mut overrides: TestServices,
+    ) -> (AppState, octo_gate_ticket::ViolationGuard) {
+        #[cfg(test)]
+        crate::services::test_support::open_as_many_files_as_allowed();
+        overrides.music_graph_bundled.get_or_insert(None);
         let mut settings = settings;
         settings.admin.sign_in = overrides.sign_in.clone().unwrap_or_else(|| "off".to_string());
         let store = if overrides.environment.is_empty() {
@@ -4770,6 +5743,7 @@ impl AppState {
         let config_dir = overrides.config_dir.clone().unwrap_or_else(|| {
             std::env::temp_dir().join(format!("octo-test-{}", uuid::Uuid::new_v4().simple()))
         });
+        UNROOTED.allow_permanent(&config_dir);
         // The download service makes its music folder when it is built. Without a configured one
         // that is "./downloads" beside the test binary's working directory, so a handler test's
         // goes in its own temp folder instead.
@@ -4788,6 +5762,12 @@ impl AppState {
                 .edit_written
                 .clone()
                 .unwrap_or_else(|| EditWritten::load(None)),
+            browse_sessions: match overrides.browse_sessions_clock.clone() {
+                Some(clock) => Arc::new(
+                    BrowseSessionStore::new(Some(config_dir.join("browse-sessions.json"))).with_clock(clock),
+                ),
+                None => stores.browse_sessions,
+            },
             ..stores
         };
         // The clients point at the real hosts but ask nothing until a test calls them, and
@@ -4834,25 +5814,72 @@ impl AppState {
         }
         // The link file in the test's own config folder; no worker asks AcoustID about it.
         clients.acoust_id.keep_link_in(link_file(&config_dir));
-        let tagging = Tagging::build(&settings, &clients);
+        let mut tagging = Tagging::build(&settings, &clients);
+        if let Some(deps) = overrides.candidate_deps.clone() {
+            tagging.candidate_deps = deps;
+        }
         let lyrics = Lyrics::build(&settings, None);
         // The Last.fm, ListenBrainz and notification clients point at the real hosts too, and
         // the default settings give none of them a key, token or URL to use.
         let settings_writer = Arc::new(SettingsFileWriter::new(config_dir.join("settings.json")));
         let cover_art_service = Arc::new(CoverArtService::new(Some(config_dir.join("covers"))));
-        let integrations = Integrations::build(
+        let mut integrations = Integrations::build(
             &settings,
             &settings_writer,
             &clients.deezer_metadata,
             overrides.last_fm_base_url.as_deref(),
             &clients.last_fm_key,
         );
-        let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
+        if let Some(base) = overrides.listen_brainz_api_base.as_deref() {
+            integrations.listen_brainz = Arc::new(ListenBrainzService::with_parts(
+                reqwest::Client::new(),
+                base,
+                Arc::clone(&settings),
+            ));
+        }
+        let music_folder = MusicFolder::new(&settings);
+        let soulseek =
+            SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm, &music_folder);
         let metadata_service: Arc<dyn IMusicMetadataService> = overrides
             .metadata
             .clone()
             .unwrap_or_else(|| soulseek.metadata.clone());
-        let navidrome = NavidromeServices::build(&settings, &stores, false, vec![soulseek.validator]);
+        let accounts = AccountService::new(&config_dir, Clock::system());
+        let user_data = UserDataService::new(&config_dir, Clock::system());
+        let navidrome = NavidromeServices::build(
+            &settings,
+            &stores,
+            music_folder,
+            false,
+            vec![soulseek.validator],
+            &accounts,
+            &user_data,
+        );
+        let lifetime = CancellationToken::new();
+        let (violations, violation_guard) = octo_gate_ticket::ViolationGuard::pair();
+        let gate_locks = Locks::new();
+        let gate_spawner =
+            RootSpawner::with_violations(gate_locks.clone(), lifetime.clone(), violations.clone());
+        let placement_gate = PlacementGate::with_options(
+            Arc::clone(&settings),
+            navidrome.music_folder.clone(),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+            lifetime.clone(),
+            GateOptions {
+                checker: overrides.gate_checker.clone(),
+                violations: Some(violations),
+                ..GateOptions::default()
+            },
+        );
+        let gate_parts = GateParts::new(
+            Arc::clone(&placement_gate),
+            gate_locks.clone(),
+            gate_spawner.clone(),
+        );
+        stores.library_write_gate.set_gate_parts(gate_parts.clone());
+        navidrome.family_pool_service.set_gate_parts(gate_parts.clone());
+        let action_drivers = Arc::new(ActionDrivers::start().expect("octo-action-drivers thread"));
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -4876,6 +5903,11 @@ impl AppState {
         // One trash for the music folder, as in `build`; a test state keeps its trash folder names
         // in memory.
         let library_action_quarantine = Arc::new(LibraryActionQuarantine::new(settings.clone()));
+        navidrome.personal_library.set_quarantine_services(
+            Arc::clone(&library_action_quarantine),
+            navidrome.song_path_roots.clone(),
+            stores.library_write_gate.clone(),
+        );
         let tidy_worker = build_tidy(
             &settings,
             None,
@@ -4900,6 +5932,7 @@ impl AppState {
                 tagging: &tagging,
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
+                gate_parts: &gate_parts,
                 heart_gate: overrides.heart_gate,
             },
             overrides.download_service.clone(),
@@ -4913,11 +5946,19 @@ impl AppState {
             &acquisition,
             soulseek.link.clone(),
             tagging.spectrum_analyzer.clone(),
+            tagging.candidate_deps.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
+        library_actions.executor.set_gate_parts(gate_parts.clone());
+        library_actions
+            .executor
+            .set_action_drivers(Arc::clone(&action_drivers));
         library_actions
             .executor
             .use_replacement_r(tagging.download_verification.clone());
+        if !overrides.hold_action_reconcile {
+            library_actions.executor.start_runtime();
+        }
         // The queues and sweeps keep their files in the test's config directory; no worker is
         // run.
         let library_jobs = LibraryJobs::build(
@@ -5025,6 +6066,7 @@ impl AppState {
             &album_rule,
             &library_snapshot,
         );
+        library_actions.executor.use_rescan(Arc::clone(&library_rescan));
         let library_health = library_health(
             &settings,
             &library_snapshot,
@@ -5050,10 +6092,10 @@ impl AppState {
             &family_navidrome.2,
             None,
         );
-        library_actions
-            .executor
-            .use_version_checker(library_identity_sweep.clone()
-                as Arc<dyn crate::services::library::version_check::VersionChecker>);
+        library_actions.executor.use_version_checker(
+            &(library_identity_sweep.clone()
+                as Arc<dyn crate::services::library::version_check::VersionChecker>),
+        );
         // The download service joins a single to the library's own album, as the app's does.
         if let Some(base) = &acquisition.base_download {
             base.set_library_sources(
@@ -5114,8 +6156,186 @@ impl AppState {
             &imports.held_slot,
             &navidrome.navidrome_playlist_api,
         );
-        let lifetime = CancellationToken::new();
+        let own_library_seams = overrides.own_library.as_ref().map_or_else(
+            || {
+                if settings.startup_mode().is_octo() {
+                    Seams {
+                        mode: crate::services::own_library::service::Mode::Octo,
+                        folder_known: true,
+                        ..Seams::real()
+                    }
+                } else {
+                    Seams::real()
+                }
+            },
+            |seams| seams(),
+        );
+        let own_library = OwnLibraryService::new(own_library_parts(
+            &settings,
+            &config_dir,
+            &navidrome,
+            &stores,
+            gate_parts,
+            own_library_seams,
+        ));
+        navidrome
+            .local_library_impl
+            .use_own_library(Arc::clone(&own_library));
+        navidrome
+            .library_index
+            .attach_own_library(Arc::clone(&own_library));
+        navidrome
+            .family_pool_service
+            .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
+        library_actions
+            .executor
+            .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
+        library_edits.use_own_library(Arc::clone(&own_library));
+        library_actions.executor.use_own_library(Arc::clone(&own_library));
+        let song_fix = Arc::new(SongFixService::new(SongFixParts {
+            settings: Arc::clone(&settings),
+            resolver: navidrome.navidrome_song_path_resolver.clone(),
+            local_library: navidrome.local_library.clone(),
+            library_edits: Arc::clone(&library_edits),
+            personal_library: navidrome.personal_library.clone(),
+            family_request_service: Arc::clone(&family_requests.service),
+            upgrade_queue: Arc::clone(&acquisition.upgrade_queue),
+            upgrade_sources: Arc::clone(&acquisition.upgrade_sources),
+            action_journal: Arc::clone(&stores.library_action_journal),
+            bad_copies: Arc::clone(&stores.bad_copies),
+            rejected_peers: Arc::clone(&stores.rejected_peers),
+            id_registry: Arc::clone(&stores.external_id_registry),
+            song_finder: Arc::clone(&acquisition.song_finder),
+            lyrics_service: Arc::clone(&lyrics.service),
+            lyrics_choices: Arc::clone(&lyrics.choice_store),
+            candidate_deps: Arc::clone(&tagging.candidate_deps),
+        }));
+        library_jobs
+            .upgrade_worker
+            .use_fix_observer(Arc::clone(&song_fix) as Arc<dyn FixJobObserver>);
+        family_requests.service.use_fix_runner(fix_runner(&song_fix));
+        // Synchronous tests build this state outside a runtime; they make no music writes.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (journal, _run_journal) = edit_journal(
+                &config_dir,
+                &own_library,
+                settings.startup_mode().is_octo(),
+                overrides.manage_library.clone(),
+                runtime.clone(),
+            );
+            let _writes = own_library.install_write_hooks(WriteParts {
+                journal,
+                locks: file_locks(),
+                streams: streams(),
+                stream_wait: Duration::from_secs(10 * 60),
+                cancel: lifetime.clone(),
+                rescan: Arc::clone(&library_rescan),
+                runtime,
+            });
+        }
+        own_library.set_carry_wake(CarryWake::new());
+        fill_own_library_api(&navidrome, &own_library, &accounts, &user_data, &settings);
+        charts.warm.attach_accounts(Arc::clone(&accounts));
+        imports
+            .service
+            .attach_own_library(Arc::clone(&own_library), Arc::clone(&settings));
+        let library_server = crate::services::library_server::LibraryServer::new_with_external_ids(
+            Arc::clone(&own_library),
+            Arc::clone(&accounts),
+            Arc::clone(&user_data),
+            Arc::clone(&settings),
+            Arc::clone(&stores.external_id_registry),
+        );
+        library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        follow_own_library(&radio.song_radio, &own_library);
+        if let Some(hosts) = overrides.artist_info_hosts.clone() {
+            use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
+            library_server.set_artist_info(ArtistInfoService::new(ArtistInfoParts {
+                config_dir: config_dir.to_path_buf(),
+                settings: Arc::clone(&settings),
+                own_library: Arc::clone(&own_library),
+                last_fm: Arc::clone(&integrations.last_fm),
+                deezer: Arc::clone(&clients.deezer_metadata),
+                music_brainz: Arc::clone(&clients.music_brainz),
+                apple: Arc::clone(charts.top_songs.apple()),
+                music_graph: Arc::clone(radio.music_graph.store()),
+                hosts,
+            }));
+        }
+        navidrome.subsonic_proxy.set_local_upstream(library_server);
+        let backup_registry = Arc::new(BackupRegistry::with_defaults());
+        backup_registry.register_dir("artist-images");
+        backup_registry.register_dir("playlist-images");
+        backup_registry.register_dir("station-images");
+        {
+            let lib = own_library.clone();
+            let fallback_path = own_library.db_path();
+            backup_registry.register_store(
+                "library",
+                crate::services::own_library::service::LIBRARY_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || lib.live_store()),
+                    fallback_path,
+                },
+            );
+        }
+        {
+            let accts = accounts.clone();
+            let fallback_path = accounts.db_path();
+            backup_registry.register_store(
+                "accounts",
+                ACCOUNTS_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || accts.live_store()),
+                    fallback_path,
+                },
+            );
+            backup_registry.register_file(ACCOUNTS_KEY_FILE);
+        }
+        {
+            let ud = user_data.clone();
+            let fallback_path = user_data.db_path();
+            backup_registry.register_store(
+                "userdata",
+                USERDATA_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || ud.live_store()),
+                    fallback_path,
+                },
+            );
+        }
+        #[cfg(test)]
+        let backup_kdf = ScryptParams::FAST_TEST;
+        #[cfg(not(test))]
+        let backup_kdf = ScryptParams::PRODUCTION;
+        let backup = BackupService::new_with(
+            config_dir.clone(),
+            settings.clone(),
+            backup_registry,
+            Clock::system(),
+            backup_kdf,
+            Arc::new(BackupSeams::default()),
+        );
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
+        let manage = manage_service(
+            &settings,
+            &own_library,
+            &accounts,
+            &user_data,
+            &navidrome.family_pool_service,
+            &config_dir,
+            overrides.manage_library.clone(),
+            overrides.manage_clock.clone(),
+        );
+        if let Some(manage) = &manage {
+            manage
+                .engine
+                .set_plan_sets(Arc::new(crate::services::manage::merge::file_set));
+            manage.set_action_history(
+                stores.library_action_journal.clone(),
+                crate::services::manage::app_trash::shown_trash(&library_edits),
+            );
+        }
         let inner = AppInner {
             restart_tracker,
             settings,
@@ -5141,6 +6361,7 @@ impl AppState {
             explicit_backfill: genre_cover_jobs.explicit_backfill,
             update_host: Arc::new(UpdateHost::new(config_dir.join("update"), Clock::system())),
             places: Arc::new(PlaceIndex::new(config_dir.join("places.bin"))),
+            manage,
             lifetime,
             download_history: stores.download_history,
             download_concurrency: stores.download_concurrency,
@@ -5157,6 +6378,8 @@ impl AppState {
             held_files: std::sync::OnceLock::new(),
             list_changed: stores.list_changed.clone(),
             next_up_lists: Arc::new(crate::services::soulseek::next_up_lists::NextUpLists::new()),
+            album_fill_ins: crate::services::metadata::AlbumFillIns::new(),
+            outside_wait: crate::services::metadata::OutsideWait::new(),
             local_cover_cache: stores.local_cover_cache,
             radio_queues: stores.radio_queues,
             prefetch,
@@ -5164,6 +6387,10 @@ impl AppState {
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
             heard_samples: stores.heard_samples,
+            own_library,
+            backup,
+            accounts,
+            user_data,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
@@ -5179,6 +6406,11 @@ impl AppState {
             http: navidrome.http,
             subsonic_proxy: navidrome.subsonic_proxy,
             navidrome_identity: navidrome.navidrome_identity,
+            music_folder: navidrome.music_folder,
+            placement_gate,
+            gate_locks,
+            root_spawner: gate_spawner,
+            action_drivers,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),
@@ -5204,6 +6436,7 @@ impl AppState {
             ambient_palettes: Arc::new(crate::services::admin::AmbientPaletteService::new()),
             fetched_covers: Arc::new(crate::services::admin::FetchedCovers::new()),
             last_fm: integrations.last_fm,
+            album_notes: Arc::new(crate::services::album_notes::AlbumNotes::new(&config_dir)),
             last_fm_scrobbles: integrations.last_fm_scrobbles,
             listen_brainz: integrations.listen_brainz,
             notifications: integrations.notifications,
@@ -5224,6 +6457,8 @@ impl AppState {
             lidarr_track_fetcher: acquisition.lidarr_track_fetcher,
             lidarr_hearts: acquisition.lidarr_hearts,
             track_acquisition_queue: acquisition.track_acquisition_queue,
+            gate_parked_store: stores.gate_parked,
+            album_walks: stores.album_walks,
             acquisition_activity: acquisition.acquisition_activity,
             acquisition_tracker: acquisition.acquisition_tracker,
             song_finder: acquisition.song_finder,
@@ -5244,6 +6479,7 @@ impl AppState {
             last_fm_radio_warmup: radio.warmup,
             last_fm_radio_refresh_worker: radio.refresh_worker,
             radio_sources: radio.sources,
+            music_graph: radio.music_graph,
             song_radio: radio.song_radio,
             radio_outcomes: radio.outcomes,
             sonic_store: radio.sonic_store,
@@ -5280,7 +6516,10 @@ impl AppState {
             fingerprint_sweep_verifier: library_jobs.fingerprint_sweep_verifier,
             library_rescan,
             library_edits,
+            bad_copies: stores.bad_copies,
+            song_fix,
             library_health,
+            attention: Arc::new(crate::services::manage::attention::hub::AttentionHub::new()),
             imports: imports.service,
             family_vault: stores.family_vault,
             family_store: stores.family_store,
@@ -5307,6 +6546,7 @@ impl AppState {
             personal_library: navidrome.personal_library.clone(),
             family_write_gate: navidrome.family_write_gate.clone(),
             family_request_service: family_requests.service,
+            wanted_wake: crate::services::manage::release_worker::ReleaseWake::new(),
             family_events: family_requests.events,
             crash_reports: Arc::new(crate::services::crash_reports::store::CrashStore::open(
                 config_dir.join("crash-reports"),
@@ -5326,16 +6566,19 @@ impl AppState {
             library_index_started: AtomicBool::new(false),
         };
         inner.use_member_credentials();
-        let state = AppState {
-            inner: Arc::new(inner),
-        };
+        let state = AppState::over(inner);
         state.wire_family();
         state.wire_answers();
         state.wire_bpm();
         state.wire_crash_reports(false);
-        state
+        crate::services::manage::wanted_live::wire(&state, false);
+        (state, violation_guard)
     }
 }
+
+#[cfg(test)]
+#[path = "app_octo_mode_tests.rs"]
+mod octo_mode_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5472,12 +6715,22 @@ mod tests {
         );
     }
 
+    /// The state a server builds, with its config folder at `config` in place of `/app/config`.
+    fn built_in(config: &Path) -> AppState {
+        AppState::build(SettingsStore::from_env(
+            Vec::new(),
+            Some(config.join("settings.json")),
+        ))
+    }
+
     /// The restart tracker is built with the state, so it holds the values the process started
     /// with; a later change shows as pending.
-    #[test]
-    fn the_restart_tracker_snapshots_the_settings_the_state_was_built_with() {
+    #[tokio::test]
+    async fn the_restart_tracker_snapshots_the_settings_the_state_was_built_with() {
         let env = vec![("Subsonic__Url".to_string(), "http://navidrome:4533".to_string())];
-        let store = SettingsStore::from_env(env, None);
+        let config = tempfile::tempdir().expect("a temp dir");
+        let settings_path = config.path().join("settings.json");
+        let store = SettingsStore::from_env(env, Some(settings_path.clone()));
         let state = AppState::build(store);
         assert!(state.restart_tracker.pending(&*state.settings).is_empty());
         state
@@ -5487,17 +6740,15 @@ mod tests {
             state.restart_tracker.pending(&*state.settings),
             vec!["Subsonic:Url".to_string()]
         );
-        assert_eq!(
-            state.settings_writer.file_path(),
-            SettingsStore::default_settings_path()
-        );
+        assert_eq!(state.settings_writer.file_path(), settings_path);
     }
 
     /// The iTunes matches are flushed by a worker, and the Deezer metadata service and cover
     /// lookup share one client, and so one budget.
-    #[test]
-    fn the_metadata_clients_share_one_deezer_budget() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+    #[tokio::test]
+    async fn the_metadata_clients_share_one_deezer_budget() {
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         assert!(
             state
                 .workers
@@ -5532,9 +6783,10 @@ mod tests {
 
     /// The trash is emptied by its retention setting on every server: its sweep is registered with
     /// library actions off, and a test state, which must never delete trash on a timer, has none.
-    #[test]
-    fn the_trash_is_swept_on_every_server_and_never_by_a_test_state() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+    #[tokio::test]
+    async fn the_trash_is_swept_on_every_server_and_never_by_a_test_state() {
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         assert!(
             !state.settings.current().library_actions.enabled,
             "library actions are off"
@@ -5603,9 +6855,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_store_flushers_and_the_release_check_run_as_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+    #[tokio::test]
+    async fn the_store_flushers_and_the_release_check_run_as_workers() {
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "ExternalIdRegistry",
@@ -5629,7 +6882,8 @@ mod tests {
     /// sees the download service, and StarOnArrival is already listening to the tracker.
     #[tokio::test]
     async fn the_acquisition_pipeline_is_wired_with_its_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "AcquisitionWorker",
@@ -5713,7 +6967,8 @@ mod tests {
     /// hands its rebuilds to the warmup, and the stores share the external id registry.
     #[tokio::test]
     async fn the_radio_is_wired_with_its_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "LastFmRadioWarmupService",
@@ -5721,6 +6976,7 @@ mod tests {
             "SonicAnalysisWorker",
             "TransitionBpmBackfill",
             "RadioOutcomeStore",
+            "OpenMusicGraphUpdater",
         ] {
             assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
         }
@@ -5742,7 +6998,7 @@ mod tests {
         assert!(state.sonic_store.path().ends_with("sonic-features.json"));
         assert!(state.sonic_worker.transitions().stamps_ids());
         assert_eq!(state.sonic_worker.status().state, "Waiting");
-        assert_eq!(state.radio_sources.weights(None, false).len(), 5);
+        assert_eq!(state.radio_sources.weights(None, false).len(), 6);
         let token = state
             .last_fm_radio_stream_sessions
             .issue("alice", "or1", [("u", "alice")], None);
@@ -5785,14 +7041,19 @@ mod tests {
         );
     }
 
-    /// Library actions: the journal's flusher and both workers run, the journal sits beside
-    /// settings.json, and the Lidarr heart shares it.
+    /// Library actions: the action workers run, the journal uses its dedicated flusher thread
+    /// rather than a supervisor task, the journal sits beside settings.json, and the Lidarr heart
+    /// shares it.
     #[tokio::test]
     async fn library_actions_are_wired_with_their_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
+        assert!(
+            !names.iter().any(|n| n == "LibraryActionJournal"),
+            "journal flusher runs on its own thread, not WorkerSupervisor: {names:?}"
+        );
         for name in [
-            "LibraryActionJournal",
             "EditWrittenStore",
             "LibraryActionPlaylistWorker",
             "LibraryActionRatingWorker",
@@ -5833,11 +7094,61 @@ mod tests {
         assert!(!state.upgrade_sources.ready());
     }
 
+    /// A state that is dropped takes its services with it. One kept alive by a loop of strong holds
+    /// keeps its threads and the runtime it was built on, and so their open files, for good.
+    #[test]
+    fn a_dropped_state_leaves_no_service_behind() {
+        use octo_core::settings::ServerMode;
+
+        fn holders<T: ?Sized + Send + Sync + 'static>(service: &Arc<T>) -> Box<dyn Fn() -> usize> {
+            let service = Arc::downgrade(service);
+            Box::new(move || service.strong_count())
+        }
+
+        macro_rules! services_of {
+            ($state:expr, $($service:ident)+) => {
+                vec![$((stringify!($service), holders(&$state.$service))),+]
+            };
+        }
+
+        let mut left: Vec<String> = Vec::new();
+        for mode in [ServerMode::Navidrome, ServerMode::Octo] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let services = runtime.block_on(async {
+                let mut settings = AppSettings::default();
+                settings.server.mode = mode;
+                let state = AppState::for_tests(settings);
+                services_of!(
+                    state,
+                    settings own_library placement_gate accounts user_data action_drivers
+                    library_action_executor library_action_journal library_identity_sweep library_edits
+                    library_health local_library library_index family_pool_service family_request_service
+                    song_fix external_id_registry download_service lidarr_track_fetcher lidarr_hearts
+                    track_acquisition_queue heart_acquisition_coordinator upgrade_queue upgrade_worker
+                    song_finder imports prefetch music_metadata library_snapshot edit_written
+                    album_rule library_rescan attention song_radio generated_playlists last_fm_radio_state
+                )
+            });
+            drop(runtime);
+            left.extend(
+                services
+                    .iter()
+                    .filter(|(_, holders)| holders() > 0)
+                    .map(|(name, holders)| format!("{mode:?} {name} ({})", holders())),
+            );
+        }
+        assert!(left.is_empty(), "still held: {left:?}");
+    }
+
     /// The genre backfill and the cover upgrade: their stores flush and their workers run
     /// as workers, and the handler-test state keeps their runs in memory.
     #[tokio::test]
     async fn the_genre_backfill_and_the_cover_upgrade_are_wired_with_their_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "GenreBackfillStore",
@@ -5864,7 +7175,8 @@ mod tests {
     /// hearts already use.
     #[tokio::test]
     async fn the_queues_and_sweeps_are_wired_with_their_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "NoticeQueue",
@@ -5923,6 +7235,24 @@ mod tests {
         assert_eq!(state.upgrade_worker.running(), 0);
     }
 
+    /// The production build hands the own library's one-time `missing_kind` fill the real trash
+    /// notes; the test build leaves that first-set-wins slot to the test.
+    #[tokio::test]
+    async fn the_production_build_wires_the_trash_notes_and_the_test_build_leaves_them() {
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
+        assert!(
+            state.own_library.has_trash_notes(),
+            "the one-time missing kind fill reads the real trash notes"
+        );
+        assert!(
+            !AppState::for_tests(AppSettings::default())
+                .own_library
+                .has_trash_notes(),
+            "a test state leaves the slot for its test"
+        );
+    }
+
     /// A download Octo kept on its sound alone is told to the review sweep, which re-checks Octo's
     /// downloads once an account is connected.
     #[tokio::test]
@@ -5934,9 +7264,10 @@ mod tests {
     }
 
     /// With Family off nothing of it runs: no worker, no key file, no family file written.
-    #[test]
-    fn family_off_starts_nothing() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+    #[tokio::test]
+    async fn family_off_starts_nothing() {
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         assert!(!names.iter().any(|n| n == "FamilyStore"), "{names:?}");
 
@@ -6021,10 +7352,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let watching = tokio::spawn(watch_for_family(
-            Arc::downgrade(&state.inner),
-            CancellationToken::new(),
-        ));
+        let watching = tokio::spawn(watch_for_family(state.downgrade(), CancellationToken::new()));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(worker_count(&state, "FamilyStore"), 0);
         let mut on = state.settings.current().as_ref().clone();
@@ -6060,7 +7388,7 @@ mod tests {
             ));
         state.watch_family_switch();
         assert_eq!(worker_count(&state, "LibraryIndex"), 1);
-        state.inner.start_library_index();
+        state.start_library_index();
         assert_eq!(worker_count(&state, "LibraryIndex"), 1, "read once");
     }
 

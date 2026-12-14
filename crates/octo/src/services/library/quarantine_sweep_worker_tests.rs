@@ -1,6 +1,12 @@
 //! The trash sweep worker over real folders: on every server, over both roots, on its schedule,
 //! and through a stop.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 
 use chrono::TimeDelta;
@@ -69,12 +75,28 @@ impl Fixture {
     }
 
     fn worker_over(&self, roots: TrashRoots) -> QuarantineSweepWorker {
+        use crate::services::common::music_folder::MusicFolder;
+        use crate::services::gate::{Locks, PlacementGate, RootSpawner};
+
+        let mut settings = (*self.settings.current()).clone();
+        if let Some(members) = &roots.members {
+            settings.family.members_path = members.clone();
+        }
+        self.settings.set(settings);
+        let locks = Locks::new();
+        let token = CancellationToken::new();
+        let spawner = RootSpawner::new(locks.clone(), token.clone());
+        let music_folder = MusicFolder::new(&self.settings);
+        music_folder.set_for_tests(&roots.music);
+        let placement_gate =
+            PlacementGate::new(Arc::clone(&self.settings), music_folder, locks, spawner, token);
         QuarantineSweepWorker::new(QuarantineSweepParts {
             quarantine: Arc::clone(&self.quarantine),
             journal: Arc::new(LibraryActionJournal::new()),
             missing_rows: Arc::clone(&self.missing_rows),
             settings: Arc::clone(&self.settings),
             roots: Arc::new(move || roots.clone()),
+            placement_gate,
         })
     }
 }
@@ -289,7 +311,7 @@ async fn one_root_failing_does_not_stop_the_other() {
     assert!(!Path::new(&old).exists(), "the members' trash was still swept");
 }
 
-/// A stop during a tick lets that tick's sweep finish, and the worker then returns.
+/// A stop firing before the gate check cancels the pending sweep and the worker returns cleanly.
 #[tokio::test(start_paused = true)]
 async fn a_stop_during_a_tick_lets_the_sweep_finish_and_the_worker_returns() {
     let f = fixture(retention(30));
@@ -310,8 +332,8 @@ async fn a_stop_during_a_tick_lets_the_sweep_finish_and_the_worker_returns() {
         .expect("joined")
         .expect("no error");
     assert!(
-        !Path::new(&old).exists(),
-        "the held tick's sweep finished after the stop"
+        Path::new(&old).is_dir(),
+        "a stop before the gate pass cancels the sweep without deleting files"
     );
     assert_eq!(*ticks.borrow(), 1);
 }
@@ -389,4 +411,184 @@ async fn the_after_sweep_step_hears_every_day_folder_a_tick_deleted() {
     assert!(!Path::new(&members_old).exists());
     assert_eq!(report.folders.len(), 2, "{report:?}");
     assert_eq!(calls.lock().as_slice(), std::slice::from_ref(&report.folders));
+}
+
+/// In Octo mode the timed sweep deletes nothing, whatever the retention; Empty trash takes every
+/// age from both roots.
+#[tokio::test]
+async fn an_octo_server_keeps_old_trash_until_empty_trash() {
+    use octo_core::settings::{ServerMode, ServerSettings};
+
+    let f = fixture(AppSettings {
+        server: ServerSettings {
+            mode: ServerMode::Octo,
+            ..Default::default()
+        },
+        ..retention(30)
+    });
+    let old = trashed_day(&f.music, 400, "");
+    let today = trashed_day(&f.members, 0, "");
+    let worker = f.worker(true);
+
+    let report = worker.tick(&CancellationToken::new()).await;
+    assert_eq!(report, TickReport::default());
+    assert!(Path::new(&old).exists(), "nothing leaves the trash on its own");
+
+    let emptied = worker.empty_all().await;
+    assert!(!Path::new(&old).exists(), "the old day folder is gone");
+    assert!(!Path::new(&today).exists(), "today's too, in the members' folder");
+    assert_eq!(emptied.folders.len(), 2, "{emptied:?}");
+    assert!(emptied.failed.is_empty(), "{emptied:?}");
+}
+
+/// Retention 0 keeps the trash for the timed sweep; Empty trash still takes today's, and the
+/// after-sweep step hears it.
+#[tokio::test]
+async fn empty_trash_takes_todays_trash_whatever_the_retention() {
+    let f = fixture(retention(0));
+    let today = trashed_day(&f.music, 0, "");
+    let (step, calls) = recorder();
+    let worker = f.worker(false).with_after_sweep(step);
+
+    assert!(worker.tick(&CancellationToken::new()).await.folders.is_empty());
+    assert!(Path::new(&today).exists());
+    let emptied = worker.empty_all().await;
+    assert_eq!(emptied.folders.len(), 1, "{emptied:?}");
+    assert!(!Path::new(&today).exists());
+    assert_eq!(
+        calls.lock().last().map(Vec::len),
+        Some(1),
+        "the after-sweep step ran"
+    );
+}
+
+/// Empty trash waits for a running sweep: the timed sweep keeps the sweep lock through its work,
+/// and Empty trash runs after it, over what the timed sweep left.
+#[tokio::test]
+async fn empty_trash_waits_for_a_running_sweep() {
+    let f = fixture(retention(30));
+    let old = trashed_day(&f.music, 400, "");
+    let today = trashed_day(&f.music, 0, "");
+    let worker = Arc::new(f.worker(false));
+    let held = worker.hold_next_sweep();
+    let ticking = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move { worker.tick(&CancellationToken::new()).await }
+    });
+
+    held.reached.await.expect("the timed sweep is held");
+    assert!(worker.is_sweeping(), "the held sweep keeps the lock");
+    let emptying = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move { worker.empty_all().await }
+    });
+    held.release.send(()).expect("released");
+
+    let ticked = ticking.await.expect("joined");
+    let emptied = emptying.await.expect("joined");
+    assert_eq!(ticked.folders, vec![old.clone()], "{ticked:?}");
+    assert_eq!(emptied.folders, vec![today.clone()], "{emptied:?}");
+    assert!(ticked.failed.is_empty() && emptied.failed.is_empty());
+    assert!(!worker.is_sweeping());
+}
+
+#[tokio::test]
+async fn closed_gate_refuses_to_sweep_trash() {
+    use std::path::PathBuf;
+
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{Locks, PlacementGate, RootSpawner, Target};
+
+    let f = fixture(retention(30));
+    let old = trashed_day(&f.music, 400, "");
+    let locks = Locks::new();
+    let token = CancellationToken::new();
+    let spawner = RootSpawner::new(locks.clone(), token.clone());
+    let music_folder = MusicFolder::new(&f.settings);
+    music_folder.set_for_tests(&f.music);
+    let placement_gate = PlacementGate::new(Arc::clone(&f.settings), music_folder, locks, spawner, token);
+    let checker = Arc::new(ScriptedChecker::new(
+        PathBuf::from(&f.music),
+        PathBuf::from(&f.members),
+    ));
+    checker.set_wait(Target::MusicRoot, "The music folder is detached.", false);
+    placement_gate.set_checker(checker);
+
+    let roots = TrashRoots {
+        music: f.music.clone(),
+        members: None,
+    };
+    let worker = QuarantineSweepWorker::new(QuarantineSweepParts {
+        quarantine: Arc::clone(&f.quarantine),
+        journal: Arc::new(LibraryActionJournal::new()),
+        missing_rows: Arc::clone(&f.missing_rows),
+        settings: Arc::clone(&f.settings),
+        roots: Arc::new(move || roots.clone()),
+        placement_gate,
+    });
+
+    let report = worker.tick(&CancellationToken::new()).await;
+    assert!(Path::new(&old).is_dir(), "closed gate must leave trash untouched");
+    assert!(report.folders.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(report.failed[0].contains("detached"), "{report:?}");
+}
+
+#[tokio::test]
+async fn stop_cancels_in_flight_gate_check_promptly() {
+    use std::path::PathBuf;
+
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{Locks, PlacementGate, RootSpawner, Target};
+
+    let f = fixture(retention(30));
+    let old = trashed_day(&f.music, 400, "");
+    let locks = Locks::new();
+    let token = CancellationToken::new();
+    let spawner = RootSpawner::new(locks.clone(), token.clone());
+    let music_folder = MusicFolder::new(&f.settings);
+    music_folder.set_for_tests(&f.music);
+    let placement_gate = PlacementGate::new(Arc::clone(&f.settings), music_folder, locks, spawner, token);
+    let checker = Arc::new(ScriptedChecker::new(
+        PathBuf::from(&f.music),
+        PathBuf::from(&f.members),
+    ));
+    let gate_hold = checker.hold_next(Target::MusicRoot);
+    placement_gate.set_checker(checker);
+
+    let roots = TrashRoots {
+        music: f.music.clone(),
+        members: None,
+    };
+    let worker = Arc::new(QuarantineSweepWorker::new(QuarantineSweepParts {
+        quarantine: Arc::clone(&f.quarantine),
+        journal: Arc::new(LibraryActionJournal::new()),
+        missing_rows: Arc::clone(&f.missing_rows),
+        settings: Arc::clone(&f.settings),
+        roots: Arc::new(move || roots.clone()),
+        placement_gate,
+    }));
+
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let stop = stop.clone();
+        async move { worker.tick(&stop).await }
+    });
+
+    gate_hold.wait_entered().await;
+    stop.cancel();
+
+    let report = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("tick must abort gate check immediately when stopping fires")
+        .expect("joined");
+    gate_hold.release();
+    assert_eq!(report, TickReport::default());
+    assert!(
+        Path::new(&old).is_dir(),
+        "cancelled gate check must leave trash untouched"
+    );
 }

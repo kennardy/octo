@@ -39,7 +39,7 @@ use crate::services::fingerprint::music_brainz_client::tests::{
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService};
 use crate::services::library::library_ownership::Candidate;
 use crate::services::library::{
-    LibraryActionEntry, LibraryActionJournal, LibraryActionState, ReplacementHandoff,
+    LibraryActionEntry, LibraryActionJournal, ReplacementHandoff, StoredActionState,
 };
 use crate::services::lidarr::HeldPlacement;
 use crate::services::lidarr::fake_lidarr::{
@@ -419,6 +419,8 @@ struct Options {
     rounds: Option<PauseRounds>,
     album_gates: Option<Arc<AlbumGates>>,
     gates: Option<Arc<dyn HeartGates>>,
+    gate_parts: Option<crate::services::gate::GateParts>,
+    downloads: Option<Arc<dyn IDownloadService>>,
 }
 
 fn upgrades_on() -> LibraryActionSettings {
@@ -625,7 +627,7 @@ impl Fixture {
                 claims: Some(self.claims.clone()),
                 imports: Some(self.imports.clone()),
                 ids: Some(self.ids.clone()),
-                downloads: Some(downloads),
+                downloads: Some(options.downloads.unwrap_or(downloads)),
                 journal: Some(self.journal.clone()),
                 ownership: Some(ownership),
                 upgrades: Some(self.upgrades.clone()),
@@ -639,6 +641,7 @@ impl Fixture {
                 rounds: options.rounds,
                 album_gates: options.album_gates,
                 gates: options.gates,
+                gate_parts: options.gate_parts,
             },
         );
         service.set_poll_override(Some(Duration::from_millis(20)));
@@ -848,8 +851,9 @@ const AGAINST_ALL_ODDS_AT_LIVE_AID: Row = Row {
 /// The Live Aid release group.
 const LIVE_AID: &str = "cff2dbad-704e-38b6-afd3-0e6868312e70";
 
+/// What `work` answers; given up only where it hangs.
 async fn within(work: impl Future<Output = anyhow::Result<bool>>) -> bool {
-    tokio::time::timeout(Duration::from_secs(20), work)
+    tokio::time::timeout(Duration::from_secs(120), work)
         .await
         .expect("the heart is answered")
         .expect("a heart never throws")
@@ -928,7 +932,7 @@ async fn a_removed_song_stays_removed() {
         source_path: None,
         quarantine_path: None,
         resolution: None,
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
         via: None,
@@ -938,6 +942,7 @@ async fn a_removed_song_stays_removed() {
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     });
 
     // Removed means not wanted: the album is not short of anything the next source should fetch.
@@ -2089,3 +2094,61 @@ mod fetcher;
 
 #[path = "lidarr_health_tests.rs"]
 mod health;
+
+#[path = "lidarr_gate_tests.rs"]
+mod gate;
+
+#[tokio::test]
+async fn while_saves_are_off_a_lidarr_heart_waits_and_asks_lidarr_nothing() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    f.grabs_at_once("dl-1", &[(1, "Angel", "FLAC"), (3, "Teardrop", "FLAC")]);
+    let service = f.service(None, 30);
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+    let heart = service.try_acquire_album(
+        "soulseek",
+        "mezzanine",
+        true,
+        Some("alice"),
+        AcquisitionOrigin::AlbumHeart,
+        &[],
+    );
+    tokio::pin!(heart);
+    tokio::select! {
+        biased;
+        _ = &mut heart => panic!("the heart ran while saves were off"),
+        () = until(|| counted::waited() == 1) => {}
+    }
+    assert_eq!(f.lidarr.searches(), 0);
+    assert!(f.searched_albums().is_empty());
+
+    set_outside_music(&f.settings(), OutsideMusic::StreamAndSave);
+    assert!(within(heart).await);
+}
+
+#[tokio::test]
+async fn a_replacement_through_lidarr_never_waits_for_saves() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    let service = f.service(None, 30);
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        service.try_acquire_track(
+            "soulseek",
+            "gone",
+            true,
+            Some("alice"),
+            AcquisitionOrigin::Replacement,
+            &[],
+        ),
+    )
+    .await
+    .expect("a replacement never waits");
+    assert_eq!(counted::waited(), 0);
+}

@@ -38,15 +38,16 @@ use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::library_edit_service::{LibraryEditOutcome, LibraryEditService};
 use super::library_review_sweep_worker::{IReviewSweepVerifier, identity_not_ready_line};
 use super::library_snapshot::LibrarySnapshot;
-use super::navidrome_song_path_resolver::{Candidate, NavidromeSongPathResolver, PathSource};
 use super::notice_queue::set_aside;
-use super::quality_upgrade_worker::compare_ordinal;
+use super::quality_upgrade_worker::{LibrarySongRow, compare_ordinal};
 use super::stamp_written::same_second;
 use super::version_check::{self, KeptCover, KeptVersion, VersionInput, VersionSources};
 use crate::services::common::IAcquisitionActivity;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::fingerprint::MusicBrainzClient;
+use crate::services::gate::library_read::open_tags;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::state_file;
 
 // ---- what the check needs, behind seams so tests need no Navidrome, fpcalc or MusicBrainz ----
@@ -117,7 +118,7 @@ pub trait RecordingFactsLookup: Send + Sync {
 /// proves it. With Family on, only the shared library.
 pub struct SnapshotSweepLibrary {
     pub snapshot: Arc<LibrarySnapshot>,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub scope: Option<ScopeResolver>,
 }
 
@@ -163,24 +164,18 @@ impl IdentitySweepLibrary for SnapshotSweepLibrary {
     }
 
     fn locate(&self, song: &SweepSong) -> Option<String> {
-        let candidate = Candidate {
+        let row = LibrarySongRow {
             id: song.id.clone(),
-            raw_path: Some(song.path.clone()),
+            path: song.path.clone(),
             library_path: song.library_path.clone(),
             size: song.size,
             title: song.title.clone(),
             artist: song.artist.clone(),
-            album: song.album.clone(),
+            album: Some(song.album.clone()),
             suffix: song.suffix.clone(),
-            duration: None,
-            source: PathSource::NativeApi,
-            missing: false,
-            album_artist: None,
-            library_id: None,
+            ..LibrarySongRow::default()
         };
-        self.resolver
-            .verify(&candidate, &self.resolver.music_root(), true)
-            .map(|file| file.absolute_path)
+        self.resolver.verify_row(&row).map(|file| file.absolute_path)
     }
 }
 
@@ -835,7 +830,7 @@ impl LibraryIdentitySweep {
                 .map(|(id, path, stamp)| {
                     let same = !path.is_empty() && stamp_of(&path).is_some_and(|now| now == stamp);
                     let other = same
-                        .then(|| TagFile::open(&path).ok().as_ref().and_then(other_names_of))
+                        .then(|| open_tags(&path).ok().as_ref().and_then(other_names_of))
                         .flatten();
                     (id, stamp, other)
                 })
@@ -1444,7 +1439,7 @@ impl LibraryIdentitySweep {
         );
         let user = unattended
             .roster()?
-            .keeper(settings.subsonic.admin_username.as_deref())?;
+            .keeper(self.settings.marks_admin().as_deref())?;
         let policy = LibraryActionPolicy::for_run(
             &RunCaller::Unattended {
                 as_user: Some(user.clone()),
@@ -1531,7 +1526,7 @@ impl LibraryIdentitySweep {
 
     /// Every song with something found, whatever its file is now. Worked out again only when
     /// the state changed: it reads every kept song and every copy beside it.
-    fn listed(&self) -> Arc<Vec<TagFinding>> {
+    pub(crate) fn listed(&self) -> Arc<Vec<TagFinding>> {
         let version = self.store.read_versioned(|_| ()).0;
         if let Some((at, listed)) = self.listed.lock().as_ref()
             && *at == version
@@ -1702,7 +1697,7 @@ fn listed_recording(recording: &AcoustIdRecording) -> NamedRecording {
 
 /// The file's tags the check reads, and its artist; None when it cannot be opened.
 fn read_tags(path: &str) -> Option<(String, FileTags)> {
-    let mut file = TagFile::open(path).ok()?;
+    let mut file = open_tags(path).ok()?;
     let artist = file.performers().join("; ");
     let recording_id = extras::read_recording_id(&mut file);
     Some((

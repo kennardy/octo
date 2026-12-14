@@ -23,7 +23,6 @@ use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use super::family_store::FamilyStore;
-use super::navidrome_admin::NavidromeAdmin;
 use super::vault::FamilyVault;
 use crate::services::admin::sign_in_throttle::trim_oldest;
 
@@ -712,7 +711,7 @@ impl MemberBridge {
     /// for this member less than [`REPAIR_EVERY`] ago, or it failed).
     pub async fn after_refusal(
         &self,
-        admin: &NavidromeAdmin,
+        admin: &dyn super::family_service::MemberAccounts,
         store: &FamilyStore,
         vault: &FamilyVault,
         user: &str,
@@ -746,9 +745,9 @@ impl MemberBridge {
     }
 }
 
-/// Sets a new hidden password for a member in Navidrome and keeps it (sealed). Answers it.
+/// Sets a new hidden password for a member in the active account backend and keeps it (sealed).
 pub async fn repair(
-    admin: &NavidromeAdmin,
+    admin: &dyn super::family_service::MemberAccounts,
     store: &FamilyStore,
     vault: &FamilyVault,
     user: &str,

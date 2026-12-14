@@ -63,7 +63,7 @@ async fn navidrome() -> MockServer {
 
 struct Rig {
     _navidrome: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -92,7 +92,7 @@ async fn rig_with(family: bool) -> Rig {
     );
     Rig {
         _navidrome: server,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }
@@ -1026,6 +1026,98 @@ async fn the_lists_and_their_songs_follow_for() {
     assert_eq!(rig.list_names("alice"), ["Mine"]);
 }
 
+/// [`rig`] in Octo mode: the settings still name the fake Navidrome, and three accounts exist.
+async fn rig_octo() -> Rig {
+    let server = navidrome().await;
+    let state = AppState::for_tests_with(
+        AppSettings {
+            server: octo_core::settings::ServerSettings {
+                mode: octo_core::settings::ServerMode::Octo,
+                ..Default::default()
+            },
+            subsonic: SubsonicSettings {
+                url: Some(server.uri()),
+                admin_username: Some("admin".into()),
+                admin_password: Some("synthetic".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TestServices::default(),
+    );
+    state.settings.fix_startup_mode();
+    for (name, admin) in [("alice", true), ("bob", false), ("carl", false)] {
+        state
+            .accounts
+            .create_user(crate::services::accounts::CreateUserInput {
+                username: name.to_string(),
+                password: "ImportPass123".to_string(),
+                display_name: name.to_uppercase(),
+                email: format!("{name}@example.com"),
+                is_admin: admin,
+                roles: crate::services::accounts::UserRoles::default(),
+                library_ids: vec![1],
+            })
+            .await
+            .expect("an account");
+    }
+    Rig {
+        _navidrome: server,
+        app: app((*state).clone()),
+        state,
+    }
+}
+
+#[tokio::test]
+async fn octo_mode_imports_list_people_from_accounts_and_ask_no_navidrome() {
+    let rig = rig_octo().await;
+    let asked = rig
+        ._navidrome
+        .received_requests()
+        .await
+        .map_or(0, |all| all.len());
+    let token = rig.sign_in("alice");
+    let auth = Rig::auth(&token);
+
+    let people = send(&rig.app, Method::GET, "/api/admin/imports/people", &auth, None).await;
+    assert_eq!(people.status, StatusCode::OK, "{}", people.text());
+    let listed = people.json();
+    let names: Vec<&str> = listed["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .map(|user| user["username"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["alice", "bob", "carl"]);
+    assert_eq!(people.json()["problem"], serde_json::Value::Null);
+
+    let for_bob = send(&rig.app, Method::GET, "/api/admin/imports?for=bob", &auth, None).await;
+    assert_eq!(for_bob.status, StatusCode::OK, "{}", for_bob.text());
+    assert_eq!(for_bob.json()["user"], "bob");
+    let nobody = send(
+        &rig.app,
+        Method::GET,
+        "/api/admin/imports?for=nobody",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(nobody.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        nobody.json()["error"],
+        "There is no user named nobody on this server."
+    );
+
+    assert_eq!(
+        rig._navidrome
+            .received_requests()
+            .await
+            .map_or(0, |all| all.len()),
+        asked,
+        "Navidrome was not asked"
+    );
+}
+
 /// A Family member who adds songs at once.
 fn family_member(name: &str) -> crate::services::family::Member {
     crate::services::family::Member {
@@ -1146,7 +1238,8 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         TestServices::default(),
     );
     let settings = state.settings.clone();
-    Arc::get_mut(&mut state.inner)
+    state
+        .services_mut()
         .expect("nothing else holds a fresh test state")
         .acoust_id = Arc::new(AcoustIdClient::with_built_in_key(
         Arc::new(AcoustIdRateLimitHandler::new(
@@ -1155,7 +1248,7 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         settings,
         Some("octo-key"),
     ));
-    let app = app(state.clone());
+    let app = app((*state).clone());
     let token = state.browse_sessions.create("alice");
     let auth = [("X-Octo-Browse-Token", token.as_str()), ("X-Octo-Admin", "1")];
 
@@ -1178,4 +1271,80 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         .await
         .json();
     assert!(page["overview"].get("acoustIdKey").is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn auto_refresh_toggles_only_for_public_link_lists() {
+    let rig = rig().await;
+    let token = rig.sign_in("alice");
+    let auth = Rig::auth(&token);
+
+    let pasted = send(
+        &rig.app,
+        Method::POST,
+        "/api/admin/imports/text",
+        &auth,
+        Some(TWO_SONGS),
+    )
+    .await
+    .json();
+    let manual_id = pasted["listId"].as_str().unwrap();
+    let refused = send(
+        &rig.app,
+        Method::POST,
+        &format!("/api/admin/imports/lists/{manual_id}/auto-refresh"),
+        &auth,
+        Some(r#"{"on":true}"#),
+    )
+    .await
+    .json();
+    assert_eq!(refused["ok"], false);
+
+    rig.state
+        .imports
+        .store()
+        .save(crate::services::imports::ImportList {
+            id: "link-playlist-sp1".into(),
+            owner: "alice".into(),
+            name: "Daily Mix".into(),
+            source: crate::services::imports::import_models::import_sources::LINK.into(),
+            source_ref: Some("https://open.spotify.com/playlist/sp1".into()),
+            ..Default::default()
+        });
+    let on = send(
+        &rig.app,
+        Method::POST,
+        "/api/admin/imports/lists/link-playlist-sp1/auto-refresh",
+        &auth,
+        Some(r#"{"on":true}"#),
+    )
+    .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.text());
+    assert_eq!(on.json()["ok"], true);
+    let detail = send(
+        &rig.app,
+        Method::GET,
+        "/api/admin/imports/lists/link-playlist-sp1",
+        &auth,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(detail["list"]["autoRefresh"], true);
+
+    let off = get(
+        &rig.app,
+        "/rest/importAction.view?u=alice&t=good&s=salt&v=1.16.1&c=test&action=autoRefresh&id=link-playlist-sp1&on=false",
+    )
+    .await
+    .json();
+    assert_eq!(off["subsonic-response"]["importAction"]["ok"], true);
+    assert!(
+        !rig.state
+            .imports
+            .store()
+            .get("alice", "link-playlist-sp1")
+            .unwrap()
+            .auto_refresh
+    );
 }

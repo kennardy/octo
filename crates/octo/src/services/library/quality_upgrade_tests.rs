@@ -1,6 +1,12 @@
 //! The weekly upgrade trickles lossy songs through Better quality while nothing else is
 //! downloading (#70), and the download pipeline hands the upgrade search on.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,7 +20,9 @@ use parking_lot::Mutex;
 use super::*;
 use crate::services::common::{AcquisitionActivity, AcquisitionWorker, TrackAcquisitionQueue};
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService};
+use crate::services::library::NavidromePlaylistApi;
 use crate::services::library::ReplacementHandoff;
+use crate::services::library::library_api::NavidromeLibraryApi;
 use crate::services::notifications::NotificationService;
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -152,7 +160,9 @@ async fn the_worker_hands_the_source_and_upgrade_search_to_the_download() {
         true,
         None,
     );
-    let path = completion.wait().await;
+    let path = completion
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await;
     stopping.cancel();
     let _ = running.await;
     assert_eq!(
@@ -608,11 +618,11 @@ fn weekly_run_as_octo_builds_it(
         store.clone(),
         crate::services::library::library_action_test_support::executor(&settings, Default::default()),
         Arc::new(AcquisitionActivity::new(Arc::new(TrackAcquisitionQueue::new()))),
-        Arc::new(NavidromePlaylistApi::new(
+        NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(
             http,
             identity.clone(),
             settings.clone(),
-        )),
+        ))),
         identity,
         settings.clone(),
         None,
@@ -1114,4 +1124,30 @@ async fn quality_upgrades_keep_to_the_shared_library() {
     }
     let walked = worker_with(false, &[]).list_songs().await;
     assert_eq!(walked.songs.len(), 2);
+}
+
+#[tokio::test]
+async fn while_saves_are_off_the_weekly_upgrade_takes_nothing_and_says_why() {
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let (worker, calls) = worker(7, true, None);
+    set_outside_music(&worker.settings, OutsideMusic::StreamOnly);
+
+    assert_eq!(worker.tick().await, Tick::Off);
+    assert_eq!(calls.list.load(Ordering::SeqCst), 0);
+    let status = worker.status();
+    assert_eq!(
+        status.off.as_deref(),
+        Some("Outside music is Stream only, so this server doesn't save songs found online.")
+    );
+    assert_eq!(status.off_tab.as_deref(), Some("search/outside-music"));
+    set_outside_music(&worker.settings, OutsideMusic::Off);
+    assert_eq!(
+        worker.status().off.as_deref(),
+        Some("Outside music is off, so this server doesn't save songs found online.")
+    );
+
+    set_outside_music(&worker.settings, OutsideMusic::StreamAndSave);
+    assert_ne!(worker.tick().await, Tick::Off);
 }

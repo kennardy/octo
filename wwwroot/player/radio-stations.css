@@ -1,0 +1,40 @@
+/* Radio stations: Live radio's ring mark beside each station, the stream host and home page
+ * under its name, Listen as the labeled action and edit and delete as quiet icons; Octo's own
+ * stations keep the same column so every Listen lines up. Listen keeps one width through
+ * Connecting, Pause and Try again, here and on Live radio. */
+
+.rs-art {
+  background:
+    radial-gradient(circle at 50% 50%, var(--accent) 0 3px, transparent 4px),
+    radial-gradient(circle at 50% 50%, transparent 0 8px, var(--accent-rim) 9px 10px, transparent 11px),
+    radial-gradient(circle at 50% 50%, transparent 0 14px, var(--rim) 15px 16px, transparent 17px),
+    var(--glass);
+}
+.rs-row.is-live { background: var(--shade); }
+.rs-row .pp-title { min-height: 19px; }
+.btn.rs-listen { min-width: 118px; flex-shrink: 0; }
+.rs-listen .ic { width: 14px; height: 14px; }
+.rs-spin {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-top-color: currentColor;
+  animation: spin 850ms linear infinite;
+}
+.rs-tools-gap { display: inline-block; width: 74px; }
+.rs-home { display: inline-flex; align-items: center; }
+
+@media (pointer: coarse) {
+  .rs-tools-gap { width: 90px; }
+  .rs-listen,
+  .rs-page .back-btn { min-height: 44px; }
+  .rs-row .pp-meta { align-items: center; }
+  .rs-row .pp-text { overflow: visible; }
+  .rs-row .pp-meta { clip-path: inset(-26px 0 -26px 15px); }
+  .rs-home::after { content: ''; position: absolute; left: 0; bottom: -4px; width: max(100%, 44px); height: 46px; }
+}
+@media (max-width: 640px) {
+  .rs-tools-gap { display: none; }
+}

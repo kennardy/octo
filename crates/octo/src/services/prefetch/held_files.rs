@@ -24,6 +24,7 @@ use super::convert_rules::GateClient;
 use crate::services::family::{
     FamilyCaller, LibraryIndex, LibraryScope, LibraryWriteGate, ScopeResolver, audio_gate,
 };
+use crate::services::gate::library_read::open_tags;
 use crate::services::library::navidrome_song_list;
 use crate::services::local::{ILocalLibraryService, KeptFile};
 use crate::services::sonic::{NextPlay, RowBpm};
@@ -99,6 +100,53 @@ pub struct ServeInputs<'a> {
     /// The video the next play starts on (a row: the routing snapshot's; the stream path: the
     /// video its play is bound to, else the snapshot's). None for a song with no routing.
     pub next_video: Option<&'a str>,
+}
+
+/// Owned snapshot of [`ServeInputs`] so `candidate_blocking` can evaluate `check_disk: true` on a
+/// blocking pool thread without holding references across a `'static` spawn.
+struct OwnedServeInputs {
+    user: Option<String>,
+    caller: Option<FamilyCaller>,
+    octo_app: bool,
+    prefetch_on: bool,
+    lossless: bool,
+    client: GateClient,
+    lossless_timeout_zero: bool,
+    play_target: bool,
+    check_disk: bool,
+    next_video: Option<String>,
+}
+
+impl OwnedServeInputs {
+    fn from_borrowed(inputs: &ServeInputs<'_>) -> Self {
+        Self {
+            user: inputs.user.map(str::to_string),
+            caller: inputs.caller.cloned(),
+            octo_app: inputs.octo_app,
+            prefetch_on: inputs.prefetch_on,
+            lossless: inputs.lossless,
+            client: inputs.client,
+            lossless_timeout_zero: inputs.lossless_timeout_zero,
+            play_target: inputs.play_target,
+            check_disk: inputs.check_disk,
+            next_video: inputs.next_video.map(str::to_string),
+        }
+    }
+
+    fn as_borrowed(&self) -> ServeInputs<'_> {
+        ServeInputs {
+            user: self.user.as_deref(),
+            caller: self.caller.as_ref(),
+            octo_app: self.octo_app,
+            prefetch_on: self.prefetch_on,
+            lossless: self.lossless,
+            client: self.client,
+            lossless_timeout_zero: self.lossless_timeout_zero,
+            play_target: self.play_target,
+            check_disk: self.check_disk,
+            next_video: self.next_video.as_deref(),
+        }
+    }
 }
 
 /// A copy fetched ahead and not taken by a heart, with the video it was judged against.
@@ -180,6 +228,7 @@ impl HeldSources for AppSources {
         id: &str,
         check_disk: bool,
     ) -> Option<KeptFile> {
+        // Non-waiting read: returns None immediately while mappings are loading or failed.
         self.local.kept_version(user, provider, id, check_disk)
     }
 
@@ -372,11 +421,45 @@ impl HeldFiles {
         }
     }
 
+    /// Runs [`Self::candidate`] on a blocking pool thread when `inputs.check_disk` is true so sync
+    /// disk stats never run on a Tokio runtime worker thread. Bounded by `Gate:PlacementCheckMs`:
+    /// if a hung mount stalls the stat past the budget, answers `None` so the stream falls back to
+    /// its other choices immediately. When `inputs.check_disk` is false, runs inline with no I/O.
+    pub async fn candidate_blocking(
+        self: &Arc<Self>,
+        inputs: &ServeInputs<'_>,
+        provider: &str,
+        id: &str,
+    ) -> Option<Candidate> {
+        if !inputs.check_disk {
+            return self.candidate(inputs, provider, id);
+        }
+        let owned = OwnedServeInputs::from_borrowed(inputs);
+        let held = Arc::clone(self);
+        let provider = provider.to_string();
+        let id = id.to_string();
+        let budget = self.parts.settings.current().gate.placement_check();
+        let join = tokio::task::spawn_blocking(move || {
+            let borrowed = owned.as_borrowed();
+            held.candidate(&borrowed, &provider, &id)
+        });
+        let timer = octo_gate_ticket::sleep("held-candidate", budget);
+        tokio::pin!(timer);
+        tokio::select! {
+            biased;
+            res = join => res.ok().flatten(),
+            () = &mut timer => None,
+        }
+    }
+
     /// The one file the stream path takes for this caller, in its order: an Octo app with getting
     /// songs ahead on takes the copy fetched ahead, else its kept version; an Octo app without
     /// getting songs ahead and without Wait for lossless on play takes its kept version when the
     /// song has any; with Wait for lossless on play any app takes its kept version first, then a
     /// fitting copy fetched ahead. Anything else takes no file.
+    ///
+    /// While mappings are loading or failed, `kept_version` answers `None` at once without waiting,
+    /// leaving the stream path's other choices unaffected.
     pub fn candidate(&self, inputs: &ServeInputs<'_>, provider: &str, id: &str) -> Option<Candidate> {
         if inputs.octo_app && inputs.prefetch_on {
             return self
@@ -506,7 +589,7 @@ impl HeldFiles {
         let id = id.to_string();
         runtime.spawn_blocking(move || {
             let _permit = permit;
-            let seconds = octo_media::tags::TagFile::open(&key.0)
+            let seconds = open_tags(&key.0)
                 .ok()
                 .map(|file| file.duration_seconds())
                 .filter(|seconds| *seconds > 0);

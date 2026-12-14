@@ -18,7 +18,7 @@ use super::*;
 use crate::services::common::test_fakes::{OfflineLink, until};
 use crate::services::common::track_acquisition_queue::AcquisitionRequest;
 use crate::services::library::library_action_test_support::{
-    Extras, RecordingLibrary, executor, slash_root, store,
+    Extras, RecordingLibrary, admit_staged, executor, slash_root, store,
 };
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::replacement_handoff::ArrivedTags;
@@ -72,7 +72,7 @@ impl Fixture {
             file.set_title(Some("Teardrop"));
             file.set_album(Some("Mezzanine"));
             file.set_album_artists(&["Massive Attack".to_string()]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let original_size = std::fs::metadata(&original).expect("there").len() as i64;
 
@@ -268,7 +268,7 @@ impl Fixture {
 /// What `BaseDownloadService::reveal_replacement` does with the handoff.
 async fn reveal(download: &AcquisitionRequest, staged: &str) -> Result<String, ReplacementRejectedException> {
     let handoff = download.replacement.clone().expect("a handoff");
-    if let Some(problem) = (handoff.before_reveal)(staged.to_string()).await {
+    if let Some(problem) = admit_staged(&handoff, staged).await {
         std::fs::remove_file(staged).expect("deleted");
         return Err(ReplacementRejectedException::new(problem));
     }
@@ -361,7 +361,7 @@ async fn an_apps_request_follows_the_saved_switches() {
         .journal
         .recent(10)
         .into_iter()
-        .find(|entry| entry.state == LibraryActionState::Rehearsed)
+        .find(|entry| entry.state == StoredActionState::Rehearsed)
         .expect("a rehearsed entry");
     assert!(entry.dry_run);
     assert_eq!(entry.via, None);
@@ -414,7 +414,7 @@ async fn a_second_action_on_the_same_song_is_skipped_while_the_first_runs() {
     let download = f.next_download().await;
 
     // The rating worker, the playlist worker or the weekly upgrade asking at the same time.
-    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply_app(wrong_version()))
+    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply_app(better_quality()))
         .await
         .expect("in time")
         .expect("an outcome");
@@ -438,7 +438,7 @@ async fn a_second_action_on_the_same_song_is_skipped_while_the_first_runs() {
     assert_eq!(outcome.state, LibraryActionState::Applied);
     assert!(Path::new(&f.revealed()).exists());
     assert!(!Path::new(&f.original).exists());
-    assert_eq!(f.action().state, LibraryActionState::Applied);
+    assert_eq!(f.action().state, StoredActionState::Applied);
     assert_eq!(f.forgotten(), [get_full_path(&f.original)]);
 }
 
@@ -621,6 +621,7 @@ async fn a_failure_after_the_replacement_moved_in_does_not_undo_it() {
     reveal(&download, &f.staged(&flac(), ".flac"))
         .await
         .expect("admitted");
+    until(|| f.action().revealed_path.is_some()).await;
     assert_eq!(
         f.action().revealed_path.as_deref().map(get_full_path),
         Some(get_full_path(&f.revealed()))
@@ -1033,7 +1034,7 @@ async fn another_take_replaced_anyway_takes_the_plain_songs_names_once_its_place
         let mut file = TagFile::open(&staged).expect("an MP3");
         file.set_title(Some("Teardrop (Live)"));
         file.set_album(Some("Live in Bristol"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let placed = reveal(&download, &staged).await.expect("admitted");
     f.finish(&download, &placed);
@@ -1090,7 +1091,7 @@ async fn a_same_quality_copy_replaced_anyway_keeps_the_old_names() {
     {
         let mut file = TagFile::open(&staged).expect("an MP3");
         file.set_album(Some("Mezzanine"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let placed = reveal(&download, &staged).await.expect("admitted");
     f.finish(&download, &placed);
@@ -1204,7 +1205,7 @@ async fn a_journal_that_cannot_be_written_stops_the_action_before_the_file_moves
     );
     assert!(Path::new(&f.original).exists());
     assert!(f.queue.is_idle());
-    assert_eq!(f.action().state, LibraryActionState::Failed);
+    assert_eq!(f.action().state, StoredActionState::Failed);
 }
 
 /// With Show who asked off, a replacement's download still carries the person it acts for.

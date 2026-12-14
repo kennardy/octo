@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::common::dotnet;
+use octo_core::common::layout::is_audio_extension;
 use octo_core::lidarr::LidarrError;
 use octo_core::lidarr::lidarr_client::{
     LidarrAlbum, LidarrArtist, LidarrDeletion, LidarrHistoryEvent, LidarrQueueItem, LidarrReleaseChoice,
@@ -25,15 +26,12 @@ use tracing::{info, warn};
 use super::lidarr_heart_acquisition_service::{same_path, translate_imported_path};
 use super::lidarr_pending_albums::MovedRecord;
 use super::{LidarrClient, LidarrPendingAlbums, PendingAlbum};
+use crate::services::common::MusicFolder;
+use crate::services::gate::{Exit, GateCancel, GateParts, LoopOutcome, TargetSet, UNROOTED, gated_fs};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// The downloads line of a pick whose album the user's Lidarr monitors: it is looking for it.
 pub const ALREADY_LOOKING: &str = "Lidarr is already looking for this album for you";
-
-/// The audio files whose presence in an artist's folder means the artist has music.
-const AUDIO_EXTENSIONS: [&str; 14] = [
-    "flac", "mp3", "m4a", "aac", "alac", "ogg", "opus", "wav", "aiff", "aif", "ape", "wv", "wma", "dsf",
-];
 
 /// An artist as the user's Lidarr holds it now.
 #[derive(Debug, Clone, Default)]
@@ -48,9 +46,10 @@ pub struct ArtistMusic {
 #[derive(Clone)]
 pub struct LidarrArtistMusic {
     client: Arc<LidarrClient>,
-    /// The Lidarr settings and `Library:DownloadPath`, read at use.
+    /// The Lidarr settings, read at use.
     settings: Arc<SettingsStore>,
-    nav_identity: NavidromeIdentityService,
+    music_folder: MusicFolder,
+    gate_parts: Option<GateParts>,
 }
 
 impl LidarrArtistMusic {
@@ -59,21 +58,38 @@ impl LidarrArtistMusic {
         settings: Arc<SettingsStore>,
         nav_identity: NavidromeIdentityService,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, nav_identity);
+        Self::with_music_folder(client, settings, music_folder)
+    }
+
+    /// Builds an artist-music reader wired to the server's shared music folder.
+    pub fn with_music_folder(
+        client: Arc<LidarrClient>,
+        settings: Arc<SettingsStore>,
+        music_folder: MusicFolder,
+    ) -> Self {
         LidarrArtistMusic {
             client,
             settings,
-            nav_identity,
+            music_folder,
+            gate_parts: None,
         }
+    }
+
+    /// Attaches the placement gate parts used when deleting Octo's own imported files on put-back.
+    pub fn with_gate_parts(mut self, gate_parts: GateParts) -> Self {
+        self.gate_parts = Some(gate_parts);
+        self
+    }
+
+    /// Returns the attached placement gate parts, if wired.
+    pub fn gate_parts(&self) -> Option<&GateParts> {
+        self.gate_parts.as_ref()
     }
 
     /// Octo's music root: where Lidarr's root folder lies on Octo's side.
     pub fn octo_root(&self) -> String {
-        self.nav_identity.effective_download_path(
-            &self
-                .settings
-                .raw("Library:DownloadPath")
-                .unwrap_or_else(|| "/music".to_string()),
-        )
+        self.music_folder.current_string()
     }
 
     /// Where a path under the root folder Octo selected in Lidarr lies on Octo's side; None when
@@ -157,11 +173,10 @@ fn holds_audio_once(folder: &Path, seen: &mut HashSet<PathBuf>) -> bool {
             if !entry.file_name().to_string_lossy().starts_with('.') && holds_audio_once(&path, seen) {
                 return true;
             }
-        } else if path.extension().is_some_and(|extension| {
-            AUDIO_EXTENSIONS
-                .iter()
-                .any(|audio| extension.eq_ignore_ascii_case(audio))
-        }) {
+        } else if path
+            .extension()
+            .is_some_and(|extension| is_audio_extension(&extension.to_string_lossy()))
+        {
             return true;
         }
     }
@@ -519,17 +534,17 @@ async fn delete_octos_files(
         }
         let local = file.path.as_deref().and_then(|path| music.local(path));
         match &local {
-            Some(local) if local.is_file() => {
-                if let Err(e) = std::fs::remove_file(local) {
+            Some(local) => match remove_octo_import_file(music.gate_parts(), local).await {
+                Ok(true) => info!(
+                    "Deleted Octo's own import {} while putting the pick back",
+                    local.display()
+                ),
+                Ok(false) => {}
+                Err(e) => {
                     warn!("Could not delete {}: {e}", local.display());
                     continue;
                 }
-                info!(
-                    "Deleted Octo's own import {} while putting the pick back",
-                    local.display()
-                );
-            }
-            Some(_) => {}
+            },
             None => info!(
                 "Octo cannot reach Lidarr's {}; Lidarr deletes it",
                 file.path.as_deref().unwrap_or_default()
@@ -540,6 +555,68 @@ async fn delete_octos_files(
         }
     }
     Ok(())
+}
+
+/// Deletes an imported file owned by Octo through `gated_fs` when it lies under a gated root (or
+/// through `gate::unrooted` when outside every gated root). Returns `Ok(true)` when a regular
+/// file was removed, `Ok(false)` when no file was present on an open root, or `Err` on failure or
+/// closed gate (leaving Lidarr's track-file record intact).
+async fn remove_octo_import_file(gate_parts: Option<&GateParts>, local: &Path) -> Result<bool, String> {
+    if let Some(parts) = gate_parts
+        && let Some(target) = parts.gate.root_of(local)
+    {
+        let path = local.to_path_buf();
+        let gate = Arc::clone(&parts.gate);
+        return parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                match gate
+                    .outer_loop(
+                        &mut unlocked,
+                        TargetSet::single(target),
+                        &GateCancel::none(),
+                        &mut (),
+                        |_locks, passes, ()| {
+                            let path = path.clone();
+                            Box::pin(async move {
+                                match gated_fs::is_file(passes, &path) {
+                                    Ok(false) => Ok(false),
+                                    Ok(true) => match gated_fs::remove_file(passes, &path) {
+                                        Ok(()) => Ok(true),
+                                        Err(err) if err.is_not_found() => Ok(false),
+                                        Err(err) => Err(Exit::from(err)),
+                                    },
+                                    Err(err) => Err(Exit::from(err)),
+                                }
+                            })
+                        },
+                    )
+                    .await
+                {
+                    LoopOutcome::Done(removed) => Ok(removed),
+                    LoopOutcome::JudgedError(err) => Err(err.to_string()),
+                    LoopOutcome::GateClosed(wait) => Err(wait.line),
+                    LoopOutcome::GateCancelled | LoopOutcome::TakenBack => Err("canceled".into()),
+                }
+            })
+            .await;
+    }
+    let _allow = UNROOTED.allow(local);
+    match gated_fs::unrooted(local, |p| {
+        if !p.is_file() {
+            return Ok(false);
+        }
+        match std::fs::remove_file(p) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    })
+    .await
+    {
+        Ok(removed) => Ok(removed),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// Removes what Octo's add created, then forgets the entry. The album and the artist are read

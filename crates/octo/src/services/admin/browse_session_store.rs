@@ -16,6 +16,7 @@ use crate::services::state_file;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Session {
     user: String,
+    created_at: DateTime<Utc>,
     expires: DateTime<Utc>,
     saved_expires: DateTime<Utc>,
     /// How far each use slides the expiry: 90 days, or an hour for the recovery code.
@@ -59,6 +60,13 @@ struct Saved {
     /// Left out for a dashboard session, so files written before kinds existed read the same.
     #[serde(skip_serializing_if = "SessionKind::is_admin")]
     kind: SessionKind,
+    /// When the session was first minted (used for recent sign-in checks); omitted on legacy files.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "datetime::utc_option"
+    )]
+    created_at: Option<DateTime<Utc>>,
 }
 
 impl Default for Saved {
@@ -68,6 +76,7 @@ impl Default for Saved {
             user: String::new(),
             expires: datetime::min_value(),
             kind: SessionKind::Admin,
+            created_at: None,
         }
     }
 }
@@ -109,6 +118,13 @@ impl BrowseSessionStore {
     /// A slide is written to disk at most once a day per session; the rest only moves it in memory.
     const SAVE_SLIDE_EVERY: TimeDelta = TimeDelta::days(1);
 
+    /// Maximum total persistent sessions kept across all users.
+    const MAX_SESSIONS_TOTAL: usize = 512;
+    /// Maximum persistent sessions kept per user (matched case-insensitively).
+    const MAX_SESSIONS_PER_USER: usize = 32;
+    /// Maximum in-memory recovery-code sessions kept separately from persistent sessions.
+    const MAX_RECOVERY_SESSIONS: usize = 64;
+
     /// In memory only, for tests and for a host with nowhere to keep it.
     pub fn in_memory() -> Self {
         Self::new(None::<PathBuf>)
@@ -139,6 +155,7 @@ impl BrowseSessionStore {
                                 saved.hash,
                                 Session {
                                     user: saved.user,
+                                    created_at: saved.created_at.unwrap_or_else(datetime::min_value),
                                     expires: saved.expires,
                                     saved_expires: saved.expires,
                                     lifetime: if saved.kind.is_admin() {
@@ -152,6 +169,7 @@ impl BrowseSessionStore {
                             );
                         }
                     }
+                    Self::enforce_load_caps(&mut sessions);
                 }
                 Err(e) => warn!("browse sessions could not be read, so everyone signs in again: {e}"),
             }
@@ -192,24 +210,115 @@ impl BrowseSessionStore {
     }
 
     fn mint(&self, username: &str, lifetime: TimeDelta, persist: bool, kind: SessionKind) -> String {
-        self.prune();
         let token = hex::encode_upper(rand::random::<[u8; 32]>());
-        let expires = self.clock.now() + lifetime;
-        self.sessions.lock().insert(
-            Self::hash(&token),
-            Session {
-                user: username.to_string(),
-                expires,
-                saved_expires: expires,
-                lifetime,
-                persist,
-                kind,
-            },
-        );
+        let now = self.clock.now();
+        let expires = now + lifetime;
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|_, s| s.expires > now);
+            Self::enforce_caps_for_insert(&mut sessions, username, persist);
+            sessions.insert(
+                Self::hash(&token),
+                Session {
+                    user: username.to_string(),
+                    created_at: now,
+                    expires,
+                    saved_expires: expires,
+                    lifetime,
+                    persist,
+                    kind,
+                },
+            );
+        }
         if persist {
             self.save();
         }
         token
+    }
+
+    fn enforce_caps_for_insert(sessions: &mut IndexMap<String, Session>, username: &str, persist: bool) {
+        if !persist {
+            while sessions.values().filter(|s| !s.persist).count() >= Self::MAX_RECOVERY_SESSIONS {
+                let Some(victim) = sessions
+                    .iter()
+                    .filter(|(_, s)| !s.persist)
+                    .min_by_key(|(_, s)| s.expires)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                sessions.shift_remove(&victim);
+            }
+            return;
+        }
+        while sessions
+            .values()
+            .filter(|s| s.persist && octo_core::common::dotnet::eq_ignore_case(&s.user, username))
+            .count()
+            >= Self::MAX_SESSIONS_PER_USER
+        {
+            let Some(victim) = sessions
+                .iter()
+                .filter(|(_, s)| s.persist && octo_core::common::dotnet::eq_ignore_case(&s.user, username))
+                .min_by_key(|(_, s)| s.expires)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            sessions.shift_remove(&victim);
+        }
+        while sessions.values().filter(|s| s.persist).count() >= Self::MAX_SESSIONS_TOTAL {
+            let Some(victim) = sessions
+                .iter()
+                .filter(|(_, s)| s.persist)
+                .min_by_key(|(_, s)| s.expires)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            sessions.shift_remove(&victim);
+        }
+    }
+
+    fn enforce_load_caps(sessions: &mut IndexMap<String, Session>) {
+        let mut seen_users: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let users: Vec<String> = sessions
+            .values()
+            .filter(|s| s.persist)
+            .filter_map(|s| {
+                let key = octo_core::common::dotnet::to_lower_invariant(&s.user);
+                seen_users.insert(key.clone()).then_some(key)
+            })
+            .collect();
+        for user in users {
+            while sessions
+                .values()
+                .filter(|s| s.persist && octo_core::common::dotnet::eq_ignore_case(&s.user, &user))
+                .count()
+                > Self::MAX_SESSIONS_PER_USER
+            {
+                let Some(victim) = sessions
+                    .iter()
+                    .filter(|(_, s)| s.persist && octo_core::common::dotnet::eq_ignore_case(&s.user, &user))
+                    .min_by_key(|(_, s)| s.expires)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                sessions.shift_remove(&victim);
+            }
+        }
+        while sessions.values().filter(|s| s.persist).count() > Self::MAX_SESSIONS_TOTAL {
+            let Some(victim) = sessions
+                .iter()
+                .filter(|(_, s)| s.persist)
+                .min_by_key(|(_, s)| s.expires)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            sessions.shift_remove(&victim);
+        }
     }
 
     /// True when the token is live. Valid use slides the expiry, so a browser in use stays
@@ -260,6 +369,28 @@ impl BrowseSessionStore {
     /// and nothing else.
     pub fn navidrome_user_of(&self, token: Option<&str>) -> Option<String> {
         self.user_of(token).filter(|user| user != Self::RECOVERY_USER)
+    }
+
+    /// True when `token` names a valid, non-expired dashboard admin session (not a recovery-code
+    /// session) minted within `within` of the current clock time. Does not slide the expiry.
+    pub fn is_recent(&self, token: Option<&str>, within: TimeDelta) -> bool {
+        let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
+            return false;
+        };
+        let key = Self::hash(token);
+        let now = self.clock.now();
+        let sessions = self.sessions.lock();
+        let Some(session) = sessions.get(&key) else {
+            return false;
+        };
+        if session.expires <= now || !session.kind.is_admin() || session.user == Self::RECOVERY_USER {
+            return false;
+        }
+        if session.created_at == datetime::min_value() {
+            return false;
+        }
+        let age = now - session.created_at;
+        age >= TimeDelta::zero() && age <= within
     }
 
     /// Forget a token: the browser's Sign out.
@@ -322,11 +453,6 @@ impl BrowseSessionStore {
         hex::encode_upper(Sha256::digest(token.as_bytes()))
     }
 
-    fn prune(&self) {
-        let now = self.clock.now();
-        self.sessions.lock().retain(|_, s| s.expires > now);
-    }
-
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let _saving = self.save_lock.lock();
@@ -340,6 +466,7 @@ impl BrowseSessionStore {
                 user: s.user.clone(),
                 expires: s.expires,
                 kind: s.kind,
+                created_at: (s.created_at != datetime::min_value()).then_some(s.created_at),
             })
             .collect();
         if let Err(e) = state_file::save_atomic(path, &octo_core::json::to_string(&saved)) {
@@ -606,5 +733,116 @@ mod tests {
         assert_eq!(reloaded.revoke_family_user("winters"), 1);
         assert_eq!(reloaded.user_of(Some(&admin)).as_deref(), Some("winters"));
         assert!(reloaded.family_session_of(Some(&owner)).is_none());
+    }
+
+    #[test]
+    fn is_recent_enforces_window_and_rejects_recovery_and_legacy_sessions() {
+        let (_dir, path) = temp_file();
+        let start = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let now = Arc::new(Mutex::new(start));
+        let clock = {
+            let now = now.clone();
+            Clock::new(move || *now.lock())
+        };
+        let store = BrowseSessionStore::new(Some(&path)).with_clock(clock.clone());
+        let admin = store.create("admin");
+        let recovery = store.create_recovery();
+        let family = store.create_family("member", SessionKind::Member);
+        let window = TimeDelta::minutes(15);
+
+        assert!(store.is_recent(Some(&admin), window));
+        assert!(!store.is_recent(Some(&recovery), window));
+        assert!(!store.is_recent(Some(&family), window));
+        assert!(!store.is_recent(None, window));
+
+        *now.lock() = start + TimeDelta::minutes(14);
+        assert!(store.is_recent(Some(&admin), window));
+
+        *now.lock() = start + TimeDelta::minutes(15);
+        assert!(store.is_recent(Some(&admin), window));
+
+        *now.lock() = start + TimeDelta::minutes(15) + TimeDelta::seconds(1);
+        assert!(!store.is_recent(Some(&admin), window));
+
+        // Legacy sessions loaded without CreatedAt are never treated as recent.
+        let legacy_token = "LEGACYTOKEN";
+        let legacy_json = format!(
+            r#"[{{"Hash":"{}","User":"admin","Expires":"{}"}}]"#,
+            BrowseSessionStore::hash(legacy_token),
+            datetime::format_utc(&(Utc::now() + TimeDelta::days(30)))
+        );
+        std::fs::write(&path, legacy_json).expect("writes legacy file");
+        let reloaded = BrowseSessionStore::new(Some(&path)).with_clock(clock);
+        assert!(reloaded.validate(Some(legacy_token)));
+        assert!(!reloaded.is_recent(Some(legacy_token), window));
+    }
+
+    #[test]
+    fn per_user_session_cap_is_case_insensitive_and_keeps_latest_expiring() {
+        let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap()));
+        let clock = {
+            let now = now.clone();
+            Clock::new(move || *now.lock())
+        };
+        let store = BrowseSessionStore::in_memory().with_clock(clock);
+        let mut tokens = Vec::new();
+        for i in 0..50 {
+            *now.lock() += TimeDelta::seconds(1);
+            let user = if i % 2 == 0 { "Admin" } else { "admin" };
+            tokens.push(store.create(user));
+        }
+        assert_eq!(
+            store.sessions.lock().len(),
+            BrowseSessionStore::MAX_SESSIONS_PER_USER
+        );
+        for (i, token) in tokens.iter().enumerate() {
+            if i < 50 - BrowseSessionStore::MAX_SESSIONS_PER_USER {
+                assert!(!store.validate(Some(token)), "oldest session {i} evicted");
+            } else {
+                assert!(store.validate(Some(token)), "newest session {i} kept");
+            }
+        }
+    }
+
+    #[test]
+    fn global_persistent_session_cap_bounds_sessions_across_users() {
+        let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap()));
+        let clock = {
+            let now = now.clone();
+            Clock::new(move || *now.lock())
+        };
+        let store = BrowseSessionStore::in_memory().with_clock(clock);
+        let mut tokens = Vec::new();
+        for i in 0..600 {
+            *now.lock() += TimeDelta::seconds(1);
+            tokens.push(store.create(&format!("user-{i}")));
+        }
+        assert_eq!(
+            store.sessions.lock().len(),
+            BrowseSessionStore::MAX_SESSIONS_TOTAL
+        );
+        assert!(!store.validate(Some(&tokens[0])));
+        assert!(store.validate(Some(&tokens[599])));
+    }
+
+    #[test]
+    fn recovery_session_cap_is_isolated_from_persistent_sessions() {
+        let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap()));
+        let clock = {
+            let now = now.clone();
+            Clock::new(move || *now.lock())
+        };
+        let store = BrowseSessionStore::in_memory().with_clock(clock);
+        let admin = store.create("admin");
+        let mut recoveries = Vec::new();
+        for _ in 0..100 {
+            *now.lock() += TimeDelta::seconds(1);
+            recoveries.push(store.create_recovery());
+        }
+        let recovery_count = store.sessions.lock().values().filter(|s| !s.persist).count();
+        assert_eq!(recovery_count, BrowseSessionStore::MAX_RECOVERY_SESSIONS);
+        assert!(store.validate(Some(&admin)), "persistent admin session untouched");
+        assert!(!store.validate(Some(&recoveries[0])));
+        assert!(store.validate(Some(&recoveries[99])));
     }
 }

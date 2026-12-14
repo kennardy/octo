@@ -40,6 +40,7 @@ use crate::services::subsonic::{CredentialVerdict, IncomingRequest, navidrome_ad
 /// The admin endpoints that answer without a sign-in: signing in and out, who is signed in, and a
 /// bare status for `install.sh` and the app's Octo check.
 pub const OPEN_ENDPOINTS: &[(Method, &str)] = &[
+    (Method::POST, "/api/admin/accounts/bootstrap"),
     (Method::POST, "/api/admin/auth/recovery"),
     (Method::POST, "/api/admin/browse/auth"),
     (Method::GET, "/api/admin/browse/session"),
@@ -117,19 +118,24 @@ pub const LIBRARY_FILE_ROUTES: &[(&str, bool, &str)] = &[
     ("/api/admin/health", true, SIGN_IN_FIRST),
     // The explicit marking (writes advisories into files).
     ("/api/admin/explicit", true, SIGN_IN_FIRST),
+    // Navidrome migration reads arbitrary SQLite paths and overwrites Octo databases.
+    ("/api/admin/migration", true, SIGN_IN_FIRST),
 ];
 
 /// What a recovery-code session is answered on a library-file route, or None when the path is
 /// not one.
 pub fn library_file_refusal(path: &str) -> Option<&'static str> {
-    let path = path.trim_end_matches('/');
     LIBRARY_FILE_ROUTES.iter().find_map(|(route, prefix, words)| {
-        let head = path.get(..route.len())?;
-        if !head.eq_ignore_ascii_case(route) {
-            return None;
-        }
-        let rest = &path[route.len()..];
-        (rest.is_empty() || (*prefix && rest.starts_with('/'))).then_some(*words)
+        let mut path_segments = path.split('/').filter(|segment| !segment.is_empty());
+        let matches_prefix = route
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .all(|expected| {
+                path_segments
+                    .next()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            });
+        (matches_prefix && (*prefix || path_segments.next().is_none())).then_some(*words)
     })
 }
 
@@ -235,7 +241,9 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
     }
 
     let endpoint = endpoint_of(&gate.canon, &path);
-    let open = is_open(req.method(), &endpoint);
+    let bootstrap_blocked_in_navidrome = endpoint.eq_ignore_ascii_case("/api/admin/accounts/bootstrap")
+        && state.settings.startup_mode().mode() != octo_core::settings::ServerMode::Octo;
+    let open = is_open(req.method(), &endpoint) && !bootstrap_blocked_in_navidrome;
     let app_call = app_call(req.method(), &endpoint);
 
     if let Some(user) = state.browse_sessions.user_of(admin_token(&req).as_deref()) {
@@ -342,7 +350,13 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
             if verdict == CredentialVerdict::Accepted
                 && let Ok(Some(name)) = state.request_identity.username(&parameters, &relay).await
             {
-                if navidrome_admin_role::is_admin(&credential, &name, &relay).await {
+                let is_admin =
+                    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
+                        state.accounts.is_active_admin(&name).await
+                    } else {
+                        navidrome_admin_role::is_admin(&credential, &name, &relay).await
+                    };
+                if is_admin {
                     req.extensions_mut()
                         .insert(AdminCaller::new(Some(name), AdminCallerKind::NavidromeAdmin));
                     return next.run(req).await;
@@ -425,11 +439,13 @@ mod tests {
 
     #[test]
     fn library_file_routes_match_exactly_or_below_a_prefix() {
-        let cases: [(&str, Option<&str>); 17] = [
+        let cases: [(&str, Option<&str>); 19] = [
             ("/api/admin/browse", Some("Browse session required.")),
+            ("/api//admin/browse", Some("Browse session required.")),
             ("/api/admin/browse/session", None),
             ("/api/admin/browse/signout", None),
             ("/API/Admin/Explicit/Backfill", Some(SIGN_IN_FIRST)),
+            ("/api//admin//explicit/backfill", Some(SIGN_IN_FIRST)),
             ("/api/admin/explicit/backfill/cancel", Some(SIGN_IN_FIRST)),
             (
                 "/api/admin/imports/lists/x",

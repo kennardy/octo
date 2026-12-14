@@ -209,6 +209,10 @@ pub struct AnimatedArt {
     video_origin: Option<String>,
     sweep: parking_lot::Mutex<SweepProgress>,
     /// Wakes the sweep at once (the dashboard's Look up my library now).
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     kick: tokio::sync::Notify,
 }
 
@@ -263,6 +267,11 @@ impl AnimatedArt {
             relay_client,
             video_origin: None,
             sweep: parking_lot::Mutex::new(SweepProgress::default()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             kick: tokio::sync::Notify::new(),
         }
     }
@@ -596,8 +605,10 @@ impl AnimatedArt {
     fn asset_named(&self, file: &str) -> Option<RelayFile> {
         let (encoded, extension) = file.rsplit_once('.')?;
         let path = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
-        let url = Url::parse(&format!("{}{ASSET_ROOT}{path}", self.video_origin())).ok()?;
-        if !url.path().starts_with(ASSET_ROOT) {
+        let origin = self.video_origin();
+        let expected_origin = Url::parse(&origin).ok()?.origin();
+        let url = Url::parse(&format!("{origin}{ASSET_ROOT}{path}")).ok()?;
+        if url.origin() != expected_origin || !url.path().starts_with(ASSET_ROOT) {
             return None;
         }
         Some(if extension == "m3u8" {
@@ -633,19 +644,31 @@ impl AnimatedArt {
         albums: LibraryAlbums,
         stopping: CancellationToken,
     ) -> anyhow::Result<()> {
-        tokio::select! {
-            () = stopping.cancelled() => return Ok(()),
-            () = tokio::time::sleep(SWEEP_START) => {}
-            () = self.kick.notified() => {}
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's own wake, awaited at its top holding nothing"
+        )]
+        {
+            tokio::select! {
+                () = stopping.cancelled() => return Ok(()),
+                () = tokio::time::sleep(SWEEP_START) => {}
+                () = self.kick.notified() => {}
+            }
         }
         loop {
             if self.offered() {
                 self.sweep(&albums, &stopping).await;
             }
-            tokio::select! {
-                () = stopping.cancelled() => return Ok(()),
-                () = tokio::time::sleep(SWEEP_EVERY) => {}
-                () = self.kick.notified() => {}
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    () = stopping.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(SWEEP_EVERY) => {}
+                    () = self.kick.notified() => {}
+                }
             }
         }
     }
@@ -885,9 +908,16 @@ fn still_of_kept(kept: &Kept) -> Option<String> {
 
 /// A still on Apple's image hosts, over https.
 fn is_still(url: &str) -> bool {
-    url.strip_prefix("https://")
-        .and_then(|rest| rest.split('/').next())
-        .is_some_and(|host| host.to_ascii_lowercase().ends_with(".mzstatic.com"))
+    Url::parse(url).ok().is_some_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed.host_str().is_some_and(|host| {
+                let lower = host.to_ascii_lowercase();
+                lower.ends_with(".mzstatic.com") && lower.len() > ".mzstatic.com".len()
+            })
+    })
 }
 
 /// `playlist` with each address (URI lines and `URI="..."` attributes) resolved against `base`

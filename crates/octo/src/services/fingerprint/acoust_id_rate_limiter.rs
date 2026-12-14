@@ -9,10 +9,15 @@ use std::time::Duration;
 
 use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use parking_lot::Mutex;
+#[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tracing::warn;
 
 use crate::services::framework::{RateLimitLease, SlidingWindowRateLimiter, SlidingWindowRateLimiterOptions};
+
+/// Maximum number of held wake callbacks queued per lane.
+const MAX_HELD_WAKES: usize = 2_048;
 
 tokio::task_local! {
     /// Set for the work run by [`AcoustIdRateLimiter::in_background`]. It does not reach a task
@@ -162,6 +167,7 @@ struct Pacing {
 struct Lane {
     kind: KeyLane,
     pacing: Mutex<Pacing>,
+    #[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
     changed: Notify,
     window: Option<SlidingWindowRateLimiter>,
 }
@@ -260,6 +266,54 @@ struct Lanes {
     jitter: Box<dyn Fn() -> f64 + Send + Sync>,
 }
 
+struct PayingGuard {
+    lanes: Arc<Lanes>,
+    kind: KeyLane,
+    pace: usize,
+    disarmed: bool,
+}
+
+impl PayingGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for PayingGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.lanes.lane(self.kind).pacing.lock().paying[self.pace] = false;
+        }
+    }
+}
+
+struct WakingGuard {
+    lanes: Arc<Lanes>,
+    kind: KeyLane,
+    pace: usize,
+    disarmed: bool,
+}
+
+impl WakingGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WakingGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.lanes.lane(self.kind).pacing.lock().waking[self.pace] = false;
+        }
+    }
+}
+
+fn run_wake(wake: Wake) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(wake)).is_err() {
+        warn!("An AcoustID wake callback panicked; continuing with remaining wakes");
+    }
+}
+
 impl Lanes {
     fn lane(&self, kind: KeyLane) -> &Lane {
         match kind {
@@ -312,12 +366,18 @@ impl Lanes {
             }
             pacing.paying[pace] = true;
         }
+        let guard = PayingGuard {
+            lanes: Arc::clone(self),
+            kind,
+            pace,
+            disarmed: false,
+        };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.lane(kind).pacing.lock().paying[pace] = false;
             return;
         };
         let lanes = Arc::clone(self);
         runtime.spawn(async move {
+            let mut guard = guard;
             loop {
                 let woken = {
                     let mut pacing = lanes.lane(kind).pacing.lock();
@@ -326,6 +386,7 @@ impl Lanes {
                     }
                     if pacing.owed[pace] == 0 {
                         pacing.paying[pace] = false;
+                        guard.disarm();
                         return;
                     }
                     let gap = pacing.gaps[pace].current;
@@ -343,7 +404,7 @@ impl Lanes {
                     Err(due) => tokio::time::sleep_until(due).await,
                     Ok(wake) => {
                         if let Some(wake) = wake {
-                            wake();
+                            run_wake(wake);
                         }
                     }
                 }
@@ -356,7 +417,13 @@ impl Lanes {
     fn hold(self: &Arc<Self>, kind: KeyLane, class: LookupClass, wake: Wake) {
         let lane = self.lane(kind);
         let pace = lane.pace(class);
-        lane.pacing.lock().held[pace].push_back(wake);
+        {
+            let mut pacing = lane.pacing.lock();
+            pacing.held[pace].push_back(wake);
+            while pacing.held[pace].len() > MAX_HELD_WAKES {
+                pacing.held[pace].pop_front();
+            }
+        }
         self.wake_when_idle(kind, pace);
     }
 
@@ -370,17 +437,24 @@ impl Lanes {
             }
             pacing.waking[pace] = true;
         }
+        let guard = WakingGuard {
+            lanes: Arc::clone(self),
+            kind,
+            pace,
+            disarmed: false,
+        };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.lane(kind).pacing.lock().waking[pace] = false;
             return;
         };
         let lanes = Arc::clone(self);
         runtime.spawn(async move {
+            let mut guard = guard;
             loop {
                 let woken = {
                     let mut pacing = lanes.lane(kind).pacing.lock();
                     if pacing.held[pace].is_empty() || !Lane::idle(&pacing) {
                         pacing.waking[pace] = false;
+                        guard.disarm();
                         return;
                     }
                     let gap = pacing.gaps[pace].current;
@@ -397,7 +471,7 @@ impl Lanes {
                     Err(due) => tokio::time::sleep_until(due).await,
                     Ok(wake) => {
                         if let Some(wake) = wake {
-                            wake();
+                            run_wake(wake);
                         }
                     }
                 }
@@ -477,6 +551,11 @@ impl AcoustIdRateLimiter {
                 user: Lane {
                     kind: KeyLane::User,
                     pacing: pacing([user_gap, user_gap]),
+                    #[allow(
+                        clippy::disallowed_types,
+                        clippy::disallowed_methods,
+                        reason = "a rate limiter's or pace's wake"
+                    )]
                     changed: Notify::new(),
                     window: Some(SlidingWindowRateLimiter::new(SlidingWindowRateLimiterOptions {
                         permit_limit: Self::PERMITS_PER_SECOND,
@@ -492,6 +571,11 @@ impl AcoustIdRateLimiter {
                 built_in: Lane {
                     kind: KeyLane::BuiltIn,
                     pacing: pacing([person_gap, bulk_gap]),
+                    #[allow(
+                        clippy::disallowed_types,
+                        clippy::disallowed_methods,
+                        reason = "a rate limiter's or pace's wake"
+                    )]
                     changed: Notify::new(),
                     window: None,
                 },
@@ -651,6 +735,10 @@ impl AcoustIdRateLimiter {
             taken: false,
         };
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a rate limiter's or pace's wake; its sender is a timer"
+            )]
             let notified = shared.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

@@ -19,7 +19,12 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+#[allow(
+    clippy::disallowed_types,
+    reason = "Deezer reachability probe wakeup; never crosses a root"
+)]
+use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -182,6 +187,10 @@ struct Reading {
 pub struct DeezerReach {
     state: Mutex<State>,
     switches: watch::Sender<u64>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "Deezer reachability probe wakeup; never crosses a root"
+    )]
     reach_notify: Arc<Notify>,
     reader: OnceLock<Arc<dyn InfosReader>>,
     reading: Mutex<Option<Reading>>,
@@ -191,6 +200,7 @@ pub struct DeezerReach {
 
 impl DeezerReach {
     pub fn new(pace: Arc<ApplePace>) -> Self {
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         let (switches, _) = watch::channel(0);
         Self {
             state: Mutex::new(State {
@@ -207,6 +217,10 @@ impl DeezerReach {
                 last_probe_at: None,
             }),
             switches,
+            #[allow(
+                clippy::disallowed_types,
+                reason = "Deezer reachability probe wakeup; never crosses a root"
+            )]
             reach_notify: Arc::new(Notify::new()),
             reader: OnceLock::new(),
             reading: Mutex::new(None),
@@ -240,6 +254,11 @@ impl DeezerReach {
     }
 
     /// Each catalog switch's new generation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings or lookup broadcast"
+    )]
     pub fn switches(&self) -> watch::Receiver<u64> {
         self.switches.subscribe()
     }
@@ -382,6 +401,10 @@ impl DeezerReach {
                     None
                 }
             };
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "Deezer reachability probe wakeup; never crosses a root"
+            )]
             match wait {
                 None => {
                     tokio::select! {

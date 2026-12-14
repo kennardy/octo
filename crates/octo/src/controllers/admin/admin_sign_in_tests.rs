@@ -196,7 +196,7 @@ async fn navidrome(
 /// folder.
 struct SignInFactory {
     navidrome: Arc<FakeNavidrome>,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _directory: tempfile::TempDir,
 }
@@ -254,7 +254,7 @@ impl SignInFactory {
                 ..Default::default()
             },
         );
-        let app = app(state.clone());
+        let app = app((*state).clone());
         SignInFactory {
             navidrome,
             state,
@@ -335,6 +335,7 @@ async fn only_the_marked_endpoints_answer_without_a_sign_in() {
     assert_eq!(
         open,
         [
+            "/api/admin/accounts/bootstrap",
             "/api/admin/auth/recovery",
             "/api/admin/browse/auth",
             "/api/admin/browse/session",
@@ -1579,7 +1580,7 @@ async fn library_health_fixes_are_refused_while_a_job_writes_the_music_folder() 
     let tidy = factory
         .state
         .library_write_gate
-        .begin_job("Tidy artists")
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
         .await
         .expect("free");
 
@@ -1752,7 +1753,7 @@ async fn listening_is_everyones_for_an_admin_app_and_nobodys_for_the_recovery_co
 async fn listening_is_hidden_while_the_dashboard_sign_in_is_off() {
     let state = AppState::for_tests(AppSettings::default());
     assert!(state.listening.record("admin", listened("a")));
-    let app = app(state.clone());
+    let app = app((*state).clone());
     let refused = get(&app, "/api/admin/listening").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(refused.text().contains("sign-in is off"), "{}", refused.text());
@@ -1832,8 +1833,333 @@ async fn playlists_kept_ready_are_each_persons_and_hidden_while_the_sign_in_is_o
 
     // With the sign-in off, nobody's.
     let state = AppState::for_tests(AppSettings::default());
-    let open = app(state);
+    let open = app((*state).clone());
     let refused = get(&open, "/api/admin/prefetch/keep-ready").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(refused.text().contains("dashboard sign-in"), "{}", refused.text());
+}
+
+/// The status and the session name the mode this server started in. A saved mode that differs
+/// waits on a restart, and the status says so in words.
+#[tokio::test]
+async fn status_names_the_running_mode_and_a_mode_waiting_on_a_restart() {
+    let factory = SignInFactory::new().await;
+    factory.state.settings.fix_startup_mode();
+    let token = factory.state.browse_sessions.create("admin");
+
+    let status = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(status["startupMode"], "navidrome");
+    assert_eq!(status["pendingMode"], Value::Null);
+    assert_eq!(status["playerUrl"], "/player/");
+    assert_eq!(status["musicBackend"]["kind"], "navidrome");
+    assert!(status.get("library").is_none(), "{status}");
+    let session = get(&factory.app, "/api/admin/browse/session").await.json();
+    assert_eq!(session["startupMode"], "navidrome");
+    assert!(
+        session.get("playerUrl").is_none(),
+        "no address for a browser that is not signed in: {session}"
+    );
+    let cookie = format!("octo_browse={token}");
+    let session = get_cookie(&factory.app, "/api/admin/browse/session", &cookie)
+        .await
+        .json();
+    assert_eq!(session["signedIn"], true);
+    assert_eq!(session["playerUrl"], "/player/");
+
+    let mut saved = (*factory.state.settings.current()).clone();
+    saved.server.mode = octo_core::settings::ServerMode::Octo;
+    factory.state.settings.set(saved);
+
+    let status = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(
+        status["startupMode"], "navidrome",
+        "the running mode holds until a restart"
+    );
+    assert_eq!(
+        status["pendingMode"],
+        "Restart to finish moving to Octo's own library."
+    );
+    assert_eq!(
+        status["musicBackend"]["kind"], "navidrome",
+        "the running music backend stays navidrome until a restart"
+    );
+    assert!(
+        status.get("library").is_none(),
+        "the Octo library block waits for restart: {status}"
+    );
+    assert_eq!(
+        get(&factory.app, "/api/admin/browse/session").await.json()["startupMode"],
+        "navidrome"
+    );
+
+    // Signed out, the status names neither.
+    let anyone = get(&factory.app, "/api/admin/status").await.json();
+    assert!(anyone.get("startupMode").is_none(), "{anyone}");
+    assert!(anyone.get("pendingMode").is_none(), "{anyone}");
+}
+
+#[tokio::test]
+async fn octo_status_reports_live_scan_counts_and_phase_fields() {
+    use crate::services::own_library::kinds::{PassKind, PassPhase};
+    use crate::services::own_library::state::PassNow;
+
+    let factory = SignInFactory::new().await;
+    let mut saved = (*factory.state.settings.current()).clone();
+    saved.server.mode = octo_core::settings::ServerMode::Octo;
+    factory.state.settings.set(saved);
+    factory.state.settings.fix_startup_mode();
+    factory
+        .state
+        .accounts
+        .create_user(crate::services::accounts::CreateUserInput {
+            username: "admin".to_string(),
+            password: "AdminPass123".to_string(),
+            display_name: "Admin".to_string(),
+            email: "admin@example.com".to_string(),
+            is_admin: true,
+            roles: crate::services::accounts::UserRoles::default(),
+            library_ids: vec![1],
+        })
+        .await
+        .expect("admin account");
+    let token = factory.state.browse_sessions.create("admin");
+
+    factory.state.own_library.state().update(|state| {
+        state.counts.present = 0;
+        state.pass = Some(PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Reading,
+            started_ms: 1_000,
+            listed: 2827,
+            to_read: 2827,
+            read: 120,
+        });
+    });
+
+    let scanning = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(scanning["library"]["songs"], 120);
+    assert_eq!(scanning["library"]["scanning"], true);
+    assert_eq!(scanning["library"]["scanPhase"], "reading");
+    assert_eq!(scanning["library"]["scanListed"], 2827);
+    assert_eq!(scanning["library"]["scanRead"], 120);
+    assert_eq!(scanning["library"]["scanTotal"], 2827);
+    assert_eq!(scanning["library"]["scanKind"], "whole");
+    assert!(
+        scanning["library"]["scanElapsedMs"]
+            .as_i64()
+            .is_some_and(|ms| ms >= 0),
+        "{scanning}"
+    );
+    assert_eq!(scanning["musicBackend"]["kind"], "octo");
+    assert_eq!(scanning["musicBackend"]["tracks"], 120);
+    assert_eq!(scanning["musicBackend"]["scanning"], true);
+    assert_eq!(scanning["musicBackend"]["scanPhase"], "reading");
+    assert_eq!(scanning["musicBackend"]["scanListed"], 2827);
+    assert_eq!(scanning["musicBackend"]["scanRead"], 120);
+    assert_eq!(scanning["musicBackend"]["scanTotal"], 2827);
+    assert_eq!(
+        scanning["services"]["navidrome"]["detail"],
+        "Octo built-in library: scanning (120 of 2827 songs)"
+    );
+
+    for _ in 0..300 {
+        factory.state.own_library.state().note_read_finished(1, 1);
+    }
+    let live = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(
+        live["library"]["scanRead"], 300,
+        "reads count as they finish, not per batch"
+    );
+    assert_eq!(live["musicBackend"]["scanRead"], 300);
+    assert_eq!(
+        live["library"]["songs"], 120,
+        "songs stay what the library has committed"
+    );
+
+    let light = factory
+        .get_with_token("/api/admin/library-scan", &token)
+        .await
+        .json();
+    assert_eq!(light["startupMode"], "octo");
+    for field in [
+        "songs",
+        "scanning",
+        "scanPhase",
+        "scanKind",
+        "scanListed",
+        "scanRead",
+        "scanTotal",
+    ] {
+        assert_eq!(light["library"][field], live["library"][field], "{field}");
+    }
+    assert!(light.get("services").is_none(), "it probes no service: {light}");
+    assert_eq!(
+        get(&factory.app, "/api/admin/library-scan").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    factory.state.own_library.state().update(|state| {
+        state.counts.present = 2827;
+        state.pass = None;
+    });
+
+    let idle = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(idle["library"]["songs"], 2827);
+    assert_eq!(idle["library"]["scanning"], false);
+    assert_eq!(idle["library"]["scanPhase"], Value::Null);
+    assert_eq!(idle["library"]["scanListed"], Value::Null);
+    assert_eq!(idle["library"]["scanRead"], Value::Null);
+    assert_eq!(idle["library"]["scanTotal"], Value::Null);
+    assert_eq!(idle["library"]["scanKind"], Value::Null);
+    assert_eq!(idle["library"]["scanElapsedMs"], Value::Null);
+    assert_eq!(idle["musicBackend"]["tracks"], 2827);
+    assert_eq!(idle["musicBackend"]["scanning"], false);
+    assert_eq!(idle["musicBackend"]["scanPhase"], Value::Null);
+    assert_eq!(idle["musicBackend"]["scanListed"], Value::Null);
+    assert_eq!(idle["musicBackend"]["scanRead"], Value::Null);
+    assert_eq!(idle["musicBackend"]["scanTotal"], Value::Null);
+    assert_eq!(
+        idle["services"]["navidrome"]["detail"],
+        "Octo built-in library (2827 songs, 0 albums)"
+    );
+}
+
+#[tokio::test]
+async fn double_slash_admin_paths_stay_behind_guard_and_sign_in_gate() {
+    let factory = SignInFactory::new().await;
+    let origin = [("Origin", "http://evil.example")];
+
+    let refused_write = send(
+        &factory.app,
+        Method::POST,
+        "/api//admin/settings",
+        &origin,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(refused_write.status, StatusCode::FORBIDDEN);
+    assert!(!refused_write.has_cors());
+    assert_eq!(refused_write.header("x-frame-options"), Some("SAMEORIGIN"));
+
+    let refused_read = send(&factory.app, Method::GET, "/api//admin/settings", &origin, None).await;
+    assert_eq!(refused_read.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused_read.json()["signIn"], true);
+    assert!(!refused_read.has_cors());
+    assert_eq!(refused_read.header("x-frame-options"), Some("SAMEORIGIN"));
+
+    let reply = get(&factory.app, "///api///admin///settings").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.json()["signIn"], true);
+
+    let doubled_status = get(&factory.app, "/api//admin/status").await;
+    let status = get(&factory.app, "/api/admin/status").await;
+    assert_eq!(
+        doubled_status.status, status.status,
+        "the doubled slash is the same path once collapsed"
+    );
+    let (doubled_status, status) = (doubled_status.json(), status.json());
+    let keys = |answer: &Value| answer.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>());
+    assert_eq!(
+        keys(&doubled_status),
+        keys(&status),
+        "the signed-out answer, nothing more"
+    );
+    assert_eq!(
+        doubled_status["signedIn"], false,
+        "signed out, the status says so"
+    );
+
+    let cookie = cookie_of(&factory.sign_in("admin", "pw").await);
+    let signed_in_double_slash = get_cookie(&factory.app, "/api//admin/settings", &cookie).await;
+    let signed_in = get_cookie(&factory.app, "/api/admin/settings", &cookie).await;
+    assert_eq!(
+        signed_in_double_slash.status, signed_in.status,
+        "the doubled slash is the same path once collapsed"
+    );
+    assert_eq!(signed_in_double_slash.status, StatusCode::OK);
+    assert_eq!(
+        signed_in_double_slash.header("x-frame-options"),
+        Some("SAMEORIGIN")
+    );
+}
+
+#[tokio::test]
+async fn doubled_slashes_never_open_the_dashboard() {
+    let factory = SignInFactory::new().await;
+    let before = factory.state.settings.current().subsonic.explicit_filter;
+    for path in [
+        "http://octo.test//api/admin/settings",
+        "http://octo.test/api//admin/settings",
+        "http://octo.test/api/admin//settings",
+        "http://octo.test//API//Admin/Settings",
+        "http://octo.test//admin//index.html",
+    ] {
+        let read = get(&factory.app, path).await;
+        assert_ne!(read.status, StatusCode::OK, "{path}");
+        let saved = post_json(
+            &factory.app,
+            path,
+            &json!({ "Subsonic": { "ExplicitFilter": "CleanOnly" } }),
+            &[],
+        )
+        .await;
+        assert_ne!(saved.status, StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+        get(&factory.app, "http://octo.test//api/admin/settings")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(factory.state.settings.current().subsonic.explicit_filter, before);
+}
+
+#[tokio::test]
+async fn a_dot_segment_is_refused_before_anything_answers() {
+    let factory = SignInFactory::new().await;
+    for path in [
+        "http://octo.test/rest/%2e%2e/api/admin/settings",
+        "http://octo.test/rest/%2e%2e/app/",
+        "http://octo.test/rest/..%2Fapp/",
+    ] {
+        assert_eq!(
+            get(&factory.app, path).await.status,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn doubled_slashes_never_reach_the_own_server_admin_endpoints_unsigned() {
+    let factory = SignInFactory::new().await;
+    for (method, path) in [
+        (Method::POST, "//api/admin/migration/inspect"),
+        (Method::POST, "/api//admin/migration/run"),
+        (Method::GET, "/api//admin/library-scan"),
+        (Method::GET, "//api//admin/accounts"),
+        (Method::GET, "/api/admin//backup/status"),
+        (Method::POST, "///api/admin/music-graph/update"),
+        (Method::POST, "/api//admin/own-library/scan"),
+    ] {
+        let reply = if method == Method::POST {
+            post_json(&factory.app, path, &json!({}), &[]).await
+        } else {
+            get(&factory.app, path).await
+        };
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(reply.json()["signIn"], true, "{method} {path}");
+    }
+    for path in [
+        "/api/admin/%2e%2e/admin/migration/inspect",
+        "/api/admin/./library-scan",
+    ] {
+        assert_eq!(
+            get(&factory.app, path).await.status,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
 }

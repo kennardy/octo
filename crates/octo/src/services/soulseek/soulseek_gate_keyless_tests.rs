@@ -441,6 +441,10 @@ async fn a_keyless_play_gets_a_gate() {
         names_rerun: false,
         expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds::None,
         lengths: None,
+        judged: None,
+        passes: None,
+        source_state: None,
+        pending_candidate: false,
         lossless_member: None,
     };
     let (provable, _held) = g.walk.backend.own_play_gate(&mut download).await;

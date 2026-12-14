@@ -3,6 +3,12 @@
 //! AcoustID left open, goes only when it should, answers each song once, never takes a failure
 //! of the shim for an answer, and never waits on one song for ever.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -12,6 +18,7 @@ use octo_core::settings::{AppSettings, LibraryActionSettings, NoticeKind, Subson
 use super::*;
 use crate::services::library::library_identity_sweep::CheckedSong;
 use crate::services::library::notice_queue::NoticeState;
+use crate::services::test_audio::{make_audio, tools_ready};
 
 /// Answers one by one from a script, and remembers which files it was asked about.
 #[derive(Default)]
@@ -193,7 +200,7 @@ impl Check {
         let mut file = TagFile::open(&path).expect("opens");
         file.set_performers(&["Massive Attack".to_string()]);
         file.set_title(Some("Teardrop"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     }
 
@@ -1153,29 +1160,12 @@ impl PreviewSource for OneVideo {
     }
 }
 
-/// 40 seconds of pink noise as FLAC, or None where ffmpeg or fpcalc is missing.
+/// 40 seconds of pink noise as FLAC, or None where ffmpeg or fpcalc is missing, for the test to
+/// return early (see `test_audio::skip`).
 fn noise_flac(dir: &Path, name: &str, color: &str) -> Option<PathBuf> {
-    let on_path = |program: &str| {
-        std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
-                    .is_file()
-            })
-        })
-    };
-    if !on_path("ffmpeg") || !on_path("fpcalc") {
-        return None;
-    }
     let path = dir.join(name);
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!(
-            "anoisesrc=color={color}:duration=40:sample_rate=44100:amplitude=0.3"
-        ))
-        .arg(&path)
-        .status()
-        .is_ok_and(|status| status.success());
-    made.then_some(path)
+    let noise = format!("anoisesrc=color={color}:duration=40:sample_rate=44100:amplitude=0.3");
+    (tools_ready(&["ffmpeg", "fpcalc"]) && make_audio(&noise, &[], &path)).then_some(path)
 }
 
 fn request() -> PreviewRequest<'static> {
@@ -1184,6 +1174,7 @@ fn request() -> PreviewRequest<'static> {
         title: "Teardrop",
         seconds: Some(40),
         video_id: None,
+        trusted_video: false,
         marked: &[],
         background: false,
     }
@@ -1193,7 +1184,6 @@ fn request() -> PreviewRequest<'static> {
 async fn a_file_heard_against_its_own_sound_matches_and_a_shim_that_sends_nothing_is_unavailable() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let Some(file) = noise_flac(dir.path(), "file.flac", "pink") else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     let fingerprinter = AudioFingerprinter::new();
@@ -1434,7 +1424,7 @@ async fn the_checker_is_handed_the_isrc_the_file_is_tagged_with() {
     let path = check.tagged("a.flac");
     let mut file = TagFile::open(&path).expect("opens");
     tag_writer_extras::set_text(&mut file, TagFields::ISRC, Some("GBAAA9800001"));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     let checker = FakeChecker::answering(vec![Compared::NoCopy]);
     let (worker, _notices) = check.simple(checker.clone());
 

@@ -2,6 +2,12 @@
 //! nothing else, and a heart afterwards (or one that was waiting on it) keeps that file, finalized
 //! like a fresh download, without a second transfer.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -166,25 +172,23 @@ async fn a_heart_afterwards_keeps_the_file_without_a_second_transfer() {
 async fn a_real_flac_heart_takes_the_file_too() {
     let w = Ahead::new();
     w.ahead("t1").await;
-    let landed = w
-        .harness
-        .service
-        .download_song_internal(
-            "test",
-            "t1",
-            DownloadOptions {
-                force_permanent: true,
-                place: AcquisitionPlace {
-                    pool_members: None,
-                    flac_only: true,
-                    ..Default::default()
-                },
+    let landed = super::test_support::run_download_internal(
+        &w.harness.service,
+        "test",
+        "t1",
+        DownloadOptions {
+            force_permanent: true,
+            place: AcquisitionPlace {
+                pool_members: None,
+                flac_only: true,
                 ..Default::default()
             },
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("kept");
+            ..Default::default()
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("kept");
     assert_eq!(w.harness.backend.transfers(), 1);
     assert!(Path::new(&landed).starts_with(w.root.path()));
 }
@@ -510,6 +514,7 @@ async fn picked_ahead() -> PickedAhead {
                 by: "alice".into(),
                 at: chrono::Utc::now(),
                 auto: false,
+                overrides_imported: false,
                 seq: 0,
             },
         )
@@ -603,23 +608,22 @@ async fn a_heart_whose_gate_heard_that_very_copy_still_keeps_it() {
         keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     };
-    w.harness
-        .service
-        .download_song_internal(
-            "test",
-            &w.id,
-            DownloadOptions {
-                force_permanent: true,
-                place: AcquisitionPlace {
-                    origin: Some(AcquisitionOrigin::Heart),
-                    gates: vec![gate],
-                    ..Default::default()
-                },
+    super::test_support::run_download_internal(
+        &w.harness.service,
+        "test",
+        &w.id,
+        DownloadOptions {
+            force_permanent: true,
+            place: AcquisitionPlace {
+                origin: Some(AcquisitionOrigin::Heart),
+                gates: vec![gate],
                 ..Default::default()
             },
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("kept");
+            ..Default::default()
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("kept");
     assert_eq!(w.harness.backend.transfers(), 1, "no second download");
 }

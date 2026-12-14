@@ -50,7 +50,7 @@ use regex::Regex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::external_id_registry::{ExternalIdRegistry, LiveGuard, SharedRouting};
+use super::external_id_registry::{ExternalIdRegistry, LiveGuard, PickState, SharedRouting};
 use super::other_takes::Takes as TakeMarks;
 use super::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use super::song_video_pick::{Lane, Pin, VideoPick, VideoPicker};
@@ -59,7 +59,7 @@ use super::soulseek_client::{SoulseekClient, SoulseekClientError};
 use super::soulseek_link::ISoulseekLink;
 use super::soulseek_metadata_service::SoulseekMetadataService;
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
-use crate::services::common::base_download_service::AheadBusy;
+use crate::services::common::base_download_service::{AheadBusy, Judged as CandidateJudged};
 use crate::services::common::download_picks::{LIDARR_SOURCE, SOULSEEK_SOURCE};
 use crate::services::common::soulseek_hold_store::HeldLidarrFile;
 use crate::services::common::{
@@ -75,9 +75,21 @@ use crate::services::fingerprint::download_verification_service::{
 use crate::services::fingerprint::preview_check::{
     self, Heard, PreviewFacts, PreviewOutcome, PreviewRequest,
 };
+use crate::services::gate::library_read::open_tags;
+use crate::services::gate::{
+    Exit, GateCancel, GatedFsError, LoopOutcome, PassSet, RootFileError, RootMatch, TargetSet, UNROOTED,
+    gated_fs,
+};
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo, StreamPlay};
+use crate::services::library::bad_copy_registry::{
+    BadCopyEntry, BadCopyRegistry, BadCopyRole, BadCopyScope, FingerprintRule,
+};
 use crate::services::library::library_review_sweep_worker::LibraryReviewSweepWorker;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
+use crate::services::library::replacement_handoff::{
+    ActiveCandidateContext, CandidateCheckDeps, CandidateCheckOutcome, CandidateRejection, FixSpecStore,
+    active_fix_specs, evaluate_better_quality_vocal_guard, evaluate_fix_candidate, sha256_file,
+};
 use crate::services::library::upgrade_queue::AudioSummary;
 use crate::services::lidarr::{ILidarrTrackFetcher, LidarrImport, LidarrImportHandoff, LidarrTrackRequest};
 use crate::services::prefetch::PreviewCopies;
@@ -93,6 +105,33 @@ use octo_core::lidarr::lidarr_track_fetcher::LidarrStep;
 /// Navidrome's scanner skips (Scanner.IgnoreDotFolders, on by default), the same way it skips the
 /// library-action quarantine.
 pub const INCOMING_FOLDER_NAME: &str = ".octo-incoming";
+
+/// The folders inside the incoming folder that every download of a kind shares.
+const SHARED_INCOMING_FOLDERS: [&str; 7] = [
+    "held",
+    "lidarr",
+    "lidarr-held",
+    "prefetch",
+    "replacing",
+    "slskd",
+    "spotiflac",
+];
+
+/// Whether `path` is the incoming folder or one of the folders inside it that downloads share.
+/// They stay while empty: a download running beside the one that just finished has made sure of
+/// them and is about to write there. The folders of one download inside them go as usual.
+pub(crate) fn is_shared_incoming_folder(path: &Path) -> bool {
+    let is_incoming = |folder: &Path| {
+        folder
+            .file_name()
+            .is_some_and(|name| name == INCOMING_FOLDER_NAME)
+    };
+    is_incoming(path)
+        || (path.parent().is_some_and(is_incoming)
+            && path
+                .file_name()
+                .is_some_and(|name| SHARED_INCOMING_FOLDERS.iter().any(|shared| name == *shared)))
+}
 
 /// slskd's default name for the folder a transfer is written into before it is moved.
 pub const DEFAULT_INCOMPLETE_FOLDER_NAME: &str = "incomplete";
@@ -188,6 +227,89 @@ struct DownloadReserve {
     started_utc: DateTime<Utc>,
 }
 
+/// Candidate-loop error saved when a Soulseek attempt hit a file error under a gated root and
+/// exited for outer-loop judgment.
+struct PendingSoulseekCandidate {
+    index: usize,
+    error_text: String,
+}
+
+/// Preserved Soulseek candidate walk across outer-loop `Judge`, `Stale`, and `NeedsGate` exits.
+struct SoulseekResume {
+    picked: Option<SoulseekFileHit>,
+    picked_unmatched: bool,
+    prepared: Option<PreparedTransfer>,
+    searched: bool,
+    prepared_arrived: bool,
+    title_only: HashSet<(String, String)>,
+    ranked: Vec<SoulseekFileHit>,
+    ranked_is_prepared: bool,
+    excluded: Vec<String>,
+    last_error: Option<String>,
+    last_refusal: Option<(String, String)>,
+    start_announced: bool,
+    reserve: Option<DownloadReserve>,
+    tried: usize,
+    next_index: usize,
+    pending: Option<PendingSoulseekCandidate>,
+}
+
+/// Preserved Mornye catalog pick across outer-loop retries so a closed root does not repeat search.
+pub(super) struct SpotiflacResume {
+    pub(super) track: octo_core::spotiflac::CatalogTrack,
+    pub(super) why: String,
+    pub(super) link: String,
+}
+
+/// Candidate-loop error saved when a YouTube attempt hit a file error under a gated root and
+/// exited for outer-loop judgment.
+struct PendingYouTubeAttempt {
+    pass: usize,
+    video_id: String,
+    error_text: String,
+}
+
+/// Preserved YouTube candidate walk across outer-loop `Judge`, `Stale`, and `NeedsGate` exits.
+struct YouTubeResume {
+    chosen: Option<Vec<String>>,
+    chosen_imported: bool,
+    tried: Vec<String>,
+    last_refusal: Option<String>,
+    next_pass: usize,
+    pending: Option<PendingYouTubeAttempt>,
+}
+
+/// Backend-owned per-source resume state carried in `TrackDownload.source_state`.
+#[derive(Default)]
+pub(super) struct SourceTransferState {
+    soulseek: Option<SoulseekResume>,
+    pub(super) spotiflac: Option<SpotiflacResume>,
+    youtube: Option<YouTubeResume>,
+}
+
+pub(super) fn take_source_state(download: &mut TrackDownload) -> SourceTransferState {
+    download
+        .source_state
+        .take()
+        .and_then(|boxed| boxed.downcast::<SourceTransferState>().ok())
+        .map(|boxed| *boxed)
+        .unwrap_or_default()
+}
+
+pub(super) fn store_source_state(download: &mut TrackDownload, state: SourceTransferState) {
+    if state.soulseek.is_none() && state.spotiflac.is_none() && state.youtube.is_none() {
+        download.source_state = None;
+    } else {
+        download.source_state = Some(Box::new(state));
+    }
+}
+
+/// Returns whether `error` is a gated filesystem error (`RootFileError` or `GatedFsError`) that
+/// must exit the source loop immediately rather than triggering peer fallback or source fallback.
+pub(super) fn is_gate_fs_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<RootFileError>().is_some() || error.downcast_ref::<GatedFsError>().is_some()
+}
+
 /// What to do with a likely transcode, given the one already held back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveChoice {
@@ -225,8 +347,8 @@ pub struct SoulseekDownloadService {
     slskd: SoulseekClient,
     rejected_peers: Arc<RejectedPeerRegistry>,
     verification: Arc<DownloadVerificationService>,
-    /// Deliberately captured at construction: the search ceilings, the preferred extension, the
-    /// minimum size and the per-peer timeout are restart-only settings.
+    /// Deliberately captured at construction: the search ceilings, the preferred extension,
+    /// prefer_higher_resolution, the minimum size and the per-peer timeout are restart-only settings.
     settings: SoulseekSettings,
     youtube: Arc<YouTubeResolver>,
     id_registry: Arc<ExternalIdRegistry>,
@@ -256,9 +378,11 @@ pub struct SoulseekDownloadService {
 
     // Where a play's own pick is registered, so a settle of the same song joins it.
     pick_flights: std::sync::OnceLock<Arc<crate::services::you_tube::PickFlights>>,
-
     // Source peer/video for held files currently waiting on AcoustID, keyed by held file path.
     held_sources: Mutex<HashMap<String, HeldSource>>,
+    bad_copies: std::sync::OnceLock<Arc<BadCopyRegistry>>,
+    fix_specs: std::sync::OnceLock<Arc<FixSpecStore>>,
+    candidate_deps: std::sync::OnceLock<Arc<CandidateCheckDeps>>,
 }
 
 impl SoulseekDownloadService {
@@ -292,12 +416,187 @@ impl SoulseekDownloadService {
             album_batches: Mutex::new(HashMap::new()),
             pick_flights: std::sync::OnceLock::new(),
             held_sources: Mutex::new(HashMap::new()),
+            bad_copies: std::sync::OnceLock::new(),
+            fix_specs: std::sync::OnceLock::new(),
+            candidate_deps: std::sync::OnceLock::new(),
         }
     }
 
     /// Gives the service the pick flights a play's own pick registers with. Once only.
     pub fn use_pick_flights(&self, flights: Arc<crate::services::you_tube::PickFlights>) {
         let _ = self.pick_flights.set(flights);
+    }
+
+    pub fn use_bad_copy_registry(&self, registry: Arc<BadCopyRegistry>) {
+        let _ = self.bad_copies.set(registry);
+    }
+
+    pub fn use_fix_specs(&self, store: Arc<FixSpecStore>) {
+        let _ = self.fix_specs.set(store);
+    }
+
+    pub fn use_candidate_deps(&self, deps: Arc<CandidateCheckDeps>) {
+        let _ = self.candidate_deps.set(deps);
+    }
+
+    fn candidate_context(&self, download: &TrackDownload) -> Option<ActiveCandidateContext> {
+        let store = self.fix_specs.get().cloned().unwrap_or_else(active_fix_specs);
+        store.get(&download.track_id)
+    }
+
+    fn candidate_deps(&self) -> Arc<CandidateCheckDeps> {
+        self.candidate_deps
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(CandidateCheckDeps::new()))
+    }
+
+    fn bad_copy_registry(&self, ctx: Option<&ActiveCandidateContext>) -> Option<Arc<BadCopyRegistry>> {
+        ctx.and_then(|c| c.bad_copies.clone())
+            .or_else(|| self.bad_copies.get().cloned())
+    }
+
+    fn record_candidate_rejection(
+        &self,
+        ctx: Option<&ActiveCandidateContext>,
+        download: &TrackDownload,
+        rejection: &CandidateRejection,
+        peer: Option<&str>,
+        filename: Option<&str>,
+    ) {
+        if !rejection.record_bad_copy {
+            return;
+        }
+        let Some(registry) = self.bad_copy_registry(ctx) else {
+            return;
+        };
+        let scope = ctx
+            .and_then(|c| c.fix_spec.as_ref().map(|s| s.scope.clone()))
+            .or_else(|| ctx.map(|c| c.scope.clone()))
+            .unwrap_or(BadCopyScope::Shared);
+        let fix_id = ctx
+            .and_then(|c| c.fix_spec.as_ref().map(|s| s.fix_id.clone()))
+            .unwrap_or_default();
+        let song_id = ctx
+            .map(|c| c.song_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| download.song.id.clone());
+        registry.record(BadCopyEntry {
+            sha256: rejection.sha256.clone(),
+            song_id,
+            scope,
+            role: BadCopyRole::RejectedCandidate,
+            fix_id,
+            issue: rejection.issue.clone(),
+            fingerprint_rule: rejection.fingerprint_rule.clone(),
+            peer: peer.map(str::to_string),
+            filename: filename.map(str::to_string),
+            recorded_utc: Utc::now(),
+        });
+    }
+
+    fn reject_soulseek_peer(
+        &self,
+        hit: &SoulseekFileHit,
+        scope: &SongScope,
+        routing: &SoulseekRouting,
+        reason: &str,
+    ) {
+        self.deny_candidate(hit, scope, routing, reason);
+        if !self.verification.remembers_rejections() {
+            let (artist, title) = names(routing);
+            self.rejected_peers.deny_for_song(
+                scope,
+                Some(&hit.username),
+                Some(&hit.filename),
+                reason,
+                &format!("{artist} - {title}"),
+            );
+        }
+    }
+
+    async fn evaluate_downloaded_candidate(
+        &self,
+        routing: &SoulseekRouting,
+        download: &TrackDownload,
+        local_path: &str,
+        source_file: Option<&str>,
+        verdict: &VerificationResult,
+        actual_secs: i32,
+    ) -> CandidateCheckOutcome {
+        let ctx = self.candidate_context(download);
+        let deps = self.candidate_deps();
+        let bad_copies = self.bad_copy_registry(ctx.as_ref());
+        let candidate_duration_s = if actual_secs > 0 {
+            f64::from(actual_secs)
+        } else if verdict.duration_seconds > 0 {
+            f64::from(verdict.duration_seconds)
+        } else {
+            f64::from(routing.duration.or(download.song.duration).unwrap_or(0).max(0))
+        };
+
+        if let Some(spec) = ctx.as_ref().and_then(|c| c.fix_spec.as_ref()) {
+            return evaluate_fix_candidate(
+                spec,
+                Path::new(local_path),
+                &download.song,
+                source_file,
+                verdict.matched_title.as_deref(),
+                candidate_duration_s,
+                verdict.fingerprint.as_deref(),
+                bad_copies.as_deref(),
+                &deps,
+            )
+            .await;
+        }
+
+        let is_auto_upgrade = match ctx.as_ref() {
+            Some(c) => {
+                c.is_better_quality
+                    && c.fix_spec.is_none()
+                    && !c.any_quality
+                    && (c.original_path.is_some() || download.replacing_path.is_some())
+            }
+            None => download.upgrade_search,
+        };
+        if is_auto_upgrade {
+            let original_path = ctx
+                .as_ref()
+                .and_then(|c| c.original_path.as_deref())
+                .or(download.replacing_path.as_deref());
+            let any_quality = ctx.as_ref().is_some_and(|c| c.any_quality);
+            if let Some(orig_path) = original_path {
+                let orig_title = ctx
+                    .as_ref()
+                    .map(|c| c.original_title.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(download.song.title.as_str());
+                let orig_album = ctx
+                    .as_ref()
+                    .map(|c| c.original_album.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(download.song.album.as_str());
+                let orig_dur = ctx
+                    .as_ref()
+                    .and_then(|c| c.original_duration_s)
+                    .unwrap_or(candidate_duration_s);
+                return evaluate_better_quality_vocal_guard(
+                    any_quality,
+                    Path::new(orig_path),
+                    orig_title,
+                    orig_album,
+                    orig_dur,
+                    Path::new(local_path),
+                    candidate_duration_s,
+                    None,
+                    ctx.as_ref().map(ActiveCandidateContext::vocal_cache),
+                    &deps,
+                )
+                .await;
+            }
+        }
+
+        CandidateCheckOutcome::Accept
     }
 
     /// The download service as the app registers it (`AddSingleton<IDownloadService,
@@ -310,6 +609,9 @@ impl SoulseekDownloadService {
     ) -> (Arc<BaseDownloadService>, Arc<SoulseekDownloadService>) {
         let backend = Arc::new(Self::new(core.settings.current().soulseek.clone(), parts));
         let base = BaseDownloadService::new(core, services, Arc::clone(&backend) as Arc<dyn DownloadBackend>);
+        if let Some(spotiflac) = &backend.spotiflac {
+            spotiflac.set_gate_parts(base.gate_parts().clone());
+        }
         (base, backend)
     }
 
@@ -348,7 +650,8 @@ impl SoulseekDownloadService {
         if import.quiet {
             download.muted = true;
         }
-        if !file_exists(&import.path) {
+        let passes = download.passes.as_ref();
+        if !file_exists_with_pass(passes, &import.path).map_err(GatedFsError::into_anyhow)? {
             return Err(file_not_found(format!(
                 "Lidarr's file for '{artist} - {title}' is gone: {}",
                 import.path
@@ -359,17 +662,21 @@ impl SoulseekDownloadService {
             &combine(&combine(&base.download_path(), INCOMING_FOLDER_NAME), "lidarr"),
             &new_guid(),
         );
-        std::fs::create_dir_all(&job_dir)?;
+        create_dir_all_with_pass(passes, &job_dir).map_err(GatedFsError::into_anyhow)?;
         let local = combine(&job_dir, file_name(&import.path));
-        if std::fs::rename(&import.path, &local).is_err() {
-            // Another volume: copied, then the import removed.
-            std::fs::copy(&import.path, &local)?;
-            std::fs::remove_file(&import.path)?;
+        rename_or_copy_remove_with_pass(passes, &import.path, &local).map_err(GatedFsError::into_anyhow)?;
+        if let Some(passes) = passes {
+            BaseDownloadService::try_remove_empty_parents_with_access(
+                passes,
+                directory_name(&import.path).as_deref(),
+                &base.download_path(),
+            );
+        } else {
+            BaseDownloadService::try_remove_empty_parents(
+                directory_name(&import.path).as_deref(),
+                &base.download_path(),
+            );
         }
-        BaseDownloadService::try_remove_empty_parents(
-            directory_name(&import.path).as_deref(),
-            &base.download_path(),
-        );
 
         let refused_to = import.refused_to.clone();
         let verdict = match import.filed {
@@ -387,6 +694,31 @@ impl SoulseekDownloadService {
                         gate.origin,
                         octo_core::fingerprint::heart_gate::Acceptance::Sound,
                     );
+                }
+                if let CandidateCheckOutcome::Reject(rejection) = self
+                    .evaluate_downloaded_candidate(
+                        routing,
+                        download,
+                        &local,
+                        Some(file_name(&local)),
+                        &filed,
+                        filed.duration_seconds,
+                    )
+                    .await
+                {
+                    give_back_or_remove_with_pass(download.passes.as_ref(), &local, refused_to.as_deref());
+                    let ctx = self.candidate_context(download);
+                    self.record_candidate_rejection(
+                        ctx.as_ref(),
+                        download,
+                        &rejection,
+                        Some("Lidarr"),
+                        Some(file_name(&local)),
+                    );
+                    return Err(file_not_found(format!(
+                        "Lidarr's file for '{artist} - {title}' was rejected: {}",
+                        rejection.reason
+                    )));
                 }
                 self.mark_transcode(routing, download, &local).await;
                 *filed
@@ -438,12 +770,13 @@ impl SoulseekDownloadService {
             base.track(|t| t.stage(&provider, &id, AcquisitionState::Verifying, Some("Lidarr"), None));
         }
         let length_known = routing.duration.is_some_and(|s| s > 0)
-            && TagFile::open(local).is_ok_and(|file| file.duration_seconds() > 0);
+            && open_tags(local).is_ok_and(|file| file.duration_seconds() > 0);
         let judged = self
             .judge_file_labeled(base, routing, download, local, None, length_known, labels.clone())
             .await;
         let verdict = match judged {
             FileJudged::Keep(verdict) => verdict,
+            FileJudged::GateError(err) => return Err(err),
             FileJudged::Hold(mut held) => {
                 info!("Lidarr's file for '{artist} - {title}' waits: {}", held.line);
                 // The hold carries the labels beside the file, so wherever it is judged again it
@@ -457,7 +790,7 @@ impl SoulseekDownloadService {
             }
             FileJudged::NotProven(why) => {
                 info!("Lidarr's file for the play of '{artist} - {title}' is not kept: {why}");
-                let _ = std::fs::remove_file(local);
+                let _ = remove_file_with_pass(download.passes.as_ref(), local);
                 return Err(not_proven());
             }
             FileJudged::Refuse {
@@ -466,7 +799,7 @@ impl SoulseekDownloadService {
                 verdict,
                 ..
             } => {
-                give_back_or_remove(local, refused_to);
+                give_back_or_remove_with_pass(download.passes.as_ref(), local, refused_to);
                 if shared && verdict.verdict == VerificationVerdict::Mismatch {
                     warn!(
                         "Lidarr brought {} for '{artist} - {title}' (AcoustID score {}); discarding it",
@@ -490,6 +823,36 @@ impl SoulseekDownloadService {
                 )));
             }
         };
+        let actual_secs = if verdict.duration_seconds > 0 {
+            verdict.duration_seconds
+        } else {
+            open_tags(local).ok().map_or(0, |file| file.duration_seconds())
+        };
+        if let CandidateCheckOutcome::Reject(rejection) = self
+            .evaluate_downloaded_candidate(
+                routing,
+                download,
+                local,
+                Some(file_name(local)),
+                &verdict,
+                actual_secs,
+            )
+            .await
+        {
+            give_back_or_remove_with_pass(download.passes.as_ref(), local, refused_to);
+            let ctx = self.candidate_context(download);
+            self.record_candidate_rejection(
+                ctx.as_ref(),
+                download,
+                &rejection,
+                Some("Lidarr"),
+                Some(file_name(local)),
+            );
+            return Err(file_not_found(format!(
+                "Lidarr's file for '{artist} - {title}' was rejected: {}",
+                rejection.reason
+            )));
+        }
         if !gated(download)
             && let Some(said) = verdict.acoust_id_text()
         {
@@ -628,6 +991,18 @@ impl SoulseekDownloadService {
     // YouTube
     // =========================================================================
 
+    /// [`Self::download_via_you_tube`] built on the heap, as [`Self::soulseek_boxed`].
+    fn you_tube_boxed<'a>(
+        &'a self,
+        base: &'a BaseDownloadService,
+        routing: &'a SharedRouting,
+        download: &'a mut TrackDownload,
+        announce_start: bool,
+        ct: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(self.download_via_you_tube(base, routing, download, announce_start, ct))
+    }
+
     // YouTube's own audio in the server's YouTubeDownloadFormat (`you_tube_audio`), written into
     // the staging folder; the base's placement moves it once the tags are settled.
     async fn download_via_you_tube(
@@ -674,13 +1049,19 @@ impl SoulseekDownloadService {
         // overwrite a different file that happened to share the name before anything could
         // protect it. Each file is named for its video and a fresh id, with its format's extension.
         let incoming = combine(&download_path, INCOMING_FOLDER_NAME);
-        sweep_incoming(&incoming);
+        sweep_incoming_with_pass(download.passes.as_ref(), &incoming).map_err(GatedFsError::into_anyhow)?;
+
+        let mut source_state = take_source_state(download);
+        let resuming = source_state.youtube.is_some();
 
         // A heart's or a play's own heard video first: the very stream that played, kept as it is.
-        if gated(download) {
+        if !resuming && gated(download) {
             match self.heard_stream_copy(base, &first, download, &incoming).await {
                 Some(Ok(path)) => return Ok(path),
-                Some(Err(e)) => return Err(e),
+                Some(Err(e)) => {
+                    store_source_state(download, source_state);
+                    return Err(e);
+                }
                 None => {
                     // The heard path may have reported a fetch that kept nothing; what follows
                     // looks for a video again.
@@ -719,56 +1100,74 @@ impl SoulseekDownloadService {
             }
         }
 
-        // While a person's choice of the song's version stands, the download takes the video its
-        // own gates heard (another person's heart keeps what that person heard), then the chosen
-        // video, and never a searched or another pinned video.
-        let chosen: Option<Vec<String>> = {
-            let snapshot = routing.snapshot();
-            self.id_registry.pin_guarded(&snapshot).then(|| {
-                let heard = download
-                    .gates
-                    .iter()
-                    .filter_map(|gate| gate.heard.as_ref())
-                    .filter_map(|heard| heard.source.video_id())
-                    .map(str::to_string);
-                let mut order: Vec<String> = Vec::new();
-                for video in heard.chain(self.id_registry.song_video(&snapshot)) {
-                    if !order.contains(&video) {
-                        order.push(video);
-                    }
-                }
-                order
-            })
-        };
         /// How many videos one download tries before it gives up.
         const MAX_VIDEOS: usize = 3;
-        // Every video this download used, so none is downloaded twice.
-        let mut tried: Vec<String> = Vec::new();
-        let mut last_refusal: Option<String> = None;
-        for pass in 0..MAX_VIDEOS {
+        let mut yt = source_state.youtube.take().unwrap_or_else(|| {
+            // While a person's choice of the song's version stands, the download takes the video
+            // its own gates heard (another person's heart keeps what that person heard), then the
+            // chosen video, and never a searched or another pinned video.
+            let (chosen, chosen_imported): (Option<Vec<String>>, bool) = {
+                let snapshot = routing.snapshot();
+                let imported = matches!(self.id_registry.pick_for(&snapshot), PickState::Imported);
+                let chosen = self.id_registry.pin_guarded(&snapshot).then(|| {
+                    let heard = download
+                        .gates
+                        .iter()
+                        .filter_map(|gate| gate.heard.as_ref())
+                        .filter_map(|heard| heard.source.video_id())
+                        .map(str::to_string);
+                    let mut order: Vec<String> = Vec::new();
+                    for video in heard.chain(self.id_registry.song_video(&snapshot)) {
+                        if !order.contains(&video) {
+                            order.push(video);
+                        }
+                    }
+                    order
+                });
+                (chosen, imported)
+            };
+            YouTubeResume {
+                chosen,
+                chosen_imported,
+                tried: Vec::new(),
+                last_refusal: None,
+                next_pass: 0,
+                pending: None,
+            }
+        });
+
+        let judged_outcome = download.judged.take();
+        download.set_pending_candidate(false);
+        if let Some(pending) = yt.pending.take() {
+            if judged_outcome == Some(CandidateJudged::Pass) {
+                yt.last_refusal = Some(pending.error_text);
+                yt.next_pass = pending.pass + 1;
+            } else {
+                yt.tried.retain(|v| v != &pending.video_id);
+                yt.next_pass = pending.pass;
+            }
+        }
+
+        while yt.next_pass < MAX_VIDEOS {
+            let pass = yt.next_pass;
             let r = checked_snapshot(routing, download);
-            // A video a heart's or a play's gate refused for this version is not tried for it.
-            let refused_here: Vec<String> = r
-                .you_tube_id
-                .iter()
-                .filter(|video| self.denied_for_gates(download, YOUTUBE_PEER, video))
-                .cloned()
-                .collect();
+            // Every video a heart's or play's gate refused for this version is skipped across runs.
+            let refused_here = self.denied_filenames_for_gates(download, YOUTUBE_PEER);
             let skip: Vec<String> = r
                 .refused_videos
                 .iter()
-                .chain(tried.iter())
+                .chain(yt.tried.iter())
                 .chain(refused_here.iter())
                 .cloned()
                 .collect();
             // The song's takes, read from the copy with no routing locked (none while a choice holds
             // the song). With marks on them a video a gate heard goes first, then a pin no take marks.
-            let takes = if chosen.is_none() {
+            let takes = if yt.chosen.is_none() {
                 self.id_registry.takes_for(&r)
             } else {
                 TakeMarks::default()
             };
-            let mut video_id = match &chosen {
+            let mut video_id = match &yt.chosen {
                 Some(order) => order
                     .iter()
                     .find(|v| !skip.contains(v) && !self.denied_for_gates(download, YOUTUBE_PEER, v))
@@ -787,11 +1186,7 @@ impl SoulseekDownloadService {
             };
             // What is known of a video looked up here; a pinned one is known by its id alone.
             let mut picked: Option<PreviewFacts> = None;
-            if video_id.is_none() && chosen.is_none() {
-                // The same pick a play makes, the tried and refused videos skipped. It replaces
-                // the song's pin only when that pin is a video this download already left, and never
-                // a pin a take marks (inside the pick only the song's row or the take's proven
-                // video does).
+            if video_id.is_none() && yt.chosen.is_none() {
                 let pinned = r.you_tube_id.clone().filter(|v| !v.is_empty());
                 let pin = if pinned.as_deref().is_some_and(|v| takes.marks(v)) {
                     Pin::Fill
@@ -808,7 +1203,6 @@ impl SoulseekDownloadService {
                     VideoPick::Picked(hit) if !skip.contains(&hit.video_id) => Some(hit),
                     _ => None,
                 };
-                // A YouTube Music row credits the artist asked for; a video, its channel.
                 picked = hit.as_ref().map(|hit| PreviewFacts {
                     video_id: hit.video_id.clone(),
                     title: hit.title.clone(),
@@ -821,7 +1215,6 @@ impl SoulseekDownloadService {
                     album: hit.album.clone(),
                 });
                 video_id = hit.map(|h| h.video_id);
-                // Nothing else could be had: the marked pin itself, so the song still lands.
                 if video_id.is_none() {
                     video_id = pinned.filter(|v| {
                         takes.marks(v)
@@ -833,7 +1226,7 @@ impl SoulseekDownloadService {
             let Some(video_id) = video_id else {
                 break;
             };
-            tried.push(video_id.clone());
+            yt.tried.push(video_id.clone());
             base.log_step(
                 &track_key,
                 acquisition_event_kinds::FOUND,
@@ -853,21 +1246,76 @@ impl SoulseekDownloadService {
                 base.track(|t| report.bytes(t, done, total))
             });
             let mut on_fraction = |fraction: f64| base.track(|t| report.fraction(t, fraction));
-            let path = or_canceled(ct, async {
-                Ok(self
-                    .you_tube_file(&video_id, format, &incoming, &r, &mut on_bytes, &mut on_fraction)
-                    .await)
+            let fetched_path = or_canceled(ct, async {
+                self.you_tube_file(
+                    &video_id,
+                    format,
+                    &incoming,
+                    &r,
+                    download.passes.as_ref(),
+                    &mut on_bytes,
+                    &mut on_fraction,
+                )
+                .await
+                .map_err(GatedFsError::into_anyhow)
             })
-            .await?;
-            let Some(path) = path.filter(|p| !p.is_empty() && file_exists(p)) else {
+            .await;
+            let fetched_path = match fetched_path {
+                Ok(path) => path,
+                Err(err) => {
+                    if is_gate_fs_error(&err) {
+                        if err.downcast_ref::<RootFileError>().is_some() {
+                            yt.pending = Some(PendingYouTubeAttempt {
+                                pass,
+                                video_id,
+                                error_text: err.to_string(),
+                            });
+                            download.set_pending_candidate(true);
+                        } else {
+                            yt.tried.retain(|v| v != &video_id);
+                            yt.next_pass = pass;
+                        }
+                        source_state.youtube = Some(yt);
+                        store_source_state(download, source_state);
+                    }
+                    return Err(err);
+                }
+            };
+            let existing_path = match fetched_path {
+                Some(ref p) if !p.is_empty() => match file_exists_with_pass(download.passes.as_ref(), p) {
+                    Ok(true) => Some(p.clone()),
+                    Ok(false) => None,
+                    Err(gated_err) => {
+                        let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                        let err = gated_err.into_anyhow();
+                        if is_root_file {
+                            yt.pending = Some(PendingYouTubeAttempt {
+                                pass,
+                                video_id,
+                                error_text: err.to_string(),
+                            });
+                            download.set_pending_candidate(true);
+                        } else {
+                            yt.tried.retain(|v| v != &video_id);
+                            yt.next_pass = pass;
+                        }
+                        source_state.youtube = Some(yt);
+                        store_source_state(download, source_state);
+                        return Err(err);
+                    }
+                },
+                _ => None,
+            };
+            let Some(path) = existing_path else {
                 // One video that could not be saved is no reason to give up: the next is tried.
                 warn!(
                     "YouTube download failed for video {video_id} of '{artist} - {title}'; trying the next video"
                 );
-                last_refusal = Some(format!("YouTube download failed for '{artist} - {title}'"));
+                yt.last_refusal = Some(format!("YouTube download failed for '{artist} - {title}'"));
                 if ct.is_cancelled() {
                     return Err(OperationCanceled.into());
                 }
+                yt.next_pass = pass + 1;
                 base.track(|t| {
                     t.stage(
                         &provider,
@@ -903,11 +1351,28 @@ impl SoulseekDownloadService {
                         verdict.apply_tags_to(&mut download.song);
                         download.song.verification = Some(Box::new(verdict));
                         download.fetched_video = Some(video_id.clone());
+                        store_source_state(download, source_state);
                         return Ok(path);
+                    }
+                    FileJudged::GateError(err) => {
+                        if err.downcast_ref::<RootFileError>().is_some() {
+                            yt.pending = Some(PendingYouTubeAttempt {
+                                pass,
+                                video_id,
+                                error_text: err.to_string(),
+                            });
+                            download.set_pending_candidate(true);
+                        } else {
+                            yt.tried.retain(|v| v != &video_id);
+                            yt.next_pass = pass;
+                        }
+                        source_state.youtube = Some(yt);
+                        store_source_state(download, source_state);
+                        return Err(err);
                     }
                     FileJudged::Hold(held) => return Err(held.into()),
                     FileJudged::NotProven(_) => {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &path);
                         return Err(not_proven());
                     }
                     FileJudged::Refuse {
@@ -916,7 +1381,7 @@ impl SoulseekDownloadService {
                         refused,
                         ..
                     } => {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &path);
                         if !refused.is_empty()
                             && names_another_recording(&verdict, &artist, &title, r.duration, &takes)
                         {
@@ -928,10 +1393,11 @@ impl SoulseekDownloadService {
                         } else {
                             self.deny_for_gates(download, &refused, YOUTUBE_PEER, &video_id, &reason);
                         }
-                        last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {reason}"));
+                        yt.last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {reason}"));
                         if ct.is_cancelled() {
                             return Err(OperationCanceled.into());
                         }
+                        yt.next_pass = pass + 1;
                         continue;
                     }
                 }
@@ -961,60 +1427,83 @@ impl SoulseekDownloadService {
             } else {
                 (asked.await, false)
             };
-            if turned_away && let Some(moved) = move_to_hold(base, &download.song, &path) {
-                // Judged while it is there, so it is stamped with its folder's token and a later look tells it.
-                crate::services::common::folder_token::shared()
-                    .judge_known_async(vec![moved.clone()])
-                    .await;
-                if let Some(video_id) = self.id_registry.song_video(&r) {
-                    self.held_sources
-                        .lock()
-                        .insert(moved.clone(), HeldSource::YouTube { video_id });
+            if turned_away {
+                match move_to_hold_with_pass(base, &download.song, &path, download.passes.as_ref()) {
+                    Ok(Some(moved)) => {
+                        // Judged while it is there, so it is stamped with its folder's token and a later look tells it.
+                        crate::services::common::folder_token::shared()
+                            .judge_known_async(vec![moved.clone()])
+                            .await;
+                        if let Some(video_id) = self.id_registry.song_video(&r) {
+                            self.held_sources
+                                .lock()
+                                .insert(moved.clone(), HeldSource::YouTube { video_id });
+                        }
+                        return Err(AcquisitionHeld {
+                            waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::AcoustId,
+                            line: "Waiting for AcoustID".to_string(),
+                            files: vec![moved],
+                            lidarr: Vec::new(),
+                            users: Vec::new(),
+                        }
+                        .into());
+                    }
+                    Ok(None) => {}
+                    Err(gated_err) => {
+                        let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                        let err = gated_err.into_anyhow();
+                        if is_root_file {
+                            yt.pending = Some(PendingYouTubeAttempt {
+                                pass,
+                                video_id,
+                                error_text: err.to_string(),
+                            });
+                            download.set_pending_candidate(true);
+                        } else {
+                            yt.tried.retain(|v| v != &video_id);
+                            yt.next_pass = pass;
+                        }
+                        source_state.youtube = Some(yt);
+                        store_source_state(download, source_state);
+                        return Err(err);
+                    }
                 }
-                return Err(AcquisitionHeld {
-                    waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::AcoustId,
-                    line: "Waiting for AcoustID".to_string(),
-                    files: vec![moved],
-                    lidarr: Vec::new(),
-                    users: Vec::new(),
-                }
-                .into());
             }
             if verdict.verdict != VerificationVerdict::Mismatch
                 && self.import_refuses(base, download, &path, &mut verdict, &LabelSource::TheFile)
             {
-                let _ = std::fs::remove_file(&path);
-                last_refusal = Some(format!(
+                let _ = remove_file_with_pass(download.passes.as_ref(), &path);
+                yt.last_refusal = Some(format!(
                     "AcoustID's reading names another recording than '{artist} - {title}' for YouTube's video"
                 ));
                 if ct.is_cancelled() {
                     return Err(OperationCanceled.into());
                 }
+                yt.next_pass = pass + 1;
                 continue;
             }
             if let Some(why) = self.denied_by_sound(base, download, &verdict) {
-                let _ = std::fs::remove_file(&path);
-                last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {why}"));
+                let _ = remove_file_with_pass(download.passes.as_ref(), &path);
+                yt.last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {why}"));
                 if ct.is_cancelled() {
                     return Err(OperationCanceled.into());
                 }
+                yt.next_pass = pass + 1;
                 continue;
             }
-            // A video AcoustID names in another script lands unproven only when its recording can
-            // be believed at the song's length; otherwise the next video is tried and nothing is
-            // remembered against this one.
             let video_now = self.id_registry.song_video(&r);
             verdict = match settle_other_script(verdict, r.proven.as_ref(), video_now.as_deref(), r.duration)
             {
                 OtherScriptSays::Settled(settled) => settled,
                 OtherScriptSays::Drop(_) => {
-                    let _ = std::fs::remove_file(&path);
-                    last_refusal = Some(format!(
+                    let _ = remove_file_with_pass(download.passes.as_ref(), &path);
+                    yt.last_refusal = Some(format!(
                         "YouTube's video for '{artist} - {title}' {OTHER_SCRIPT_UNFIT}"
                     ));
                     if ct.is_cancelled() {
                         return Err(OperationCanceled.into());
                     }
+                    yt.next_pass = pass + 1;
                     continue;
                 }
             };
@@ -1045,7 +1534,7 @@ impl SoulseekDownloadService {
                         verdict = kept;
                     }
                     KeylessStep::Refuse { reason, verdict: _ } => {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &path);
                         routing.lock().refuse_video(&video_id);
                         self.id_registry.mark_changed_routing(routing);
                         self.id_registry.refuse_video(&track_key, &video_id);
@@ -1056,14 +1545,15 @@ impl SoulseekDownloadService {
                             .map(|gate| gate.r.clone().unwrap_or_default())
                             .collect();
                         self.deny_for_gates(download, &gates_r, YOUTUBE_PEER, &video_id, &reason);
-                        last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {reason}"));
+                        yt.last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {reason}"));
                         if ct.is_cancelled() {
                             return Err(OperationCanceled.into());
                         }
+                        yt.next_pass = pass + 1;
                         continue;
                     }
                     KeylessStep::Drop => {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &path);
                         return Err(not_proven());
                     }
                 }
@@ -1072,15 +1562,15 @@ impl SoulseekDownloadService {
             if verdict.verdict == VerificationVerdict::Mismatch {
                 if verdict.r#match.is_none() && verdict.matched_title.as_deref().is_none_or(str::is_empty) {
                     // No decodable audio at all: a broken file, not a question.
-                    let _ = std::fs::remove_file(&path);
+                    let _ = remove_file_with_pass(download.passes.as_ref(), &path);
                     return Err(InvalidOperationException(format!(
                         "YouTube delivered no decodable audio for '{artist} - {title}'"
                     ))
                     .into());
                 }
-                if names_another_recording(&verdict, &artist, &title, r.duration, &takes) {
-                    // Another recording is not a take of this song: kept, it would play under
-                    // this song's name, and the video stays pinned for every later play.
+                if yt.chosen.is_none()
+                    && names_another_recording(&verdict, &artist, &title, r.duration, &takes)
+                {
                     warn!(
                         "AcoustID says YouTube's video {video_id} for '{artist} - {title}' is {}; discarding it",
                         verdict.describe()
@@ -1097,18 +1587,19 @@ impl SoulseekDownloadService {
                         }),
                         verdict.heard(),
                     );
-                    let _ = std::fs::remove_file(&path);
+                    let _ = remove_file_with_pass(download.passes.as_ref(), &path);
                     routing.lock().refuse_video(&video_id);
                     self.id_registry.mark_changed_routing(routing);
                     self.id_registry.refuse_video(&track_key, &video_id);
                     self.id_registry.refuse_song_video(&artist, &title, &video_id);
-                    last_refusal = Some(format!(
+                    yt.last_refusal = Some(format!(
                         "AcoustID identified YouTube's video for '{artist} - {title}' as {}",
                         verdict.describe()
                     ));
                     if ct.is_cancelled() {
                         return Err(OperationCanceled.into());
                     }
+                    yt.next_pass = pass + 1;
                     continue;
                 }
                 warn!(
@@ -1125,13 +1616,12 @@ impl SoulseekDownloadService {
                 verdict.verdict = VerificationVerdict::Inconclusive;
                 verdict.reason = InconclusiveReason::SourceDisagreed;
             } else {
-                // A lone link to the song is backed by the video itself when that video's own
-                // title, artist and length name the song: a second word, independent of AcoustID.
                 let request = PreviewRequest {
                     artist: &artist,
                     title: &title,
                     seconds: r.duration.filter(|s| *s > 0),
                     video_id: Some(video_id.as_str()),
+                    trusted_video: false,
                     marked: &[],
                     background: false,
                 };
@@ -1156,14 +1646,19 @@ impl SoulseekDownloadService {
             download.fetched_video = Some(video_id.clone());
             self.judge_joiners(download, &path, None, LabelSource::TheFile)
                 .await;
+            store_source_state(download, source_state);
             return Ok(path);
         }
-        if chosen.is_some() {
-            return Err(file_not_found(
-                "The version chosen for this song could not be fetched from YouTube".to_string(),
-            ));
+        store_source_state(download, source_state);
+        if yt.chosen.is_some() {
+            let msg = if yt.chosen_imported {
+                "The video from this playlist could not be fetched from YouTube, so no other copy was tried"
+            } else {
+                "The version chosen for this song could not be fetched from YouTube"
+            };
+            return Err(file_not_found(msg.to_string()));
         }
-        Err(file_not_found(last_refusal.unwrap_or_else(|| {
+        Err(file_not_found(yt.last_refusal.unwrap_or_else(|| {
             format!("No YouTube match for '{artist} - {title}'")
         })))
     }
@@ -1195,6 +1690,9 @@ impl SoulseekDownloadService {
         // The video the song plays for new work: a person's choice when one stands. A video the
         // song's takes mark is never the reference (none for a song a choice guards).
         let video = self.id_registry.song_video(routing);
+        // Only trust playlist-imported pins as preview references (existing manual version picks
+        // keep their previous behavior).
+        let trusted_video = matches!(self.id_registry.pick_for(routing), PickState::Imported);
         let marked = self.id_registry.unguarded_marks(routing);
         let request = PreviewRequest {
             artist: &artist,
@@ -1203,6 +1701,7 @@ impl SoulseekDownloadService {
             // shown length nothing vouches for this track.
             seconds: routing.duration.filter(|s| *s > 0),
             video_id: video.as_deref(),
+            trusted_video,
             marked: &marked,
             background,
         };
@@ -1328,91 +1827,114 @@ impl SoulseekDownloadService {
     /// folder is found and its root learned, so downloads stay parallel and exact; or slskd ignored
     /// the folder (a subdirectory pattern of {}), and the file is found by name the old way and
     /// downloads go one at a time from here on.
-    fn find_outside_job(
+    fn find_outside_job_with_pass(
         &self,
         base: &BaseDownloadService,
+        passes: Option<&PassSet>,
         job_dir: &str,
         hit: &SoulseekFileHit,
         require_exact_size: bool,
         excluded: &[String],
-    ) -> Option<String> {
+    ) -> Result<Option<String>, GatedFsError> {
         let job = job_dir.rsplit('/').next().unwrap_or(job_dir);
         let tail = combine(&combine(INCOMING_FOLDER_NAME, "slskd"), job);
         let download_path = base.download_path();
         let mut roots: Vec<&str> = Vec::new();
         for root in [download_path.as_str(), "/music"] {
-            if !root.is_empty() && !roots.contains(&root) {
-                roots.push(root);
+            if root.is_empty() || roots.contains(&root) {
+                continue;
             }
+            if root == "/music"
+                && let Some(passes) = passes
+                && !matches!(
+                    passes.roots().match_path(Path::new(root)),
+                    RootMatch::Under { .. }
+                )
+            {
+                continue;
+            }
+            roots.push(root);
         }
         for root in roots {
-            let attempt = (|| -> std::io::Result<Option<String>> {
-                if !Path::new(root).is_dir() {
-                    return Ok(None);
-                }
-                let Some(folder) = find_directory(root, job, |d| d.ends_with(&tail))? else {
-                    return Ok(None);
-                };
-                let learned = folder[..folder.len() - tail.len()]
-                    .trim_end_matches(['/', '\\'])
-                    .to_string();
-                if let Some(found) = resolve_in_job(
-                    std::slice::from_ref(&learned),
-                    job_dir,
-                    &hit.filename,
-                    hit.size,
-                    require_exact_size,
-                ) {
-                    {
-                        let mut learned_roots = self.learned_roots.lock();
-                        if !learned_roots.contains(&learned) {
-                            learned_roots.push(learned.clone());
-                        }
+            if !is_dir_with_pass(passes, root)? {
+                continue;
+            }
+            let Some(folder) = find_directory_with_pass(passes, root, job, |d| d.ends_with(&tail))? else {
+                continue;
+            };
+            let learned = folder[..folder.len() - tail.len()]
+                .trim_end_matches(['/', '\\'])
+                .to_string();
+            if let Some(found) = resolve_in_job_with_pass(
+                passes,
+                std::slice::from_ref(&learned),
+                job_dir,
+                &hit.filename,
+                hit.size,
+                require_exact_size,
+            )? {
+                {
+                    let mut learned_roots = self.learned_roots.lock();
+                    if !learned_roots.contains(&learned) {
+                        learned_roots.push(learned.clone());
                     }
-                    info!(
-                        "slskd's downloads directory is {learned} as Octo sees it; job folders are looked for there too"
-                    );
-                    if let Some(concurrency) = base.concurrency() {
-                        concurrency.prove();
-                    }
-                    return Ok(Some(found));
                 }
-                Ok(None)
-            })();
-            match attempt {
-                Ok(Some(found)) => return Some(found),
-                Ok(None) => {}
-                Err(e) => debug!("Looking for job folder {job} under {root} failed: {e}"),
+                info!(
+                    "slskd's downloads directory is {learned} as Octo sees it; job folders are looked for there too"
+                );
+                if let Some(concurrency) = base.concurrency() {
+                    concurrency.prove();
+                }
+                return Ok(Some(found));
             }
         }
 
-        let elsewhere = self.resolve_landed(base, &hit.filename, hit.size, require_exact_size, excluded)?;
+        let Some(elsewhere) = self.resolve_landed_with_pass(
+            base,
+            passes,
+            &hit.filename,
+            hit.size,
+            require_exact_size,
+            excluded,
+        )?
+        else {
+            return Ok(None);
+        };
         if let Some(concurrency) = base.concurrency() {
             concurrency.refuse("slskd put a download outside the folder Octo asked for");
         }
-        Some(elsewhere)
+        Ok(Some(elsewhere))
     }
 
     /// Removes job folders a placed or discarded download left empty, after half an hour so an album
     /// batch between two files is left alone, and any job folder a day old. Only inside Octo's own
     /// slskd job folder; nothing else is touched.
-    fn sweep_job_folders(&self, base: &BaseDownloadService) {
+    fn sweep_job_folders_with_pass(
+        &self,
+        base: &BaseDownloadService,
+        passes: Option<&PassSet>,
+    ) -> Result<(), GatedFsError> {
         let download_path = base.download_path();
         if download_path.is_empty() {
-            return;
+            return Ok(());
         }
         let jobs = combine(&combine(&download_path, INCOMING_FOLDER_NAME), "slskd");
-        let sweep = || -> std::io::Result<()> {
-            if !Path::new(&jobs).is_dir() {
+        let sweep = || -> Result<(), GatedFsError> {
+            if !is_dir_with_pass(passes, &jobs)? {
                 return Ok(());
             }
-            for entry in std::fs::read_dir(&jobs)? {
-                let dir = entry?.path();
-                if !dir.is_dir() {
-                    continue;
-                }
-                let empty = std::fs::read_dir(&dir)?.next().is_none();
-                let age = age_of(&std::fs::metadata(&dir)?.modified()?);
+            for dir in subdirs_in_with_pass(passes, &jobs)? {
+                let empty = match read_dir_entries_with_pass(passes, &dir) {
+                    Ok(entries) => entries.is_empty(),
+                    Err(err) if err.is_not_found() => continue,
+                    Err(err) => return Err(err),
+                };
+                let modified = match modified_time_with_pass(passes, &dir) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => continue,
+                    Err(err) => return Err(err),
+                };
+                let age = age_of(&modified);
                 let young = if empty {
                     age < Duration::from_secs(30 * 60)
                 } else {
@@ -1422,16 +1944,27 @@ impl SoulseekDownloadService {
                     continue;
                 }
                 if empty {
-                    std::fs::remove_dir(&dir)?;
+                    remove_dir_with_pass(passes, &dir)?;
                 } else {
-                    std::fs::remove_dir_all(&dir)?;
-                    info!("Removed a stale download folder {}", dir.display());
+                    remove_dir_all_with_pass(passes, &dir)?;
+                    info!("Removed a stale download folder {dir}");
                 }
             }
             Ok(())
         };
-        if let Err(e) = sweep() {
-            debug!("Could not sweep {jobs}: {e}");
+        match sweep() {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.is_stale()
+                    || err.is_needs_gate()
+                    || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+            {
+                Err(err)
+            }
+            Err(err) => {
+                debug!("Could not sweep {jobs}: {err}");
+                Ok(())
+            }
         }
     }
 
@@ -1484,29 +2017,33 @@ impl SoulseekDownloadService {
         names
     }
 
-    fn resolve_landed(
+    fn resolve_landed_with_pass(
         &self,
         base: &BaseDownloadService,
+        passes: Option<&PassSet>,
         remote_filename: &str,
         expected_size: i64,
         require_exact_size: bool,
         excluded: &[String],
-    ) -> Option<String> {
+    ) -> Result<Option<String>, GatedFsError> {
         let mut roots: Vec<String> = Vec::new();
         let download_path = base.download_path();
         if !download_path.is_empty() {
             roots.push(download_path);
         }
-        if !roots.iter().any(|r| r == "/music") {
+        if !roots.iter().any(|r| r == "/music")
+            && passes
+                .is_none_or(|p| matches!(p.roots().match_path(Path::new("/music")), RootMatch::Under { .. }))
+        {
             roots.push("/music".to_string());
         }
-        resolve_local_path(
+        resolve_local_path_with_pass(
+            passes,
             remote_filename,
             expected_size,
             require_exact_size,
             &roots,
             excluded,
-            Some(&|root: &str, message: &str| debug!("Path scan failed under {root}: {message}")),
         )
     }
 
@@ -1528,7 +2065,8 @@ impl SoulseekDownloadService {
                 .strict(strict)
                 .album(album)
                 .artist(artist)
-                .want_clean(want_clean),
+                .want_clean(want_clean)
+                .prefer_higher_resolution(self.settings.prefer_higher_resolution),
             &self.settings.preferred_extension,
             self.settings.min_file_size_bytes,
             |h| candidate_allowed(h, Some(&self.rejected_peers), remembers, scope),
@@ -1857,7 +2395,8 @@ impl SoulseekDownloadService {
                 None,
             )
         });
-        self.sweep_job_folders(base);
+        self.sweep_job_folders_with_pass(base, download.passes.as_ref())
+            .map_err(GatedFsError::into_anyhow)?;
         // The song every refusal of this walk is remembered for and read by.
         let scope = SongScope::of_routing(
             download.song.external_provider.as_deref().unwrap_or(&provider),
@@ -1865,140 +2404,157 @@ impl SoulseekDownloadService {
             routing,
         );
 
-        // A download ahead leaves a file an album walk queued to the walk, which keeps the song in
-        // the library.
-        if download.ahead && self.prepared.lock().contains_key(&track_key) {
-            return Err(AheadBusy.into());
-        }
-        // A copy picked in Find songs is the only one tried: no search, and no other peer after it.
-        // A download ahead leaves the pick to the download it was made for.
-        let picked = base
-            .services()
-            .picks
-            .as_ref()
-            .filter(|_| !download.ahead)
-            .and_then(|picks| picks.take(&track_key, SOULSEEK_SOURCE))
-            .and_then(|pick| pick.to_hit());
-        let remembers = self.verification.remembers_rejections();
-        let song_judged = Judged {
-            title: &title,
-            album: routing.album.as_deref(),
-            duration: routing.duration,
-            settings: &self.settings,
-            rejected: Some(&self.rejected_peers),
-            remembers_rejections: remembers,
-            artist: routing.artist.as_deref(),
-            scope: Some(&scope),
-        };
-        // Never a file already found to be the wrong recording, and, in place of a library file,
-        // only one that passes the search's own name, length and version checks.
-        if let Some(picked) = &picked
-            && let Some(refusal) =
-                soulseek_candidates::pick_refusal(picked, song_judged, download.replacing_path.is_some())
-        {
-            warn!(
-                "Soulseek: the copy picked for '{artist} - {title}' ({} -> {}) is not fetched: {refusal}",
-                picked.username, picked.filename
-            );
-            base.log_step(
-                &track_key,
-                acquisition_event_kinds::CHECK,
-                "The copy you picked was not fetched",
-                Some(&refusal),
-            );
-            return Err(file_not_found(format!(
-                "The copy you picked was not fetched: {refusal}"
-            )));
-        }
-        // Whether the picked file's own name and folder say it is the song. When they do not, the
-        // person's pick, not the name, is what stands behind it.
-        let picked_unmatched = picked
-            .as_ref()
-            .is_some_and(|picked| soulseek_candidates::judge(picked, song_judged).1 >= 2);
-        // An album walk may have queued this song's file already, from one peer's folder of the
-        // album. That file is tried first, without a search; the search runs only if it fails. A
-        // download ahead leaves it to the walk, which keeps the song in the library.
-        let prepared = if picked.is_none() && !download.ahead {
-            self.prepared.lock().remove(&track_key)
-        } else {
-            None
-        };
-        let mut searched = prepared.is_none();
-        // Whether the album folder's file for this song arrived at all, whatever the checks said.
-        let mut prepared_arrived = false;
-        // The files only the search by title alone returned, whose own artist tags are held to
-        // the song's.
         let want_clean = self.wants_clean(base, routing, download);
-        let mut title_only: HashSet<(String, String)> = HashSet::new();
-        let mut ranked = match (&picked, &prepared) {
-            (Some(picked), _) => vec![picked.clone()],
-            (None, None) => {
-                let (found, marked) = self
-                    .search_ranked(base, &track_key, routing, &scope, profile, None, want_clean, ct)
-                    .await?;
-                title_only = marked;
-                found
+        let mut source_state = take_source_state(download);
+        let mut slsk = match source_state.soulseek.take() {
+            Some(existing) => existing,
+            None => {
+                // A download ahead leaves a file an album walk queued to the walk, which keeps the
+                // song in the library.
+                if download.ahead && self.prepared.lock().contains_key(&track_key) {
+                    return Err(AheadBusy.into());
+                }
+                // A copy picked in Find songs is the only one tried: no search, and no other peer
+                // after it. A download ahead leaves the pick to the download it was made for.
+                let picked = base
+                    .services()
+                    .picks
+                    .as_ref()
+                    .filter(|_| !download.ahead)
+                    .and_then(|picks| picks.take(&track_key, SOULSEEK_SOURCE))
+                    .and_then(|pick| pick.to_hit());
+                let remembers = self.verification.remembers_rejections();
+                let song_judged = Judged {
+                    title: &title,
+                    album: routing.album.as_deref(),
+                    duration: routing.duration,
+                    settings: &self.settings,
+                    rejected: Some(&self.rejected_peers),
+                    remembers_rejections: remembers,
+                    artist: routing.artist.as_deref(),
+                    scope: Some(&scope),
+                };
+                if let Some(picked) = &picked
+                    && let Some(refusal) = soulseek_candidates::pick_refusal(
+                        picked,
+                        song_judged,
+                        download.replacing_path.is_some(),
+                    )
+                {
+                    warn!(
+                        "Soulseek: the copy picked for '{artist} - {title}' ({} -> {}) is not fetched: {refusal}",
+                        picked.username, picked.filename
+                    );
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::CHECK,
+                        "The copy you picked was not fetched",
+                        Some(&refusal),
+                    );
+                    return Err(file_not_found(format!(
+                        "The copy you picked was not fetched: {refusal}"
+                    )));
+                }
+                let picked_unmatched = picked
+                    .as_ref()
+                    .is_some_and(|picked| soulseek_candidates::judge(picked, song_judged).1 >= 2);
+                let prepared = if picked.is_none() && !download.ahead {
+                    self.prepared.lock().remove(&track_key)
+                } else {
+                    None
+                };
+                let searched = prepared.is_none();
+                let mut title_only: HashSet<(String, String)> = HashSet::new();
+                let mut ranked = match (&picked, &prepared) {
+                    (Some(picked), _) => vec![picked.clone()],
+                    (None, None) => {
+                        let (found, marked) = self
+                            .search_ranked(base, &track_key, routing, &scope, profile, None, want_clean, ct)
+                            .await?;
+                        title_only = marked;
+                        found
+                    }
+                    (None, Some(p)) => vec![p.hit.clone()],
+                };
+                if download.flac_only {
+                    ranked.retain(|hit| normalize_extension(Some(&hit.extension), &hit.filename) == "flac");
+                }
+                let ranked_is_prepared = prepared.is_some();
+
+                if ranked.is_empty() {
+                    return Err(file_not_found(format!(
+                        "No Soulseek {} found for '{artist} - {title}'",
+                        dotnet::to_upper_invariant(&self.settings.preferred_extension)
+                    )));
+                }
+
+                info!(
+                    "Soulseek: {} candidate peers for '{primary_query}', trying in order",
+                    ranked.len()
+                );
+
+                // Read before the first attempt: every resolve in the loop must already know which
+                // folder holds slskd's unfinished copies (#69).
+                let excluded = self.excluded_folders().await;
+                SoulseekResume {
+                    picked,
+                    picked_unmatched,
+                    prepared,
+                    searched,
+                    prepared_arrived: false,
+                    title_only,
+                    ranked,
+                    ranked_is_prepared,
+                    excluded,
+                    last_error: None,
+                    last_refusal: None,
+                    start_announced: false,
+                    reserve: None,
+                    tried: 0,
+                    next_index: 0,
+                    pending: None,
+                }
             }
-            (None, Some(p)) => vec![p.hit.clone()],
         };
-        // Asked for a real FLAC copy: only FLAC files are tried.
-        if download.flac_only {
-            ranked.retain(|hit| normalize_extension(Some(&hit.extension), &hit.filename) == "flac");
+
+        let judged_outcome = download.judged.take();
+        download.set_pending_candidate(false);
+        if let Some(pending) = slsk.pending.take() {
+            if judged_outcome == Some(CandidateJudged::Pass) {
+                // Outer-loop judgment confirmed the root is healthy: count this candidate once and
+                // advance to the next peer.
+                slsk.last_error = Some(pending.error_text);
+                slsk.next_index = pending.index + 1;
+            } else {
+                // Re-entered after a closed or stale root: retry the same candidate from the top.
+                slsk.tried = slsk.tried.saturating_sub(1);
+                slsk.next_index = pending.index;
+            }
         }
-        // Whether `ranked` is the album folder's copy.
-        let mut ranked_is_prepared = prepared.is_some();
 
-        if ranked.is_empty() {
-            return Err(file_not_found(format!(
-                "No Soulseek {} found for '{artist} - {title}'",
-                dotnet::to_upper_invariant(&self.settings.preferred_extension)
-            )));
-        }
-
-        info!(
-            "Soulseek: {} candidate peers for '{primary_query}', trying in order",
-            ranked.len()
-        );
-
-        // Read before the first attempt: every resolve in the loop must already know which
-        // folder holds slskd's unfinished copies (#69).
-        let excluded = self.excluded_folders().await;
-
-        let mut last_error: Option<String> = None;
-        // The last file AcoustID refused, as the error it left and the reason in words ("is a
-        // live recording, from 'X'"), so a failure that ends on it leads with why.
-        let mut last_refusal: Option<(String, String)> = None;
-        let mut start_announced = false;
-
-        // A file that claims to be lossless and whose spectrum says it was made from a lossy
-        // one, or a clean-tagged copy received when an Explicit version is preferred. Both are
-        // still the right song, so they are held back rather than thrown away: a later peer's
-        // better copy replaces them (GenuineExplicit > TranscodedExplicit > GenuineClean >
-        // TranscodedClean), and when no peer has one it is what this download delivers.
-        let mut reserve: Option<DownloadReserve> = None;
-
-        // Every peer tried, across the album folder's copy and the search after it.
-        let mut tried = 0;
         // A heart's or a play's open heard-master rounds, paused while a peer keeps the download
         // in its queue.
         let rounds = gated(download).then(|| (download.acquisition_key.clone(), download.gates.clone()));
         loop {
-            for (index, hit) in ranked.iter().enumerate() {
+            while slsk.next_index < slsk.ranked.len() {
+                let index = slsk.next_index;
+                let hit = slsk.ranked[index].clone();
                 let attempt_idx = index + 1;
-                // A file a heart's or play's gate refused before for this same version is not
-                // fetched again for it; it still serves imports and other people's hearts.
                 if self.denied_for_gates(download, &hit.username, &hit.filename) {
                     info!(
                         "Soulseek attempt {attempt_idx}: {} -> {} was refused for this version before; skipping",
                         hit.username, hit.filename
                     );
+                    slsk.next_index = index + 1;
                     continue;
                 }
-                tried += 1;
-                download.artist_free = title_only.contains(&(hit.username.clone(), hit.filename.clone()));
+                slsk.tried += 1;
+                download.artist_free = slsk
+                    .title_only
+                    .contains(&(hit.username.clone(), hit.filename.clone()));
                 info!(
                     "Soulseek attempt {attempt_idx}/{}: {} -> {} (queue={}, speed={})",
-                    ranked.len(),
+                    slsk.ranked.len(),
                     hit.username,
                     hit.filename,
                     display_option(hit.queue_length),
@@ -2006,32 +2562,33 @@ impl SoulseekDownloadService {
                 );
                 let trying = soulseek_candidates::trying_text(
                     attempt_idx,
-                    ranked.len(),
-                    ranked_is_prepared,
-                    picked.is_some(),
+                    slsk.ranked.len(),
+                    slsk.ranked_is_prepared,
+                    slsk.picked.is_some(),
                 );
-                let why = soulseek_candidates::why_chosen(hit);
+                let why = soulseek_candidates::why_chosen(&hit);
                 base.track(|t| {
                     t.trying(
                         &provider,
                         &track_key,
-                        soulseek_candidates::of(hit, Some(attempt_idx as i32), None),
+                        soulseek_candidates::of(&hit, Some(attempt_idx as i32), None),
                         &trying,
                         Some(&why),
                     )
                 });
+                if let Some(ctx) = self.candidate_context(download)
+                    && let Some(spec) = &ctx.fix_spec
+                {
+                    spec.emit_progress(attempt_idx, slsk.ranked.len(), "searching");
+                }
 
-                // Each attempt lands in a folder of its own, so finding its file never rests on the
-                // file's name, and a download beside it can never claim it. A file an album walk queued
-                // is already on its way into the walk's folder.
-                let from_album = ranked_is_prepared;
-                let album_copy = prepared.as_ref().filter(|_| from_album);
+                let from_album = slsk.ranked_is_prepared;
+                let album_copy = slsk.prepared.as_ref().filter(|_| from_album);
                 let job_dir = album_copy.map_or_else(new_job_dir, |p| p.job_dir.clone());
                 let mut transfer_id = album_copy.and_then(|p| p.transfer_id.clone());
                 let mut batched = from_album;
-
-                // Used to decide whether a rejected file is ours to delete.
                 let attempt_started_utc = album_copy.map_or_else(Utc::now, |p| p.queued_utc);
+                let mut enqueued_here = false;
 
                 if !from_album {
                     let enqueued = or_canceled(ct, async {
@@ -2066,8 +2623,11 @@ impl SoulseekDownloadService {
                         Ok(Some(id)) => {
                             transfer_id = Some(id);
                             batched = true;
+                            enqueued_here = true;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            enqueued_here = true;
+                        }
                         Err(e) => {
                             warn!(
                                 "Soulseek enqueue failed for {} ({e}); trying next peer",
@@ -2079,14 +2639,13 @@ impl SoulseekDownloadService {
                                 &format!("{} would not take the request", hit.username),
                                 user_safe(Some(&e.to_string())).as_deref(),
                             );
-                            last_error = Some(e.to_string());
+                            slsk.last_error = Some(e.to_string());
+                            slsk.next_index = index + 1;
                             continue;
                         }
                     }
                 }
 
-                // A peer took it, but it can sit in that peer's queue for a while, so this still
-                // reads as searching until bytes move. A retry on the next peer starts from nothing.
                 base.track(|t| {
                     t.stage(
                         &provider,
@@ -2097,13 +2656,8 @@ impl SoulseekDownloadService {
                     )
                 });
 
-                // Announced only after a peer actually accepted the transfer -- firing
-                // before the loop would claim a start that five straight rejections later
-                // never happened. Once per track: a retry on the next peer is the same
-                // download, not a new one. SizeBytes is this candidate's advertised size;
-                // DownloadCompleted carries the real file's.
-                if !download.suppress_notify && !start_announced {
-                    start_announced = true;
+                if !download.suppress_notify && !slsk.start_announced {
+                    slsk.start_announced = true;
                     base.notifications().notify(NotificationEvent {
                         artist: routing.artist.clone(),
                         title: routing.title.clone(),
@@ -2116,17 +2670,6 @@ impl SoulseekDownloadService {
                     });
                 }
 
-                // Canceling the WAIT must never cancel the TRANSFER. slskd already accepted the
-                // enqueue and keeps going on its own, so letting this throw straight out of the
-                // loop is what used to lose a finished download: the disk check, the move, the
-                // registration and the rescan were all skipped while the file quietly landed
-                // anyway.
-                //
-                // slskd's size is the real one once the peer answers; the search's is
-                // what the peer advertised, kept for polls that leave it out.
-                // A peer that said it could send now gets FIRST_BYTE_WAIT to start; one that said
-                // it would queue us keeps the whole quiet window. While nothing moves, the row says
-                // whom it waits on, once, after WAITING_NOTE_AFTER.
                 let promised_now = hit.has_free_upload_slot == Some(true) || hit.queue_length == Some(0);
                 let first_byte = promised_now.then_some(FIRST_BYTE_WAIT);
                 let asked_at = Instant::now();
@@ -2148,7 +2691,6 @@ impl SoulseekDownloadService {
                                 Some(&words),
                             )
                         });
-                        // A wait on a peer's queue never keeps a heard copy or its place.
                         if let Some((key, gates)) = &rounds {
                             self.verification.pause_rounds(key, gates);
                         }
@@ -2184,25 +2726,8 @@ impl SoulseekDownloadService {
                     Err(e) => (None, Some(client_error(e))),
                 };
 
-                // An slskd HTTP timeout and a client disconnect both surface as
-                // cancellations, so the token is the only reliable way to
-                // tell "the caller left" from "slskd was slow".
                 let caller_gave_up = ct.is_cancelled();
 
-                // Regardless of slskd's reported final state, the authoritative
-                // signal is the filesystem. slskd sometimes drops successful
-                // transfers from /api/v0/transfers/downloads/<user> between our
-                // polls, so we'd see Errored/timeout even though the file landed
-                // on disk a second ago. Check disk first; fall back to "this
-                // peer failed, try the next" only when the file truly isn't there.
-                //
-                // The usual 64KB size tolerance absorbs slskd's own size drift, but
-                // an interrupted transfer is far more likely to be genuinely
-                // truncated, so demand an exact match before promoting one.
-                //
-                // The check re-polls the disk for a bounded window: slskd reports
-                // Succeeded BEFORE moving the file out of its incomplete directory,
-                // and on bind mounts that move is a copy that can take seconds.
                 let max_wait = if state == Some(SoulseekTransferState::Succeeded) {
                     Duration::from_secs(15)
                 } else {
@@ -2213,17 +2738,92 @@ impl SoulseekDownloadService {
                 } else {
                     Vec::new()
                 };
-                // Where this attempt's file is now, asked again after a check that took seconds.
-                let find_own_file = || {
+                let find_own_file = |passes: Option<&PassSet>| -> Result<Option<String>, GatedFsError> {
                     if batched {
-                        resolve_in_job(&job_roots, &job_dir, &hit.filename, hit.size, caller_gave_up)
+                        resolve_in_job_with_pass(
+                            passes,
+                            &job_roots,
+                            &job_dir,
+                            &hit.filename,
+                            hit.size,
+                            caller_gave_up,
+                        )
                     } else {
-                        self.resolve_landed(base, &hit.filename, hit.size, caller_gave_up, &excluded)
+                        self.resolve_landed_with_pass(
+                            base,
+                            passes,
+                            &hit.filename,
+                            hit.size,
+                            caller_gave_up,
+                            &slsk.excluded,
+                        )
                     }
                 };
-                let mut local_path = retry_resolve(find_own_file, max_wait, Duration::from_secs(1), ct).await;
+                let resolved = retry_resolve_res(
+                    || find_own_file(download.passes.as_ref()),
+                    max_wait,
+                    Duration::from_secs(1),
+                    ct,
+                )
+                .await;
+                let mut local_path = match resolved {
+                    Ok(path) => path,
+                    Err(gated_err) => {
+                        if enqueued_here {
+                            self.slskd
+                                .remove_transfer(&hit.username, &hit.filename, transfer_id.as_deref())
+                                .await;
+                        }
+                        let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                        let err = gated_err.into_anyhow();
+                        if is_root_file {
+                            slsk.pending = Some(PendingSoulseekCandidate {
+                                index,
+                                error_text: err.to_string(),
+                            });
+                            download.set_pending_candidate(true);
+                        } else {
+                            slsk.tried = slsk.tried.saturating_sub(1);
+                            slsk.next_index = index;
+                        }
+                        source_state.soulseek = Some(slsk);
+                        store_source_state(download, source_state);
+                        return Err(err);
+                    }
+                };
                 if batched && local_path.is_none() && state == Some(SoulseekTransferState::Succeeded) {
-                    local_path = self.find_outside_job(base, &job_dir, hit, caller_gave_up, &excluded);
+                    match self.find_outside_job_with_pass(
+                        base,
+                        download.passes.as_ref(),
+                        &job_dir,
+                        &hit,
+                        caller_gave_up,
+                        &slsk.excluded,
+                    ) {
+                        Ok(found) => local_path = found,
+                        Err(gated_err) => {
+                            if enqueued_here {
+                                self.slskd
+                                    .remove_transfer(&hit.username, &hit.filename, transfer_id.as_deref())
+                                    .await;
+                            }
+                            let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                            let err = gated_err.into_anyhow();
+                            if is_root_file {
+                                slsk.pending = Some(PendingSoulseekCandidate {
+                                    index,
+                                    error_text: err.to_string(),
+                                });
+                                download.set_pending_candidate(true);
+                            } else {
+                                slsk.tried = slsk.tried.saturating_sub(1);
+                                slsk.next_index = index;
+                            }
+                            source_state.soulseek = Some(slsk);
+                            store_source_state(download, source_state);
+                            return Err(err);
+                        }
+                    }
                 } else if batched
                     && local_path.is_some()
                     && let Some(concurrency) = base.concurrency()
@@ -2231,19 +2831,17 @@ impl SoulseekDownloadService {
                     concurrency.prove();
                 }
                 if from_album && local_path.is_some() {
-                    prepared_arrived = true;
+                    slsk.prepared_arrived = true;
                 }
                 let local_path = local_path.filter(|p| !p.is_empty());
-                if let (Some(path), Some(held)) = (&local_path, &reserve)
+                if let (Some(path), Some(held)) = (&local_path, &slsk.reserve)
                     && same_path(&held.path, path)
                 {
-                    // The resolver matches on leaf name and size, so a peer offering the same rip as
-                    // the copy held back can resolve to that very file. It is not a new copy, and
-                    // every check below would either repeat itself or, worse, delete the only one.
                     info!(
                         "Soulseek attempt {attempt_idx} resolved to the copy already held back, not a new file; advancing"
                     );
-                    last_error = Some("the file found is the copy already held back".into());
+                    slsk.last_error = Some("the file found is the copy already held back".into());
+                    slsk.next_index = index + 1;
                     if caller_gave_up {
                         break;
                     }
@@ -2252,11 +2850,44 @@ impl SoulseekDownloadService {
 
                 if let Some(mut local_path) = local_path {
                     base.track(|t| t.stage(&provider, &track_key, AcquisitionState::Verifying, None, None));
+                    if let Some(ctx) = self.candidate_context(download)
+                        && let Some(spec) = &ctx.fix_spec
+                    {
+                        spec.emit_progress(attempt_idx, slsk.ranked.len(), "checking");
+                        if !spec.bad_sha256.is_empty()
+                            && let Ok(hash) = sha256_file(Path::new(&local_path)).await
+                            && hash.eq_ignore_ascii_case(&spec.bad_sha256)
+                        {
+                            let rejection = CandidateRejection {
+                                reason: "This copy is identical to the file being replaced.".to_string(),
+                                sha256: hash,
+                                fingerprint_rule: FingerprintRule::HashOnly,
+                                issue: spec.issue.as_str().to_string(),
+                                record_bad_copy: true,
+                            };
+                            discard_rejected_download_with_pass(
+                                download.passes.as_ref(),
+                                &local_path,
+                                attempt_started_utc,
+                            );
+                            self.reject_soulseek_peer(&hit, &scope, routing, &rejection.reason);
+                            self.record_candidate_rejection(
+                                Some(&ctx),
+                                download,
+                                &rejection,
+                                Some(&hit.username),
+                                Some(&hit.filename),
+                            );
+                            slsk.last_refusal = Some((rejection.reason.clone(), rejection.reason.clone()));
+                            slsk.last_error = Some(rejection.reason);
+                            slsk.next_index = index + 1;
+                            if caller_gave_up {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
 
-                    // Last line of defence, and the only one that inspects the actual audio.
-                    // A peer can advertise a length it does not deliver, and the tagger runs
-                    // straight after this and would stamp the RIGHT title onto the wrong
-                    // recording, leaving a library that looks correct and plays wrong.
                     let (matches, actual_secs) = downloaded_duration_matches(&local_path, routing.duration);
                     if !matches {
                         let expected = display_option(routing.duration);
@@ -2264,9 +2895,13 @@ impl SoulseekDownloadService {
                             "Soulseek attempt {attempt_idx} delivered the wrong recording for '{artist} - {title}': \
                              {actual_secs}s against an expected {expected}s; discarding and advancing"
                         );
-                        discard_rejected_download(&local_path, attempt_started_utc);
+                        discard_rejected_download_with_pass(
+                            download.passes.as_ref(),
+                            &local_path,
+                            attempt_started_utc,
+                        );
                         self.deny_candidate(
-                            hit,
+                            &hit,
                             &scope,
                             routing,
                             &format!("delivered {actual_secs}s for a {expected}s track"),
@@ -2281,39 +2916,84 @@ impl SoulseekDownloadService {
                             ),
                             Some("Thrown away; the peer will not be asked for it again"),
                         );
-                        last_error = Some(format!(
+                        slsk.last_error = Some(format!(
                             "peer delivered a {actual_secs}s file for a {expected}s track"
                         ));
+                        slsk.next_index = index + 1;
                         continue;
                     }
 
-                    // Same job as the duration check, one layer deeper: that one proves the file
-                    // is the right LENGTH, and a cover, a live take or an unrelated song of the
-                    // same runtime all survive it. This asks what the audio actually IS.
-                    //
-                    // Second on purpose. The check above reads a header; this one spawns a
-                    // process and makes a network call, and neither is worth spending on a file
-                    // already known to be wrong. A heart's or a play's file is judged by each
-                    // asker's own gate; every other download keeps the shipped checks (AcoustID,
-                    // then the song's YouTube preview when AcoustID has never heard the sound).
                     let length_known = routing.duration.is_some_and(|s| s > 0) && actual_secs > 0;
                     let mut judged = self
                         .judge_file(base, routing, download, &local_path, None, length_known)
                         .await;
-                    // fpcalc reports a file that is not there as undecodable audio. If the file
-                    // moved during the check, find it and ask again instead of blaming the peer for
-                    // slskd's own move.
-                    if matches!(judged, FileJudged::Refuse { .. })
-                        && !file_exists(&local_path)
-                        && let Some(moved_to) = find_own_file()
-                    {
-                        local_path = moved_to;
-                        judged = self
-                            .judge_file(base, routing, download, &local_path, None, length_known)
-                            .await;
+                    if matches!(judged, FileJudged::Refuse { .. }) {
+                        let still_there = match file_exists_with_pass(download.passes.as_ref(), &local_path) {
+                            Ok(exists) => exists,
+                            Err(gated_err) => {
+                                let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                                let err = gated_err.into_anyhow();
+                                if is_root_file {
+                                    slsk.pending = Some(PendingSoulseekCandidate {
+                                        index,
+                                        error_text: err.to_string(),
+                                    });
+                                    download.set_pending_candidate(true);
+                                } else {
+                                    slsk.tried = slsk.tried.saturating_sub(1);
+                                    slsk.next_index = index;
+                                }
+                                source_state.soulseek = Some(slsk);
+                                store_source_state(download, source_state);
+                                return Err(err);
+                            }
+                        };
+                        if !still_there {
+                            match find_own_file(download.passes.as_ref()) {
+                                Ok(Some(moved_to)) => {
+                                    local_path = moved_to;
+                                    judged = self
+                                        .judge_file(base, routing, download, &local_path, None, length_known)
+                                        .await;
+                                }
+                                Ok(None) => {}
+                                Err(gated_err) => {
+                                    let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                                    let err = gated_err.into_anyhow();
+                                    if is_root_file {
+                                        slsk.pending = Some(PendingSoulseekCandidate {
+                                            index,
+                                            error_text: err.to_string(),
+                                        });
+                                        download.set_pending_candidate(true);
+                                    } else {
+                                        slsk.tried = slsk.tried.saturating_sub(1);
+                                        slsk.next_index = index;
+                                    }
+                                    source_state.soulseek = Some(slsk);
+                                    store_source_state(download, source_state);
+                                    return Err(err);
+                                }
+                            }
+                        }
                     }
                     let verdict = match judged {
                         FileJudged::Keep(verdict) => verdict,
+                        FileJudged::GateError(err) => {
+                            if err.downcast_ref::<RootFileError>().is_some() {
+                                slsk.pending = Some(PendingSoulseekCandidate {
+                                    index,
+                                    error_text: err.to_string(),
+                                });
+                                download.set_pending_candidate(true);
+                            } else {
+                                slsk.tried = slsk.tried.saturating_sub(1);
+                                slsk.next_index = index;
+                            }
+                            source_state.soulseek = Some(slsk);
+                            store_source_state(download, source_state);
+                            return Err(err);
+                        }
                         FileJudged::Hold(held) => {
                             info!(
                                 "Soulseek attempt {attempt_idx} for '{artist} - {title}' waits: {}",
@@ -2331,8 +3011,12 @@ impl SoulseekDownloadService {
                                     );
                                 }
                             }
-                            if let Some(kept) = &reserve {
-                                discard_rejected_download(&kept.path, kept.started_utc);
+                            if let Some(kept) = &slsk.reserve {
+                                discard_rejected_download_with_pass(
+                                    download.passes.as_ref(),
+                                    &kept.path,
+                                    kept.started_utc,
+                                );
                             }
                             return Err(held.into());
                         }
@@ -2340,9 +3024,17 @@ impl SoulseekDownloadService {
                             info!(
                                 "Soulseek attempt {attempt_idx} for the play of '{artist} - {title}' is not kept: {why}"
                             );
-                            discard_rejected_download(&local_path, attempt_started_utc);
-                            if let Some(kept) = &reserve {
-                                discard_rejected_download(&kept.path, kept.started_utc);
+                            discard_rejected_download_with_pass(
+                                download.passes.as_ref(),
+                                &local_path,
+                                attempt_started_utc,
+                            );
+                            if let Some(kept) = &slsk.reserve {
+                                discard_rejected_download_with_pass(
+                                    download.passes.as_ref(),
+                                    &kept.path,
+                                    kept.started_utc,
+                                );
                             }
                             return Err(not_proven());
                         }
@@ -2352,26 +3044,49 @@ impl SoulseekDownloadService {
                             verdict,
                             refused,
                         } => {
-                            if !file_exists(&local_path) {
-                                // Nothing was judged, so nothing is held against the peer: a
-                                // deny-list entry lasts weeks and this one would be wrong.
+                            let still_there =
+                                match file_exists_with_pass(download.passes.as_ref(), &local_path) {
+                                    Ok(exists) => exists,
+                                    Err(gated_err) => {
+                                        let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                                        let err = gated_err.into_anyhow();
+                                        if is_root_file {
+                                            slsk.pending = Some(PendingSoulseekCandidate {
+                                                index,
+                                                error_text: err.to_string(),
+                                            });
+                                            download.set_pending_candidate(true);
+                                        } else {
+                                            slsk.tried = slsk.tried.saturating_sub(1);
+                                            slsk.next_index = index;
+                                        }
+                                        source_state.soulseek = Some(slsk);
+                                        store_source_state(download, source_state);
+                                        return Err(err);
+                                    }
+                                };
+                            if !still_there {
                                 warn!(
                                     "Soulseek attempt {attempt_idx}: {local_path} disappeared while it was being identified; \
                                      advancing without blaming {}",
                                     hit.username
                                 );
-                                last_error = Some(
+                                slsk.last_error = Some(
                                     "the downloaded file disappeared while it was being identified".into(),
                                 );
-                                // Like the held-back copy: with the caller gone, no other peer is tried.
+                                slsk.next_index = index + 1;
                                 if caller_gave_up {
                                     break;
                                 }
                                 continue;
                             }
-                            discard_rejected_download(&local_path, attempt_started_utc);
+                            discard_rejected_download_with_pass(
+                                download.passes.as_ref(),
+                                &local_path,
+                                attempt_started_utc,
+                            );
                             if shared || is_keyless_refusal(&verdict) {
-                                self.deny_candidate(hit, &scope, routing, &reason);
+                                self.deny_candidate(&hit, &scope, routing, &reason);
                             }
                             if !shared {
                                 self.deny_for_gates(
@@ -2405,20 +3120,62 @@ impl SoulseekDownloadService {
                                 let identified =
                                     format!("AcoustID identified the file as {}", verdict.describe());
                                 if !verdict.deny_reason.is_empty() {
-                                    last_refusal = Some((identified.clone(), verdict.deny_reason.clone()));
+                                    slsk.last_refusal =
+                                        Some((identified.clone(), verdict.deny_reason.clone()));
                                 }
-                                last_error = Some(identified);
+                                slsk.last_error = Some(identified);
                             } else {
                                 warn!(
                                     "Soulseek attempt {attempt_idx} for '{artist} - {title}' is not kept: {reason}; advancing"
                                 );
                                 let refused = format!("the file {reason}");
-                                last_refusal = Some((refused.clone(), reason));
-                                last_error = Some(refused);
+                                slsk.last_refusal = Some((refused.clone(), reason));
+                                slsk.last_error = Some(refused);
                             }
+                            slsk.next_index = index + 1;
                             continue;
                         }
                     };
+
+                    if let CandidateCheckOutcome::Reject(rejection) = self
+                        .evaluate_downloaded_candidate(
+                            routing,
+                            download,
+                            &local_path,
+                            Some(&hit.filename),
+                            &verdict,
+                            actual_secs,
+                        )
+                        .await
+                    {
+                        warn!(
+                            "Soulseek attempt {attempt_idx} for '{artist} - {title}' failed candidate gate: {}; advancing",
+                            rejection.reason
+                        );
+                        discard_rejected_download_with_pass(
+                            download.passes.as_ref(),
+                            &local_path,
+                            attempt_started_utc,
+                        );
+                        if rejection.record_bad_copy {
+                            self.reject_soulseek_peer(&hit, &scope, routing, &rejection.reason);
+                        }
+                        let ctx = self.candidate_context(download);
+                        self.record_candidate_rejection(
+                            ctx.as_ref(),
+                            download,
+                            &rejection,
+                            Some(&hit.username),
+                            Some(&hit.filename),
+                        );
+                        slsk.last_refusal = Some((rejection.reason.clone(), rejection.reason.clone()));
+                        slsk.last_error = Some(rejection.reason);
+                        slsk.next_index = index + 1;
+                        if caller_gave_up {
+                            break;
+                        }
+                        continue;
+                    }
 
                     // Last, and the only checks that never reject outright: transcode detection and
                     // clean-version fallback when Explicit is preferred. Both still deliver the
@@ -2429,14 +3186,14 @@ impl SoulseekDownloadService {
                         .await;
                     let is_transcode = spectrum.is_likely_lossy();
                     let is_clean_fallback = !want_clean
-                        && picked.is_none()
+                        && slsk.picked.is_none()
                         && is_clean_downloaded_file(&local_path, &hit.filename, routing.artist.as_deref());
                     if is_transcode || is_clean_fallback {
                         match weigh_reserve(
-                            reserve.as_ref().map(|r| r.path.as_str()),
-                            reserve.as_ref().is_some_and(|r| r.is_clean_fallback),
-                            reserve.as_ref().is_some_and(|r| r.is_transcode),
-                            reserve.as_ref().and_then(|r| r.spectrum.cutoff_hz),
+                            slsk.reserve.as_ref().map(|r| r.path.as_str()),
+                            slsk.reserve.as_ref().is_some_and(|r| r.is_clean_fallback),
+                            slsk.reserve.as_ref().is_some_and(|r| r.is_transcode),
+                            slsk.reserve.as_ref().and_then(|r| r.spectrum.cutoff_hz),
                             &local_path,
                             is_clean_fallback,
                             is_transcode,
@@ -2448,10 +3205,14 @@ impl SoulseekDownloadService {
                                 );
                             }
                             ReserveChoice::Hold => {
-                                if let Some(held) = &reserve {
-                                    discard_rejected_download(&held.path, held.started_utc);
+                                if let Some(held) = &slsk.reserve {
+                                    discard_rejected_download_with_pass(
+                                        download.passes.as_ref(),
+                                        &held.path,
+                                        held.started_utc,
+                                    );
                                 }
-                                reserve = Some(DownloadReserve {
+                                slsk.reserve = Some(DownloadReserve {
                                     path: local_path.clone(),
                                     hit: hit.clone(),
                                     attempt: attempt_idx,
@@ -2463,7 +3224,11 @@ impl SoulseekDownloadService {
                                 });
                             }
                             ReserveChoice::DiscardNew => {
-                                discard_rejected_download(&local_path, attempt_started_utc);
+                                discard_rejected_download_with_pass(
+                                    download.passes.as_ref(),
+                                    &local_path,
+                                    attempt_started_utc,
+                                );
                             }
                         }
 
@@ -2476,7 +3241,7 @@ impl SoulseekDownloadService {
                                     "holding it in reserve and trying the next peer for an explicit copy"
                                 }
                             );
-                            last_error = Some("the file is a clean/edited version".into());
+                            slsk.last_error = Some("the file is a clean/edited version".into());
                             base.log_step(
                                 &track_key,
                                 acquisition_event_kinds::CHECK,
@@ -2493,7 +3258,7 @@ impl SoulseekDownloadService {
                                     "holding it back and trying the next lossless copy"
                                 }
                             );
-                            last_error = Some(format!("the file is {}", spectrum.describe()));
+                            slsk.last_error = Some(format!("the file is {}", spectrum.describe()));
                             base.log_step(
                                 &track_key,
                                 acquisition_event_kinds::CHECK,
@@ -2504,23 +3269,66 @@ impl SoulseekDownloadService {
                                 )),
                             );
                         }
+                        slsk.next_index = index + 1;
                         if caller_gave_up {
                             break;
                         }
                         continue;
                     }
 
-                    // Checked again at the last moment, and before the held-back copy is let go. The
-                    // checks above take seconds, and a path that stopped existing in that time would be
-                    // placed, tagged and recorded as a download with nothing on disk (#69).
-                    if !file_matches(&local_path, hit.size, caller_gave_up) {
-                        let Some(found_again) = find_own_file() else {
+                    let still_matches = match file_matches_with_pass(
+                        download.passes.as_ref(),
+                        &local_path,
+                        hit.size,
+                        caller_gave_up,
+                    ) {
+                        Ok(ok) => ok,
+                        Err(gated_err) => {
+                            let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                            let err = gated_err.into_anyhow();
+                            if is_root_file {
+                                slsk.pending = Some(PendingSoulseekCandidate {
+                                    index,
+                                    error_text: err.to_string(),
+                                });
+                                download.set_pending_candidate(true);
+                            } else {
+                                slsk.tried = slsk.tried.saturating_sub(1);
+                                slsk.next_index = index;
+                            }
+                            source_state.soulseek = Some(slsk);
+                            store_source_state(download, source_state);
+                            return Err(err);
+                        }
+                    };
+                    if !still_matches {
+                        let found_again = match find_own_file(download.passes.as_ref()) {
+                            Ok(found) => found,
+                            Err(gated_err) => {
+                                let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
+                                let err = gated_err.into_anyhow();
+                                if is_root_file {
+                                    slsk.pending = Some(PendingSoulseekCandidate {
+                                        index,
+                                        error_text: err.to_string(),
+                                    });
+                                    download.set_pending_candidate(true);
+                                } else {
+                                    slsk.tried = slsk.tried.saturating_sub(1);
+                                    slsk.next_index = index;
+                                }
+                                source_state.soulseek = Some(slsk);
+                                store_source_state(download, source_state);
+                                return Err(err);
+                            }
+                        };
+                        let Some(found_again) = found_again else {
                             warn!(
                                 "Soulseek attempt {attempt_idx}: {local_path} is gone since it was checked; advancing"
                             );
-                            last_error =
+                            slsk.last_error =
                                 Some("the downloaded file disappeared before it could be kept".into());
-                            // Like the held-back copy: with the caller gone, no other peer is tried.
+                            slsk.next_index = index + 1;
                             if caller_gave_up {
                                 break;
                             }
@@ -2529,18 +3337,20 @@ impl SoulseekDownloadService {
                         local_path = found_again;
                     }
 
-                    if let Some(held) = &reserve
+                    if let Some(held) = &slsk.reserve
                         && !same_path(&held.path, &local_path)
                     {
                         info!(
                             "Soulseek attempt {attempt_idx} is a genuine explicit copy; it replaces the held-back one from attempt {}",
                             held.attempt
                         );
-                        discard_rejected_download(&held.path, held.started_utc);
+                        discard_rejected_download_with_pass(
+                            download.passes.as_ref(),
+                            &held.path,
+                            held.started_utc,
+                        );
                     }
 
-                    // The file stays where slskd put it; the base's placement moves it once it knows
-                    // the album and the credit it will be filed under.
                     info!(
                         "Soulseek download complete (attempt {attempt_idx}, slskd state={}{}): {local_path}",
                         state.map_or_else(|| "interrupted".to_string(), |s| format!("{s:?}")),
@@ -2557,19 +3367,17 @@ impl SoulseekDownloadService {
                         Some(&checks_passed_text(
                             &verdict,
                             !spectrum.is_likely_lossy() && self.settings.detect_transcodes,
-                            picked_unmatched,
+                            slsk.picked_unmatched,
                         )),
                         verdict.heard(),
                     );
-                    return Ok(accept(&mut download.song, local_path, hit, verdict, None));
+                    store_source_state(download, source_state);
+                    return Ok(accept(&mut download.song, local_path, &hit, verdict, None));
                 }
 
                 if let Some(wait_error) = wait_error {
-                    // Nothing on disk and the caller is gone: no later peer attempt
-                    // has anywhere to be delivered, so stop instead of burning the
-                    // rest of the list. A copy held back is still delivered.
                     if caller_gave_up {
-                        if reserve.is_some() {
+                        if slsk.reserve.is_some() {
                             break;
                         }
                         return Err(wait_error);
@@ -2581,7 +3389,8 @@ impl SoulseekDownloadService {
                         &format!("{} did not send it", hit.username),
                         user_safe(Some(&wait_error.to_string())).as_deref(),
                     );
-                    last_error = Some(wait_error.to_string());
+                    slsk.last_error = Some(wait_error.to_string());
+                    slsk.next_index = index + 1;
                     continue;
                 }
 
@@ -2592,7 +3401,6 @@ impl SoulseekDownloadService {
                 let silent = !moved.load(Ordering::Relaxed)
                     && first_byte.is_some_and(|wait| asked_at.elapsed() >= wait);
                 if silent {
-                    // Said on the row too, so its status stops naming the peer it waited on.
                     let words = format!("{} never started sending, so Octo moved on", hit.username);
                     base.track(|t| {
                         t.stage(
@@ -2603,7 +3411,8 @@ impl SoulseekDownloadService {
                             Some(&words),
                         )
                     });
-                    last_error = Some("the peer never started sending".into());
+                    slsk.last_error = Some("the peer never started sending".into());
+                    slsk.next_index = index + 1;
                     continue;
                 }
                 base.log_step(
@@ -2619,24 +3428,23 @@ impl SoulseekDownloadService {
                         })
                         .as_deref(),
                 );
-                last_error = Some(format!(
+                slsk.last_error = Some(format!(
                     "transfer ended in state {state_text} with no resulting file"
                 ));
+                slsk.next_index = index + 1;
             }
 
-            // The album folder's copy did not work out: now search for this song like any other.
-            if searched || ct.is_cancelled() {
+            if slsk.searched || ct.is_cancelled() {
                 break;
             }
-            let album_copy = prepared
+            let album_copy = slsk
+                .prepared
                 .as_ref()
                 .expect("a song not searched yet has a prepared file");
-            // A peer that never sent this file will not send the rest either: let the walk's other
-            // songs search now instead of each waiting out the same silence.
-            if !prepared_arrived {
+            if !slsk.prepared_arrived {
                 self.abandon_album_batch(&album_copy.job_dir).await;
             }
-            searched = true;
+            slsk.searched = true;
             let (found, marked) = self
                 .search_ranked(
                     base,
@@ -2649,24 +3457,34 @@ impl SoulseekDownloadService {
                     ct,
                 )
                 .await?;
-            ranked = found;
-            title_only = marked;
-            ranked_is_prepared = false;
-            if ranked.is_empty() {
+            slsk.ranked = found;
+            slsk.title_only = marked;
+            slsk.ranked_is_prepared = false;
+            slsk.next_index = 0;
+            if slsk.ranked.is_empty() {
                 break;
             }
             info!(
                 "Soulseek: the album folder's copy of '{artist} - {title}' did not work out; {} other peers to try",
-                ranked.len()
+                slsk.ranked.len()
             );
         }
 
-        if let Some(kept) = reserve {
-            if file_exists(&kept.path) {
+        if let Some(kept) = slsk.reserve.take() {
+            let kept_exists = match file_exists_with_pass(download.passes.as_ref(), &kept.path) {
+                Ok(exists) => exists,
+                Err(gated_err) => {
+                    slsk.reserve = Some(kept);
+                    source_state.soulseek = Some(slsk);
+                    store_source_state(download, source_state);
+                    return Err(gated_err.into_anyhow());
+                }
+            };
+            if kept_exists {
                 if kept.is_clean_fallback && !kept.is_transcode {
                     warn!(
                         "Soulseek: no explicit copy of '{artist} - {title}' among {} candidates; keeping clean fallback attempt {} from {}: {}",
-                        ranked.len(),
+                        slsk.ranked.len(),
                         kept.attempt,
                         kept.hit.username,
                         kept.path
@@ -2683,7 +3501,7 @@ impl SoulseekDownloadService {
                     warn!(
                         "Soulseek: no genuine lossless copy of '{artist} - {title}' among {} candidates; keeping attempt {} \
                          from {}, which is {}: {}",
-                        ranked.len(),
+                        slsk.ranked.len(),
                         kept.attempt,
                         kept.hit.username,
                         kept.spectrum.describe(),
@@ -2703,6 +3521,7 @@ impl SoulseekDownloadService {
                     .is_transcode
                     .then(|| kept.spectrum.estimate.clone())
                     .flatten();
+                store_source_state(download, source_state);
                 return Ok(accept(
                     &mut download.song,
                     kept.path,
@@ -2715,26 +3534,32 @@ impl SoulseekDownloadService {
                 "Soulseek: the copy held back from attempt {} is no longer at {}",
                 kept.attempt, kept.path
             );
-            last_error = Some("the copy held back is no longer on disk".into());
+            slsk.last_error = Some("the copy held back is no longer on disk".into());
         }
 
-        // The first sentence is what a person is shown, so a failure that ended on a refused file
-        // leads with why it was refused.
-        let refused = last_refusal
-            .filter(|(error, _)| last_error.as_deref() == Some(error.as_str()))
+        store_source_state(download, source_state);
+        let refused = slsk
+            .last_refusal
+            .filter(|(error, _)| slsk.last_error.as_deref() == Some(error.as_str()))
             .map(|(_, reason)| reason);
-        let lead = match (refused, tried) {
+        let lead = match (refused, slsk.tried) {
             (Some(reason), 1) => format!("The Soulseek copy of '{artist} - {title}' {reason}"),
             (Some(reason), _) => {
-                format!("All {tried} Soulseek copies of '{artist} - {title}' failed; the last one {reason}")
+                format!(
+                    "All {} Soulseek copies of '{artist} - {title}' failed; the last one {reason}",
+                    slsk.tried
+                )
             }
-            (None, _) => format!("All {tried} Soulseek peer attempts failed for '{artist} - {title}'"),
+            (None, _) => format!(
+                "All {} Soulseek peer attempts failed for '{artist} - {title}'",
+                slsk.tried
+            ),
         };
         anyhow::bail!(
             "{lead}. Last error: {}. \
              If slskd shows these transfers as Completed, slskd's downloads directory is not the directory Octo watches ({}); \
              set SLSKD_DOWNLOADS_DIR=/music on the slskd container (see issue #17).",
-            last_error.unwrap_or_default(),
+            slsk.last_error.unwrap_or_default(),
             base.download_path()
         )
     }
@@ -3027,13 +3852,6 @@ impl SoulseekDownloadService {
         // Other people of the hold judge the same files on their own requests: a file this download
         // does not take stays held for them.
         let for_others = download.held_for_others;
-        let let_go = |rest: &mut dyn Iterator<Item = String>| {
-            if !for_others {
-                for other in rest {
-                    let _ = std::fs::remove_file(&other);
-                }
-            }
-        };
         while let Some(file) = left.next() {
             if let Some(brought) = lidarr.iter().find(|known| known.path == file) {
                 let refused_to = for_others.then_some(file.as_str());
@@ -3046,9 +3864,14 @@ impl SoulseekDownloadService {
                         download.fetched_from = Some("Lidarr".to_string());
                         verdict.apply_tags_to(&mut download.song);
                         download.song.verification = Some(Box::new(verdict));
-                        let_go(&mut left);
+                        if !for_others {
+                            for other in left {
+                                let _ = remove_file_with_pass(download.passes.as_ref(), &other);
+                            }
+                        }
                         return Ok(Some(file));
                     }
+                    Err(e) if is_gate_fs_error(&e) => return Err(e),
                     Err(e) => match e.downcast::<AcquisitionHeld>() {
                         Ok(again) => return Err(waiting_on(again, left.collect()).into()),
                         Err(e) => {
@@ -3071,9 +3894,14 @@ impl SoulseekDownloadService {
                     self.held_sources.lock().remove(&file);
                     verdict.apply_tags_to(&mut download.song);
                     download.song.verification = Some(Box::new(verdict));
-                    let_go(&mut left);
+                    if !for_others {
+                        for other in left {
+                            let _ = remove_file_with_pass(download.passes.as_ref(), &other);
+                        }
+                    }
                     return Ok(Some(file));
                 }
+                FileJudged::GateError(err) => return Err(err),
                 FileJudged::Hold(again) => {
                     // Still waiting: the rest wait with it.
                     return Err(waiting_on(again, left.collect()).into());
@@ -3092,7 +3920,7 @@ impl SoulseekDownloadService {
                         download.song.title
                     );
                     self.held_sources.lock().remove(&file);
-                    let _ = std::fs::remove_file(&file);
+                    let _ = remove_file_with_pass(download.passes.as_ref(), &file);
                 }
                 FileJudged::Refuse { reason, .. } => {
                     info!(
@@ -3129,7 +3957,7 @@ impl SoulseekDownloadService {
                             _ => {}
                         }
                     }
-                    let _ = std::fs::remove_file(&file);
+                    let _ = remove_file_with_pass(download.passes.as_ref(), &file);
                 }
             }
         }
@@ -3536,8 +4364,11 @@ impl DownloadBackend for SoulseekDownloadService {
         external_id: &str,
         range_header: Option<&str>,
         play: Option<&StreamPlay>,
-        _cancellation_token: &CancellationToken,
+        cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Option<DirectStreamInfo>> {
+        if cancellation_token.is_cancelled() {
+            return Ok(None);
+        }
         if !dotnet::eq_ignore_case(external_provider, SoulseekMetadataService::PROVIDER_NAME) {
             return Ok(None);
         }
@@ -3580,7 +4411,7 @@ impl DownloadBackend for SoulseekDownloadService {
         );
         if let Some(copies) = &self.preview_copies {
             for video in &left {
-                copies.drop_copy(video);
+                copies.drop_copy_background(video);
             }
         }
         if starts && play.is_some() {
@@ -3598,12 +4429,19 @@ impl DownloadBackend for SoulseekDownloadService {
                 .filter(|v| !v.is_empty() && !r.refuses_video(v))
             {
                 Some(video) => Some(video),
-                None => self.pick_video(external_id, &routing).await,
+                None => tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => return Ok(None),
+                    picked = self.pick_video(external_id, &routing) => picked,
+                },
             },
         };
         let Some(video_id) = video_id else {
             return Ok(None);
         };
+        if cancellation_token.is_cancelled() {
+            return Ok(None);
+        }
 
         // A whole copy answers on its own, as long as it is the size the play knows its video to be.
         let confirmed = match &held {
@@ -3615,24 +4453,34 @@ impl DownloadBackend for SoulseekDownloadService {
                 .and_then(|facts| facts.size),
         };
         let copy = match &self.preview_copies {
-            Some(copies) => copies.serve(&video_id, range_header, confirmed).await,
+            Some(copies) => tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return Ok(None),
+                served = copies.serve(&video_id, range_header, confirmed) => served,
+            },
             None => None,
         };
         let info = match copy {
             Some(copy) => copy,
             None => {
-                let opened = match self.youtube.open_stream(&video_id, range_header).await {
+                let opened = tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => return Ok(None),
+                    opened = self.youtube.open_stream(&video_id, range_header) => opened,
+                };
+                let opened = match opened {
                     Some(opened) => Some((video_id.clone(), opened)),
-                    None => {
-                        self.after_dead_pick(
+                    None => tokio::select! {
+                        biased;
+                        _ = cancellation_token.cancelled() => return Ok(None),
+                        fallback = self.after_dead_pick(
                             external_id,
                             &routing,
                             &video_id,
                             held.is_none() && switches,
                             range_header,
-                        )
-                        .await
-                    }
+                        ) => fallback,
+                    },
                 };
                 let Some((video_id, opened)) = opened else {
                     warn!("yt-dlp shim failed to open stream for vid={video_id}");
@@ -3672,6 +4520,12 @@ impl DownloadBackend for SoulseekDownloadService {
         path: &str,
     ) -> Option<bool> {
         self.judge_landed_file(base, download, path).await
+    }
+
+    fn offered_import(&self, external_id: &str) -> Option<String> {
+        self.lidarr_imports
+            .as_ref()
+            .and_then(|handoff| handoff.offered_path(external_id))
     }
 
     // =========================================================================
@@ -3766,6 +4620,14 @@ impl DownloadBackend for SoulseekDownloadService {
         let lossless = self.slskd.is_on() || self.spotiflac_on().is_some();
         let source = match source {
             DownloadSource::SoulseekThenYouTube if !lossless => DownloadSource::YouTube,
+            DownloadSource::SoulseekThenYouTube
+                if matches!(
+                    self.id_registry.pick_for(&checked_snapshot(&routing, download)),
+                    PickState::Imported
+                ) && is_fan_edit_title(&download.song.title) =>
+            {
+                DownloadSource::YouTube
+            }
             DownloadSource::YouTube => DownloadSource::YouTube,
             _ if !lossless => {
                 return Err(
@@ -3778,7 +4640,7 @@ impl DownloadBackend for SoulseekDownloadService {
         let mut lossless = source != DownloadSource::YouTube;
         let fetched = match source {
             DownloadSource::YouTube => {
-                self.download_via_you_tube(base, &routing, download, true, cancellation_token)
+                self.you_tube_boxed(base, &routing, download, true, cancellation_token)
                     .await
             }
             DownloadSource::SoulseekThenYouTube => {
@@ -3787,14 +4649,15 @@ impl DownloadBackend for SoulseekDownloadService {
                 // token.
                 let snapshot = checked_snapshot(&routing, download);
                 match self
-                    .download_lossless(base, &snapshot, download, &profile, cancellation_token)
+                    .lossless_boxed(base, &snapshot, download, &profile, cancellation_token)
                     .await
                 {
                     Ok(path) => Ok(path),
-                    // A file that waits in the hold path, or a play nothing proved, is no reason
-                    // to fetch YouTube's copy.
+                    // A file that waits in the hold path, a play nothing proved, or a gated
+                    // filesystem failure on the root is no reason to fetch YouTube's copy.
                     Err(e)
                         if !cancellation_token.is_cancelled()
+                            && !is_gate_fs_error(&e)
                             && e.downcast_ref::<AcquisitionHeld>().is_none()
                             && e.downcast_ref::<crate::services::common::PlayOutcome>().is_none() =>
                     {
@@ -3824,7 +4687,7 @@ impl DownloadBackend for SoulseekDownloadService {
                         // announce_start false: the fallback event above already announces
                         // YouTube's copy, and one gesture should never ping twice.
                         lossless = false;
-                        self.download_via_you_tube(base, &routing, download, false, cancellation_token)
+                        self.you_tube_boxed(base, &routing, download, false, cancellation_token)
                             .await
                     }
                     Err(e) => Err(e),
@@ -3832,7 +4695,7 @@ impl DownloadBackend for SoulseekDownloadService {
             }
             _ => {
                 let snapshot = checked_snapshot(&routing, download);
-                self.download_lossless(base, &snapshot, download, &profile, cancellation_token)
+                self.lossless_boxed(base, &snapshot, download, &profile, cancellation_token)
                     .await
             }
         };
@@ -3846,6 +4709,7 @@ impl DownloadBackend for SoulseekDownloadService {
         match fetched {
             Err(e)
                 if plays_only
+                    && !is_gate_fs_error(&e)
                     && e.downcast_ref::<OperationCanceled>().is_none()
                     && e.downcast_ref::<AcquisitionHeld>().is_none() =>
             {
@@ -3918,14 +4782,21 @@ impl DownloadBackend for SoulseekDownloadService {
                 .map_err(client_error)?;
             let wanted_ext = normalize_extension(Some(&self.settings.preferred_extension), "");
             let remembers = self.verification.remembers_rejections();
-            let choice =
-                choose_album_folder(&hits, &wanted, tracks, &self.rejected_peers, remembers, |hit| {
+            let choice = choose_album_folder_with_quality(
+                &hits,
+                &wanted,
+                tracks,
+                &self.rejected_peers,
+                remembers,
+                self.settings.prefer_higher_resolution,
+                |hit| {
                     dotnet::eq_ignore_case(&hit.extension, &wanted_ext)
                     && hit.size >= self.settings.min_file_size_bytes
                     // A studio album is never taken from a live album's folder, nor from a remix or
                     // radio edit compilation's.
                     && !from_version_folder(&hit.filename, "", Some(&album.title), Some(&album.artist))
-                });
+                },
+            );
             let Some(choice) = choice else {
                 info!(
                     "Album '{}': no one folder covers enough of it; searching song by song",
@@ -4020,15 +4891,72 @@ impl DownloadBackend for SoulseekDownloadService {
                 )
                 .await;
         }
-        for job_dir in folders {
-            for root in self.job_roots(base).await {
-                let folder = combine(&root, &job_dir);
-                let path = Path::new(&folder);
-                let empty = path.is_dir() && std::fs::read_dir(path).is_ok_and(|mut e| e.next().is_none());
-                if empty && let Err(e) = std::fs::remove_dir(path) {
-                    debug!("Could not remove album job folder {folder}: {e}");
-                }
-            }
+        if folders.is_empty() {
+            return;
+        }
+        let job_roots = self.job_roots(base).await;
+        let gate = Arc::clone(&base.gate_parts().gate);
+        let gate_inner = Arc::clone(&gate);
+        let cancel = GateCancel::none();
+        let outcome = gate
+            .run_root(|mut unlocked| async move {
+                let mut state = (folders, job_roots);
+                gate_inner
+                    .outer_loop(
+                        &mut unlocked,
+                        TargetSet::music_root(),
+                        &cancel,
+                        &mut state,
+                        |_locks, passes, (folders, job_roots)| {
+                            Box::pin(async move {
+                                for job_dir in folders.iter() {
+                                    for root in job_roots.iter() {
+                                        let folder = combine(root, job_dir);
+                                        let path = Path::new(&folder);
+                                        if !matches!(passes.roots().match_path(path), RootMatch::Under { .. })
+                                        {
+                                            continue;
+                                        }
+                                        let is_dir = match gated_fs::is_dir(passes, path) {
+                                            Ok(v) => v,
+                                            Err(err) if err.is_stale() || err.is_needs_gate() => {
+                                                return Err(Exit::from(err));
+                                            }
+                                            Err(err) => {
+                                                debug!("Could not inspect album job folder {folder}: {err}");
+                                                continue;
+                                            }
+                                        };
+                                        if !is_dir {
+                                            continue;
+                                        }
+                                        let empty = match gated_fs::read_dir(passes, path) {
+                                            Ok(entries) => entries.is_empty(),
+                                            Err(err) if err.is_stale() || err.is_needs_gate() => {
+                                                return Err(Exit::from(err));
+                                            }
+                                            Err(_) => false,
+                                        };
+                                        if empty && let Err(err) = gated_fs::remove_dir(passes, path) {
+                                            if err.is_stale() || err.is_needs_gate() {
+                                                return Err(Exit::from(err));
+                                            }
+                                            debug!("Could not remove album job folder {folder}: {err}");
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+        if let LoopOutcome::GateClosed(wait) = outcome {
+            debug!(
+                "Skipping album job folder cleanup while {} is closed: {}",
+                wait.target, wait.line
+            );
         }
     }
 }
@@ -4063,6 +4991,7 @@ pub fn candidate_allowed(
 /// The album folder to take. `usable` and a refusal for every song pass a file over for every
 /// track; a file refused for a track's own song never counts toward its folder for that track, so
 /// a folder is counted only by the files it can give.
+#[cfg(test)]
 pub(crate) fn choose_album_folder(
     hits: &[SoulseekFileHit],
     wanted: &[AlbumTrack],
@@ -4071,10 +5000,23 @@ pub(crate) fn choose_album_folder(
     remembers: bool,
     usable: impl Fn(&SoulseekFileHit) -> bool,
 ) -> Option<octo_core::soulseek::AlbumFolderChoice> {
+    choose_album_folder_with_quality(hits, wanted, tracks, rejected, remembers, false, usable)
+}
+
+pub(crate) fn choose_album_folder_with_quality(
+    hits: &[SoulseekFileHit],
+    wanted: &[AlbumTrack],
+    tracks: &[Song],
+    rejected: &RejectedPeerRegistry,
+    remembers: bool,
+    prefer_higher_resolution: bool,
+    usable: impl Fn(&SoulseekFileHit) -> bool,
+) -> Option<octo_core::soulseek::AlbumFolderChoice> {
     let scopes = track_scopes(tracks);
-    AlbumFolderPicker::choose_pairs(
+    AlbumFolderPicker::choose_pairs_with_quality(
         hits,
         wanted,
+        prefer_higher_resolution,
         |hit| candidate_allowed(hit, Some(rejected), remembers, None) && usable(hit),
         |track, hit| file_allowed(&scopes, rejected, remembers, track, hit),
     )
@@ -4156,11 +5098,25 @@ pub async fn retry_resolve(
     poll_interval: Duration,
     ct: &CancellationToken,
 ) -> Option<String> {
+    retry_resolve_res(|| Ok(resolve()), max_wait, poll_interval, ct)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Fallible counterpart of [`retry_resolve`]: exits immediately on any gated filesystem error
+/// instead of continuing to poll a lost or stale root.
+pub(super) async fn retry_resolve_res(
+    mut resolve: impl FnMut() -> Result<Option<String>, GatedFsError>,
+    max_wait: Duration,
+    poll_interval: Duration,
+    ct: &CancellationToken,
+) -> Result<Option<String>, GatedFsError> {
     let deadline = Instant::now() + max_wait;
     loop {
-        let path = resolve();
+        let path = resolve()?;
         if path.is_some() || Instant::now() >= deadline {
-            return path;
+            return Ok(path);
         }
         tokio::select! {
             biased;
@@ -4446,11 +5402,164 @@ pub fn in_excluded_folder(
     false
 }
 
+pub(super) fn resolve_in_job_with_pass(
+    passes: Option<&PassSet>,
+    roots: &[String],
+    job_dir: &str,
+    remote_filename: &str,
+    expected_size: i64,
+    require_exact_size: bool,
+) -> Result<Option<String>, GatedFsError> {
+    let normalized = remote_filename.replace('\\', "/");
+    let Some(leaf) = normalized.split('/').rfind(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let renamed = renamed_pattern(leaf);
+
+    for root in roots {
+        let folder = combine(root, job_dir);
+        if !is_dir_with_pass(passes, &folder)? {
+            continue;
+        }
+        let exact = combine(&folder, leaf);
+        if file_matches_with_pass(passes, &exact, expected_size, require_exact_size)? {
+            return Ok(Some(exact));
+        }
+        let files = match files_in_with_pass(passes, &folder) {
+            Ok(files) => files,
+            Err(err) if err.is_not_found() => continue,
+            Err(err) => return Err(err),
+        };
+        let mut renamed_copies: Vec<(String, SystemTime)> = Vec::new();
+        for f in &files {
+            if renamed.is_match(file_name(f))
+                && file_matches_with_pass(passes, f, expected_size, require_exact_size)?
+            {
+                let stamp = creation_time_with_pass(passes, f)?;
+                renamed_copies.push((f.clone(), stamp));
+            }
+        }
+        renamed_copies.sort_by_key(|(_, stamp)| std::cmp::Reverse(*stamp));
+        if let Some((pick, _)) = renamed_copies.into_iter().next() {
+            return Ok(Some(pick));
+        }
+        let mut same_size: Vec<&String> = Vec::new();
+        for f in &files {
+            if file_length_with_pass(passes, f)? == Some(expected_size) {
+                same_size.push(f);
+            }
+        }
+        if same_size.len() == 1 {
+            return Ok(Some(same_size[0].clone()));
+        }
+        if !require_exact_size {
+            let mut near: Vec<&String> = Vec::new();
+            for f in &files {
+                if file_matches_with_pass(passes, f, expected_size, false)? {
+                    near.push(f);
+                }
+            }
+            if near.len() == 1 {
+                return Ok(Some(near[0].clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn resolve_local_path_with_pass(
+    passes: Option<&PassSet>,
+    remote_filename: &str,
+    expected_size: i64,
+    require_exact_size: bool,
+    roots: &[String],
+    excluded_folders: &[String],
+) -> Result<Option<String>, GatedFsError> {
+    let normalized = remote_filename.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(&leaf) = segments.last() else {
+        return Ok(None);
+    };
+    let parent = (segments.len() >= 2).then(|| segments[segments.len() - 2]);
+
+    for root in roots {
+        if let Some(parent) = parent {
+            let candidate = combine(&combine(root, parent), leaf);
+            if !in_excluded_folder(root, &candidate, Some(parent), excluded_folders)
+                && file_matches_with_pass(passes, &candidate, expected_size, require_exact_size)?
+            {
+                return Ok(Some(candidate));
+            }
+        }
+        let flat = combine(root, leaf);
+        if !in_excluded_folder(root, &flat, parent, excluded_folders)
+            && file_matches_with_pass(passes, &flat, expected_size, require_exact_size)?
+        {
+            return Ok(Some(flat));
+        }
+    }
+
+    let (stem, ext) = split_extension(leaf);
+    let renamed = renamed_pattern(leaf);
+
+    for root in roots {
+        if !is_dir_with_pass(passes, root)? {
+            continue;
+        }
+        let files = match files_under_with_pass(passes, root) {
+            Ok(files) => files,
+            Err(err) if err.is_not_found() => continue,
+            Err(err) => return Err(err),
+        };
+        let mut matched: Vec<String> = Vec::new();
+        for p in files {
+            let name = file_name(&p);
+            if name.starts_with(stem)
+                && name.ends_with(ext)
+                && !in_excluded_folder(root, &p, parent, excluded_folders)
+                && file_matches_with_pass(passes, &p, expected_size, require_exact_size)?
+            {
+                matched.push(p);
+            }
+        }
+        let exact_pick = newest_with_pass(passes, matched.iter().filter(|p| file_name(p) == leaf))?;
+        if exact_pick.is_some() {
+            return Ok(exact_pick);
+        }
+        let renamed_pick = newest_with_pass(
+            passes,
+            matched.iter().filter(|p| {
+                parent.is_some()
+                    && renamed.is_match(file_name(p))
+                    && directory_name(p).as_deref().map(file_name) == parent
+            }),
+        )?;
+        if renamed_pick.is_some() {
+            return Ok(renamed_pick);
+        }
+    }
+
+    Ok(None)
+}
+
 fn file_matches(path: &str, expected_size: i64, require_exact_size: bool) -> bool {
     match file_length(path) {
         None => false,
         Some(actual) if actual == expected_size => true,
         Some(actual) => !require_exact_size && (actual - expected_size).abs() < 64 * 1024,
+    }
+}
+
+pub(super) fn file_matches_with_pass(
+    passes: Option<&PassSet>,
+    path: &str,
+    expected_size: i64,
+    require_exact_size: bool,
+) -> Result<bool, GatedFsError> {
+    match file_length_with_pass(passes, path)? {
+        None => Ok(false),
+        Some(actual) if actual == expected_size => Ok(true),
+        Some(actual) => Ok(!require_exact_size && (actual - expected_size).abs() < 64 * 1024),
     }
 }
 
@@ -4462,7 +5571,7 @@ fn downloaded_duration_matches(path: &str, expected_seconds: Option<i32>) -> (bo
         return (true, 0);
     };
 
-    let actual_seconds = match TagFile::open(path) {
+    let actual_seconds = match open_tags(path) {
         Ok(file) => file.duration_seconds(),
         Err(e) => {
             debug!("Could not read duration of {path}: {e}");
@@ -4486,16 +5595,27 @@ fn downloaded_duration_matches(path: &str, expected_seconds: Option<i32>) -> (bo
 /// Only deletes what this attempt actually created. The resolver matches on leaf
 /// name and approximate size across the whole library, so without that guard a bad
 /// match could delete a file the user already owned.
+#[cfg(test)]
 fn discard_rejected_download(path: &str, attempt_started_utc: DateTime<Utc>) {
-    if !file_exists(path) {
+    discard_rejected_download_with_pass(None, path, attempt_started_utc);
+}
+
+pub(super) fn discard_rejected_download_with_pass(
+    passes: Option<&PassSet>,
+    path: &str,
+    attempt_started_utc: DateTime<Utc>,
+) {
+    if !file_exists_with_pass(passes, path).unwrap_or(false) {
         return;
     }
-    let created: DateTime<Utc> = creation_time(path).into();
+    let created: DateTime<Utc> = creation_time_with_pass(passes, path)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .into();
     if created < attempt_started_utc - TimeDelta::seconds(5) {
         warn!("Leaving {path} in place: it predates this download, so it is not ours to delete");
         return;
     }
-    match std::fs::remove_file(path) {
+    match remove_file_with_pass(passes, path) {
         Ok(()) => info!("Deleted rejected download {path}"),
         Err(e) => warn!("Could not delete mismatched download {path}: {e}"),
     }
@@ -4503,7 +5623,7 @@ fn discard_rejected_download(path: &str, attempt_started_utc: DateTime<Utc>) {
 
 /// A refused file moved back to `back` (where it waits as a track of its album), else removed;
 /// swept with the job folders when neither can be done now.
-fn give_back_or_remove(path: &str, back: Option<&str>) {
+fn give_back_or_remove_with_pass(passes: Option<&PassSet>, path: &str, back: Option<&str>) {
     // Given back to where it already is: it stays as it is.
     if back == Some(path) {
         return;
@@ -4511,41 +5631,58 @@ fn give_back_or_remove(path: &str, back: Option<&str>) {
     if let Some(back) = back.filter(|back| !back.is_empty()) {
         // Taking the file out may have left its folder empty, and so removed it.
         if let Some(folder) = Path::new(back).parent() {
-            let _ = std::fs::create_dir_all(folder);
+            let _ = create_dir_all_with_pass(passes, &folder.to_string_lossy());
         }
-        let moved = std::fs::rename(path, back).is_ok()
-            || (std::fs::copy(path, back).is_ok() && std::fs::remove_file(path).is_ok());
-        if moved {
+        if rename_or_copy_remove_with_pass(passes, path, back).is_ok() {
             info!("Gave the refused {path} back to {back}");
             return;
         }
         warn!("Could not give the refused {path} back to {back}; deleting it");
     }
-    let _ = std::fs::remove_file(path);
+    let _ = remove_file_with_pass(passes, path);
+}
+
+#[cfg(test)]
+fn sweep_incoming(incoming: &str) {
+    let _ = sweep_incoming_with_pass(None, incoming);
 }
 
 /// Clear what a crash or a failed download left in the staging folder. A day old is long past
 /// any download still in flight, and nothing outside this one folder is touched.
-fn sweep_incoming(incoming: &str) {
-    let sweep = || -> std::io::Result<()> {
-        if !Path::new(incoming).is_dir() {
+fn sweep_incoming_with_pass(passes: Option<&PassSet>, incoming: &str) -> Result<(), GatedFsError> {
+    let sweep = || -> Result<(), GatedFsError> {
+        if !is_dir_with_pass(passes, incoming)? {
             return Ok(());
         }
         let root = format!("{}/", get_full_path(incoming).trim_end_matches('/'));
-        for file in files_in(incoming)? {
+        for file in files_in_with_pass(passes, incoming)? {
             if !get_full_path(&file).starts_with(&root) {
                 continue;
             }
-            if age_of(&std::fs::metadata(&file)?.modified()?) < Duration::from_secs(24 * 3600) {
+            let Some(modified) = modified_time_with_pass(passes, &file)? else {
+                continue;
+            };
+            if age_of(&modified) < Duration::from_secs(24 * 3600) {
                 continue;
             }
-            std::fs::remove_file(&file)?;
+            remove_file_with_pass(passes, &file)?;
             info!("Removed a stale staged download {file}");
         }
         Ok(())
     };
-    if let Err(e) = sweep() {
-        debug!("Could not sweep {incoming}: {e}");
+    match sweep() {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.is_stale()
+                || err.is_needs_gate()
+                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+        {
+            Err(err)
+        }
+        Err(err) => {
+            debug!("Could not sweep {incoming}: {err}");
+            Ok(())
+        }
     }
 }
 
@@ -4716,13 +5853,110 @@ fn renamed_pattern(leaf: &str) -> Regex {
     .expect("an escaped pattern compiles")
 }
 
-fn file_exists(path: &str) -> bool {
-    !path.is_empty() && Path::new(path).is_file()
+pub(super) fn file_exists_with_pass(passes: Option<&PassSet>, path: &str) -> Result<bool, GatedFsError> {
+    if path.is_empty() {
+        return Ok(false);
+    }
+    match passes {
+        Some(passes) => gated_fs::is_file(passes, Path::new(path)),
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_sync(Path::new(path), |p| match std::fs::metadata(p) {
+                Ok(m) => Ok(m.is_file()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            })
+        }
+    }
+}
+
+pub(super) fn is_dir_with_pass(passes: Option<&PassSet>, path: &str) -> Result<bool, GatedFsError> {
+    if path.is_empty() {
+        return Ok(false);
+    }
+    match passes {
+        Some(passes) => gated_fs::is_dir(passes, Path::new(path)),
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_sync(Path::new(path), |p| match std::fs::metadata(p) {
+                Ok(m) => Ok(m.is_dir()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            })
+        }
+    }
 }
 
 fn file_length(path: &str) -> Option<i64> {
     let metadata = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     i64::try_from(metadata.len()).ok()
+}
+
+pub(super) fn file_length_with_pass(
+    passes: Option<&PassSet>,
+    path: &str,
+) -> Result<Option<i64>, GatedFsError> {
+    match passes {
+        Some(passes) => match gated_fs::stat(passes, Path::new(path)) {
+            Ok(stat) if stat.is_file() => Ok(i64::try_from(stat.len()).ok()),
+            Ok(_) => Ok(None),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err),
+        },
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_sync(Path::new(path), |p| match std::fs::metadata(p) {
+                Ok(m) if m.is_file() => Ok(i64::try_from(m.len()).ok()),
+                Ok(_) => Ok(None),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            })
+        }
+    }
+}
+
+pub(super) fn file_size_u64_with_pass(
+    passes: Option<&PassSet>,
+    path: &str,
+) -> Result<Option<u64>, GatedFsError> {
+    match passes {
+        Some(passes) => match gated_fs::stat(passes, Path::new(path)) {
+            Ok(stat) if stat.is_file() => Ok(Some(stat.len())),
+            Ok(_) => Ok(None),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err),
+        },
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_sync(Path::new(path), |p| match std::fs::metadata(p) {
+                Ok(m) if m.is_file() => Ok(Some(m.len())),
+                Ok(_) => Ok(None),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            })
+        }
+    }
+}
+
+pub(super) fn modified_time_with_pass(
+    passes: Option<&PassSet>,
+    path: &str,
+) -> Result<Option<SystemTime>, GatedFsError> {
+    match passes {
+        Some(passes) => match gated_fs::stat(passes, Path::new(path)) {
+            Ok(stat) => Ok(stat.modified_system_time()),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err),
+        },
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_sync(Path::new(path), |p| match std::fs::metadata(p) {
+                Ok(m) => Ok(m.modified().ok()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            })
+        }
+    }
 }
 
 /// The file's creation time: the birth time where the file system keeps one, the last write
@@ -4731,6 +5965,20 @@ fn creation_time(path: &str) -> SystemTime {
     std::fs::metadata(path)
         .and_then(|m| m.created().or_else(|_| m.modified()))
         .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+pub(super) fn creation_time_with_pass(
+    passes: Option<&PassSet>,
+    path: &str,
+) -> Result<SystemTime, GatedFsError> {
+    match passes {
+        Some(passes) => match gated_fs::stat(passes, Path::new(path)) {
+            Ok(stat) => Ok(stat.modified_system_time().unwrap_or(SystemTime::UNIX_EPOCH)),
+            Err(err) if err.is_not_found() => Ok(SystemTime::UNIX_EPOCH),
+            Err(err) => Err(err),
+        },
+        None => Ok(creation_time(path)),
+    }
 }
 
 fn age_of(time: &SystemTime) -> Duration {
@@ -4743,12 +5991,157 @@ fn newest<'a>(paths: impl Iterator<Item = &'a String>) -> Option<String> {
     paths.first().map(|p| (*p).clone())
 }
 
+fn newest_with_pass<'a>(
+    passes: Option<&PassSet>,
+    paths: impl Iterator<Item = &'a String>,
+) -> Result<Option<String>, GatedFsError> {
+    let mut stamped: Vec<(String, SystemTime)> = Vec::new();
+    for p in paths {
+        let stamp = creation_time_with_pass(passes, p)?;
+        stamped.push((p.clone(), stamp));
+    }
+    stamped.sort_by_key(|(_, stamp)| std::cmp::Reverse(*stamp));
+    Ok(stamped.into_iter().next().map(|(p, _)| p))
+}
+
 /// The path relative to `root` for a path under the root; the path itself otherwise.
 fn relative_path(root: &str, path: &str) -> String {
     let root = get_full_path(root);
     let path = get_full_path(path);
     let prefix = format!("{}/", root.trim_end_matches('/'));
     path.strip_prefix(&prefix).map(str::to_string).unwrap_or(path)
+}
+
+pub(super) fn create_dir_all_with_pass(passes: Option<&PassSet>, path: &str) -> Result<(), GatedFsError> {
+    match passes {
+        Some(passes) => gated_fs::create_dir_all(passes, Path::new(path)).map(|_| ()),
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_create_dir_all(Path::new(path))
+        }
+    }
+}
+
+pub(super) fn remove_file_with_pass(passes: Option<&PassSet>, path: &str) -> Result<(), GatedFsError> {
+    match passes {
+        Some(passes) => {
+            let p = Path::new(path);
+            if matches!(passes.roots().match_path(p), RootMatch::Outside { .. }) {
+                let scoped = passes.for_child().with_unrooted_paths([p.to_path_buf()]);
+                gated_fs::remove_file(&scoped, p)
+            } else {
+                gated_fs::remove_file(passes, p)
+            }
+        }
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_remove_file(Path::new(path))
+        }
+    }
+}
+
+pub(super) fn remove_dir_with_pass(passes: Option<&PassSet>, path: &str) -> Result<(), GatedFsError> {
+    match passes {
+        Some(passes) => gated_fs::remove_dir(passes, Path::new(path)),
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_remove_dir(Path::new(path))
+        }
+    }
+}
+
+pub(super) fn remove_dir_all_with_pass(passes: Option<&PassSet>, path: &str) -> Result<(), GatedFsError> {
+    match passes {
+        Some(passes) => gated_fs::remove_dir_all(passes, Path::new(path)),
+        None => {
+            let _allow = UNROOTED.allow(Path::new(path));
+            gated_fs::unrooted_sync(Path::new(path), |p| std::fs::remove_dir_all(p))
+        }
+    }
+}
+
+pub(super) fn rename_or_copy_remove_with_pass(
+    passes: Option<&PassSet>,
+    from: &str,
+    to: &str,
+) -> Result<(), GatedFsError> {
+    match passes {
+        Some(passes) => match gated_fs::rename(passes, Path::new(from), Path::new(to)) {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_stale() || err.is_needs_gate() => Err(err),
+            Err(err) if err.as_root_file().is_some_and(RootFileError::is_lost_disk) => Err(err),
+            Err(_) => {
+                gated_fs::copy(passes, Path::new(from), Path::new(to))?;
+                gated_fs::remove_file(passes, Path::new(from))?;
+                Ok(())
+            }
+        },
+        None => {
+            let _allow_from = UNROOTED.allow(Path::new(from));
+            let _allow_to = UNROOTED.allow(Path::new(to));
+            if gated_fs::unrooted_rename(Path::new(from), Path::new(to)).is_err() {
+                gated_fs::unrooted_copy(Path::new(from), Path::new(to))?;
+                gated_fs::unrooted_remove_file(Path::new(from))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn read_dir_entries_with_pass(
+    passes: Option<&PassSet>,
+    folder: &str,
+) -> Result<Vec<(String, Option<crate::services::gate::gated_fs::EntryKind>)>, GatedFsError> {
+    match passes {
+        Some(passes) => Ok(gated_fs::read_dir(passes, Path::new(folder))?
+            .into_iter()
+            .map(|entry| {
+                let name = entry.name.to_string_lossy();
+                (combine(folder, &name), entry.kind)
+            })
+            .collect()),
+        None => {
+            let _allow = UNROOTED.allow(Path::new(folder));
+            gated_fs::unrooted_sync(Path::new(folder), |p| {
+                let mut out = Vec::new();
+                for entry in std::fs::read_dir(p)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let kind = entry.file_type().ok().map(|ft| {
+                        if ft.is_dir() {
+                            crate::services::gate::gated_fs::EntryKind::Dir
+                        } else if ft.is_file() {
+                            crate::services::gate::gated_fs::EntryKind::File
+                        } else if ft.is_symlink() {
+                            crate::services::gate::gated_fs::EntryKind::Symlink
+                        } else {
+                            crate::services::gate::gated_fs::EntryKind::Other
+                        }
+                    });
+                    out.push((path.to_string_lossy().into_owned(), kind));
+                }
+                Ok(out)
+            })
+        }
+    }
+}
+
+pub(super) fn subdirs_in_with_pass(
+    passes: Option<&PassSet>,
+    folder: &str,
+) -> Result<Vec<String>, GatedFsError> {
+    let mut dirs = Vec::new();
+    for (path, kind) in read_dir_entries_with_pass(passes, folder)? {
+        let is_dir = match kind {
+            Some(crate::services::gate::gated_fs::EntryKind::Dir) => true,
+            Some(_) => false,
+            None => is_dir_with_pass(passes, &path)?,
+        };
+        if is_dir {
+            dirs.push(path);
+        }
+    }
+    Ok(dirs)
 }
 
 /// The files directly in a folder.
@@ -4758,6 +6151,24 @@ fn files_in(folder: &str) -> std::io::Result<Vec<String>> {
         let path = entry?.path();
         if path.is_file() {
             files.push(path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(files)
+}
+
+pub(super) fn files_in_with_pass(
+    passes: Option<&PassSet>,
+    folder: &str,
+) -> Result<Vec<String>, GatedFsError> {
+    let mut files = Vec::new();
+    for (path, kind) in read_dir_entries_with_pass(passes, folder)? {
+        let is_file = match kind {
+            Some(crate::services::gate::gated_fs::EntryKind::File) => true,
+            Some(crate::services::gate::gated_fs::EntryKind::Dir) => false,
+            _ => file_exists_with_pass(passes, &path)?,
+        };
+        if is_file {
+            files.push(path);
         }
     }
     Ok(files)
@@ -4780,16 +6191,48 @@ fn files_under(root: &str) -> std::io::Result<Vec<String>> {
     Ok(files)
 }
 
-/// The first folder named `name` under `root`, any depth, that `accept` takes.
-fn find_directory(root: &str, name: &str, accept: impl Fn(&str) -> bool) -> std::io::Result<Option<String>> {
+pub(super) fn files_under_with_pass(
+    passes: Option<&PassSet>,
+    root: &str,
+) -> Result<Vec<String>, GatedFsError> {
+    let mut files = Vec::new();
     let mut folders = VecDeque::from([root.to_string()]);
     while let Some(folder) = folders.pop_front() {
-        for entry in std::fs::read_dir(&folder)? {
-            let path = entry?.path();
-            if !path.is_dir() {
+        for (path, kind) in read_dir_entries_with_pass(passes, &folder)? {
+            let is_dir = match kind {
+                Some(crate::services::gate::gated_fs::EntryKind::Dir) => true,
+                Some(crate::services::gate::gated_fs::EntryKind::File) => false,
+                _ => is_dir_with_pass(passes, &path)?,
+            };
+            if is_dir {
+                folders.push_back(path);
+            } else if matches!(kind, Some(crate::services::gate::gated_fs::EntryKind::File))
+                || file_exists_with_pass(passes, &path)?
+            {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn find_directory_with_pass(
+    passes: Option<&PassSet>,
+    root: &str,
+    name: &str,
+    accept: impl Fn(&str) -> bool,
+) -> Result<Option<String>, GatedFsError> {
+    let mut folders = VecDeque::from([root.to_string()]);
+    while let Some(folder) = folders.pop_front() {
+        for (text, kind) in read_dir_entries_with_pass(passes, &folder)? {
+            let is_dir = match kind {
+                Some(crate::services::gate::gated_fs::EntryKind::Dir) => true,
+                Some(_) => false,
+                None => is_dir_with_pass(passes, &text)?,
+            };
+            if !is_dir {
                 continue;
             }
-            let text = path.to_string_lossy().into_owned();
             if file_name(&text) == name && accept(&text) {
                 return Ok(Some(text));
             }
@@ -4797,6 +6240,19 @@ fn find_directory(root: &str, name: &str, accept: impl Fn(&str) -> bool) -> std:
         }
     }
     Ok(None)
+}
+
+/// Whether a YouTube playlist title names a fan edit (slowed, sped up, nightcore, reverb, bass
+/// boosted, 8D audio, chopped and screwed) inside parentheses, brackets, or after a separator so
+/// regular titles like "Reverberation" or "Slowed Down" are not misclassified.
+pub(crate) fn is_fan_edit_title(title: &str) -> bool {
+    static FAN_EDIT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:[\(\[]\s*[^\)\]]*|(?:\s+[-–—|]\s+).*?)\b(?:slowed|sped\s+up|speed\s+up|nightcore|reverb|bass\s+boosted|8d\s+audio|chopped\s+and\s+screwed)\b",
+        )
+        .expect("fan edit regex compiles")
+    });
+    FAN_EDIT.is_match(title)
 }
 
 #[path = "spotiflac_download.rs"]
@@ -4811,8 +6267,8 @@ mod you_tube_audio;
 pub(crate) use soulseek_gate::record_joiner;
 use soulseek_gate::{
     FileJudged, KeylessStep, OTHER_SCRIPT_UNFIT, OtherScriptSays, PROVEN_STREAM_AGREES, confirmed_by_proof,
-    gated, is_keyless_refusal, keyless_lands, keyless_note, keyless_r, move_to_hold, names_only_settled,
-    not_proven, only_heard_or_master, proven_asked, settle_other_script,
+    gated, is_keyless_refusal, keyless_lands, keyless_note, keyless_r, move_to_hold_with_pass,
+    names_only_settled, not_proven, only_heard_or_master, proven_asked, settle_other_script,
 };
 pub use spotiflac_download::SPOTIFLAC_SOURCE;
 
@@ -4823,3 +6279,1244 @@ mod tests;
 #[cfg(test)]
 #[path = "download_matching_tests.rs"]
 pub(crate) mod download_matching_tests;
+
+#[cfg(test)]
+#[path = "source_gate_tests.rs"]
+mod source_gate_tests;
+
+#[cfg(test)]
+mod card13_candidate_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use futures::FutureExt;
+    use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+    use octo_core::settings::{AppSettings, SettingsStore, SubsonicSettings};
+    use octo_media::audio::{AudioFingerprinter, IntegrityVerdict, VocalProfile, VocalVerdict, WindowSource};
+    use serde_json::{Value, json};
+    use sha2::Digest;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::*;
+    use crate::services::common::test_fakes::FakeMetadata;
+    use crate::services::common::{DownloadConcurrency, DownloadCore, DownloadServices, SharedGates};
+    use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
+    use crate::services::library::replacement_handoff::{
+        FixIssue, FixSpec, WrongVersionKind, is_explicit_instrumental_song,
+    };
+    use crate::services::local::DownloadHistoryService;
+    use crate::services::local::test_support::FakeLocalLibrary;
+    use crate::services::notifications::NotificationService;
+    use crate::services::soulseek::soulseek_client::Timings;
+    use crate::services::subsonic::NavidromeIdentityService;
+
+    fn make_tagged_flac(seconds: u64, seed: u8, comments: &[(&str, &str)]) -> Vec<u8> {
+        let mut bytes = b"fLaC".to_vec();
+        let streaminfo_header = if comments.is_empty() { 0x80 } else { 0x00 };
+        bytes.extend_from_slice(&[streaminfo_header, 0x00, 0x00, 0x22]);
+        bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]);
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let (sample_rate, channels_minus_one, bits_minus_one): (u64, u64, u64) = (44100, 1, 15);
+        let total_samples = 44100u64 * seconds;
+        let packed =
+            (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | total_samples;
+        bytes.extend_from_slice(&packed.to_be_bytes());
+        bytes.extend_from_slice(&[seed; 16]);
+
+        if !comments.is_empty() {
+            let mut body = Vec::new();
+            let vendor = b"octo";
+            body.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+            body.extend_from_slice(vendor);
+            body.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+            for (key, value) in comments {
+                let entry = format!("{key}={value}");
+                body.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+                body.extend_from_slice(entry.as_bytes());
+            }
+            let len = body.len();
+            bytes.push(0x84);
+            bytes.push(((len >> 16) & 0xFF) as u8);
+            bytes.push(((len >> 8) & 0xFF) as u8);
+            bytes.push((len & 0xFF) as u8);
+            bytes.extend_from_slice(&body);
+        }
+        bytes
+    }
+
+    fn vocal_profile(score: f64, mod_3_8: f64) -> VocalProfile {
+        VocalProfile {
+            score,
+            mod_3_8,
+            formant_flux: 0.4,
+            mid_excess: 0.3,
+            voiced_ratio: 0.5,
+            bass_norm_db: -2.0,
+            is_mono: false,
+            window_source: WindowSource::Body,
+        }
+    }
+
+    fn compress_test_print(items: &[u32]) -> String {
+        const MAX_NORMAL: u8 = 7;
+        let mut steps: Vec<u8> = Vec::new();
+        let mut exceptions: Vec<u8> = Vec::new();
+        for (at, item) in items.iter().enumerate() {
+            let mut x = if at == 0 { *item } else { item ^ items[at - 1] };
+            let (mut bit, mut last) = (1u8, 0u8);
+            while x != 0 {
+                if x & 1 == 1 {
+                    let step = bit - last;
+                    if step >= MAX_NORMAL {
+                        steps.push(MAX_NORMAL);
+                        exceptions.push(step - MAX_NORMAL);
+                    } else {
+                        steps.push(step);
+                    }
+                    last = bit;
+                }
+                x >>= 1;
+                bit += 1;
+            }
+            steps.push(0);
+        }
+        let pack = |values: &[u8], width: usize| -> Vec<u8> {
+            let mut out = vec![0u8; (values.len() * width).div_ceil(8)];
+            for (index, value) in values.iter().enumerate() {
+                for offset in 0..width {
+                    if (value >> offset) & 1 == 1 {
+                        let at = index * width + offset;
+                        out[at / 8] |= 1 << (at % 8);
+                    }
+                }
+            }
+            out
+        };
+        let count = items.len();
+        let mut bytes = vec![1, (count >> 16) as u8, (count >> 8) as u8, count as u8];
+        bytes.extend(pack(&steps, 3));
+        bytes.extend(pack(&exceptions, 5));
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn synthetic_print(seed_init: u32, len: usize) -> Vec<u32> {
+        let mut seed = seed_init;
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            })
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct PeerSpec {
+        username: String,
+        filename: String,
+        upload_speed: i64,
+        bytes: Vec<u8>,
+        seconds: i32,
+    }
+
+    #[derive(Clone)]
+    struct MiniSlskd {
+        root: PathBuf,
+        peers: Vec<PeerSpec>,
+        state: Arc<Mutex<MiniSlskdState>>,
+    }
+
+    #[derive(Default)]
+    struct MiniSlskdState {
+        ids: usize,
+        requested: Vec<(String, String)>,
+        transfers: HashMap<String, Vec<Value>>,
+    }
+
+    impl Respond for MiniSlskd {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let path = request.url.path().to_string();
+            let segments: Vec<&str> = path.split('/').collect();
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            let method = request.method.as_str();
+            let json_ok = |val: Value, status: u16| {
+                ResponseTemplate::new(status).set_body_raw(val.to_string().into_bytes(), "application/json")
+            };
+            if path == "/api/v0/session" {
+                return json_ok(json!({"token": "jwt", "expires": 4102444800i64}), 200);
+            }
+            if path == "/api/v0/options" {
+                return json_ok(
+                    json!({
+                        "directories": {
+                            "downloads": self.root.to_string_lossy(),
+                            "incomplete": "/app/incomplete"
+                        }
+                    }),
+                    200,
+                );
+            }
+            if path == "/api/v0/searches" && method == "POST" {
+                return json_ok(json!({}), 200);
+            }
+            if path.starts_with("/api/v0/searches/") && path.ends_with("/responses") {
+                let responses: Vec<Value> = self
+                    .peers
+                    .iter()
+                    .map(|peer| {
+                        json!({
+                            "username": peer.username,
+                            "uploadSpeed": peer.upload_speed,
+                            "queueLength": 0,
+                            "hasFreeUploadSlot": true,
+                            "files": [{
+                                "filename": peer.filename,
+                                "size": peer.bytes.len() as i64,
+                                "length": peer.seconds,
+                                "extension": "flac",
+                            }]
+                        })
+                    })
+                    .collect();
+                return json_ok(Value::Array(responses), 200);
+            }
+            if path.starts_with("/api/v0/searches/") {
+                return json_ok(
+                    json!({
+                        "state": "Completed, ResponseLimitReached",
+                        "endedAt": "2026-12-10T12:00:00Z",
+                        "responseCount": self.peers.len()
+                    }),
+                    200,
+                );
+            }
+            if path == "/api/v0/transfers/downloads/batches" && method == "POST" {
+                let user = body["username"].as_str().unwrap_or_default().to_string();
+                let destination = body["options"]["destination"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let files: Vec<String> = body["files"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|f| f["filename"].as_str().unwrap_or_default().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut state = self.state.lock();
+                let mut queued = Vec::new();
+                for file in files {
+                    state.requested.push((user.clone(), file.clone()));
+                    let bytes = self
+                        .peers
+                        .iter()
+                        .find(|p| p.username == user && p.filename == file)
+                        .map(|p| p.bytes.clone())
+                        .unwrap_or_default();
+                    let leaf = file
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let local = self.root.join(&destination).join(&leaf);
+                    std::fs::create_dir_all(local.parent().expect("parent")).expect("mkdir");
+                    std::fs::write(&local, &bytes).expect("write");
+                    state.ids += 1;
+                    let transfer = json!({
+                        "id": format!("tr-{}", state.ids),
+                        "filename": file,
+                        "state": "Completed, Succeeded",
+                        "size": bytes.len() as i64,
+                        "bytesTransferred": bytes.len() as i64,
+                        "percentComplete": 100.0
+                    });
+                    state
+                        .transfers
+                        .entry(user.clone())
+                        .or_default()
+                        .push(transfer.clone());
+                    queued.push(transfer);
+                }
+                return json_ok(
+                    json!({"batch": {"username": user, "transfers": queued}, "failures": []}),
+                    201,
+                );
+            }
+            if path.starts_with("/api/v0/transfers/downloads/") && method == "GET" {
+                let user = segments.get(5).copied().unwrap_or_default();
+                let transfers = self.state.lock().transfers.get(user).cloned().unwrap_or_default();
+                return json_ok(
+                    json!({"username": user, "directories": [{"files": transfers}]}),
+                    200,
+                );
+            }
+            if path.starts_with("/api/v0/transfers/downloads/") && method == "DELETE" {
+                return ResponseTemplate::new(204);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    struct CandidateRig {
+        _dir: tempfile::TempDir,
+        _server: MockServer,
+        base: Arc<BaseDownloadService>,
+        backend: Arc<SoulseekDownloadService>,
+        rejected: Arc<RejectedPeerRegistry>,
+        bad_copies: Arc<BadCopyRegistry>,
+        fix_specs: Arc<FixSpecStore>,
+        slskd_state: Arc<Mutex<MiniSlskdState>>,
+        downloads_root: PathBuf,
+    }
+
+    async fn build_candidate_rig(peers: Vec<PeerSpec>, deps: CandidateCheckDeps) -> CandidateRig {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads_root = dir.path().join("slskd-downloads");
+        let music_root = dir.path().join("music");
+        std::fs::create_dir_all(&downloads_root).expect("mkdir slskd");
+        std::fs::create_dir_all(&music_root).expect("mkdir music");
+
+        let server = MockServer::start().await;
+        let slskd_state = Arc::new(Mutex::new(MiniSlskdState::default()));
+        Mock::given(any())
+            .respond_with(MiniSlskd {
+                root: downloads_root.clone(),
+                peers,
+                state: Arc::clone(&slskd_state),
+            })
+            .mount(&server)
+            .await;
+
+        let soulseek = SoulseekSettings {
+            enabled: true,
+            base_url: Some(server.uri()),
+            username: Some("user".into()),
+            password: Some("pass".into()),
+            min_file_size_bytes: 0,
+            detect_transcodes: false,
+            verify_downloads: false,
+            download_timeout_seconds: 30,
+            ..Default::default()
+        };
+        let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+            soulseek: soulseek.clone(),
+            subsonic: SubsonicSettings {
+                auto_detect_download_path: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        settings.set_raw("Library:DownloadPath", Some(&music_root.to_string_lossy()));
+
+        let client = SoulseekClient::with_timings(
+            &soulseek,
+            Timings {
+                search_poll_interval: Duration::from_millis(5),
+                poll_interval: Duration::from_millis(5),
+                min_search_spacing: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let registry = Arc::new(ExternalIdRegistry::in_memory());
+        let rejected = Arc::new(RejectedPeerRegistry::in_memory());
+        let bad_copies = Arc::new(BadCopyRegistry::in_memory());
+        let fix_specs = Arc::new(FixSpecStore::new());
+
+        let core = DownloadCore {
+            settings: Arc::clone(&settings),
+            local_library: Arc::new(FakeLocalLibrary::default()),
+            metadata: Arc::new(FakeMetadata::default()),
+            navidrome_identity: NavidromeIdentityService::new(Arc::clone(&settings), reqwest::Client::new()),
+            history: Arc::new(DownloadHistoryService::new(dir.path().join("history.json"))),
+            notifications: Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
+        };
+        let services = DownloadServices {
+            concurrency: Some(Arc::new(DownloadConcurrency::new(Arc::clone(&settings)))),
+            id_registry: Some(Arc::clone(&registry)),
+            ..Default::default()
+        };
+        let acoust_id = url::Url::parse(&format!("{}/", server.uri())).expect("url");
+        let verification = Arc::new(DownloadVerificationService::new(
+            Arc::new(AudioFingerprinter::new()),
+            Arc::new(AcoustIdClient::new(
+                Arc::new(AcoustIdRateLimitHandler::with_base_url(
+                    Arc::new(AcoustIdRateLimiter::new()),
+                    acoust_id,
+                )),
+                Arc::clone(&settings),
+            )),
+            Arc::clone(&settings),
+            None,
+            None,
+        ));
+        let parts = SoulseekDownloadParts {
+            slskd: client,
+            rejected_peers: Arc::clone(&rejected),
+            verification,
+            youtube: Arc::new(YouTubeResolver::with_base_url(Some(&server.uri()))),
+            id_registry: Arc::clone(&registry),
+            soulseek_link: None,
+            lidarr_imports: None,
+            lidarr_fetcher: None,
+            spotiflac: None,
+            preview_copies: None,
+        };
+        let (base, backend) = SoulseekDownloadService::build(core, services, parts);
+        backend.use_bad_copy_registry(Arc::clone(&bad_copies));
+        backend.use_fix_specs(Arc::clone(&fix_specs));
+        backend.use_candidate_deps(Arc::new(deps));
+
+        CandidateRig {
+            _dir: dir,
+            _server: server,
+            base,
+            backend,
+            rejected,
+            bad_copies,
+            fix_specs,
+            slskd_state,
+            downloads_root,
+        }
+    }
+
+    fn test_profile() -> SearchProfile {
+        SearchProfile::new("test", 5, 5_000, 100, 500)
+    }
+
+    fn make_download(
+        track_id: &str,
+        artist: &str,
+        title: &str,
+        album: &str,
+        duration: i32,
+        upgrade_search: bool,
+        replacing_path: Option<String>,
+    ) -> (SoulseekRouting, TrackDownload) {
+        let routing = SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some(artist.to_string()),
+            title: Some(title.to_string()),
+            album: Some(album.to_string()),
+            duration: Some(duration),
+            replaces_library_file: true,
+            ..Default::default()
+        };
+        let song = Song {
+            id: format!("song-{track_id}"),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration: Some(duration),
+            external_provider: Some("soulseek".to_string()),
+            external_id: Some(track_id.to_string()),
+            ..Default::default()
+        };
+        let download = TrackDownload {
+            track_id: track_id.to_string(),
+            song,
+            suppress_notify: true,
+            source_override: None,
+            upgrade_search,
+            replacing_path,
+            fetched_from: None,
+            fetched_video: None,
+            muted: false,
+            flac_only: false,
+            ahead: false,
+            held_files: Vec::new(),
+            held_lidarr: Vec::new(),
+            origin: None,
+            gates: Vec::new(),
+            live_gates: SharedGates::of(Vec::new()),
+            acquisition_key: String::new(),
+            ledger: Default::default(),
+            requested_by: Vec::new(),
+            deny: None,
+            keep_anyway: false,
+            keep_for: Vec::new(),
+            held_for_others: false,
+            artist_free: false,
+            import_rule: false,
+            names_rerun: false,
+            expected_seconds: ExpectedSeconds::None,
+            lengths: None,
+            judged: None,
+            passes: None,
+            source_state: None,
+            pending_candidate: false,
+            lossless_member: None,
+        };
+        (routing, download)
+    }
+
+    #[tokio::test]
+    async fn t_s4_instrumental_fix_rejects_instrumental_peer_and_lidarr_and_accepts_vocal_peer() {
+        let inst_bytes = make_tagged_flac(180, 1, &[]);
+        let vocal_bytes = make_tagged_flac(180, 2, &[]);
+        let inst_hash = hex::encode(sha2::Sha256::digest(&inst_bytes));
+        let vocal_hash = hex::encode(sha2::Sha256::digest(&vocal_bytes));
+        let inst_hash_cb = inst_hash.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |path, _dur, _lrc| {
+            let inst_hash = inst_hash_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == inst_hash {
+                    VocalVerdict::Absent(vocal_profile(0.24, 0.05))
+                } else {
+                    VocalVerdict::Present(vocal_profile(0.74, 0.32))
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-inst".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: inst_bytes.clone(),
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-vocal".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: vocal_bytes.clone(),
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        let progress_events = Arc::new(Mutex::new(Vec::<(usize, usize, String)>::new()));
+        let progress_sink = Arc::clone(&progress_events);
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s4".into(),
+            issue: FixIssue::Instrumental,
+            mismatch: None,
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: Some(vocal_profile(0.25, 0.05)),
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: Some(Arc::new(move |idx, total, stage| {
+                progress_sink.lock().push((idx, total, stage.to_string()));
+            })),
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s4",
+            ActiveCandidateContext::new(
+                "song-ext-s4",
+                Some(spec),
+                false,
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s4", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("peer 2 vocal copy succeeds");
+
+        let landed_hash = sha256_file(Path::new(&landed)).await.expect("hash");
+        assert_eq!(landed_hash, vocal_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-vocal"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &inst_hash, None)
+                .is_some()
+        );
+        let scope = SongScope::of_routing("soulseek", "ext-s4", &routing);
+        assert!(rig.rejected.is_denied_for_song(
+            Some(&scope),
+            Some("peer-inst"),
+            Some("Music\\Artist\\01 - Song.flac"),
+        ));
+        let events = progress_events.lock().clone();
+        assert!(events.contains(&(1, 2, "searching".into())));
+        assert!(events.contains(&(1, 2, "checking".into())));
+        assert!(events.contains(&(2, 2, "searching".into())));
+        assert!(events.contains(&(2, 2, "checking".into())));
+
+        let lidarr_file = rig.downloads_root.join("lidarr-inst.flac");
+        std::fs::write(&lidarr_file, &inst_bytes).expect("write lidarr inst");
+        let lidarr_path = lidarr_file.to_string_lossy().into_owned();
+        let lidarr_res = rig
+            .backend
+            .check_lidarr_file(
+                &rig.base,
+                &routing,
+                &mut download,
+                &lidarr_path,
+                LabelSource::TheFile,
+                None,
+            )
+            .await;
+        assert!(lidarr_res.is_err());
+        assert!(!lidarr_file.exists());
+    }
+
+    #[tokio::test]
+    async fn t_s5_clean_fix_rejects_clean_peer_and_accepts_explicit_peer() {
+        let clean_bytes = make_tagged_flac(180, 10, &[("TITLE", "Song"), ("ITUNESADVISORY", "2")]);
+        let explicit_bytes = make_tagged_flac(180, 11, &[("TITLE", "Song"), ("ITUNESADVISORY", "1")]);
+        let clean_hash = hex::encode(sha2::Sha256::digest(&clean_bytes));
+        let explicit_hash = hex::encode(sha2::Sha256::digest(&explicit_bytes));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-clean".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: clean_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-explicit".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: explicit_bytes,
+                    seconds: 180,
+                },
+            ],
+            CandidateCheckDeps::new(),
+        )
+        .await;
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s5".into(),
+            issue: FixIssue::WrongVersion,
+            mismatch: Some(WrongVersionKind::Clean),
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: None,
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s5",
+            ActiveCandidateContext::new(
+                "song-ext-s5",
+                Some(spec),
+                false,
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s5", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("explicit peer accepted");
+
+        assert_eq!(
+            sha256_file(Path::new(&landed)).await.expect("hash"),
+            explicit_hash
+        );
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-explicit"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &clean_hash, None)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn t_s6_quality_glitch_rejects_corrupt_peer_and_lidarr_and_accepts_clean_peer() {
+        let corrupt_bytes = make_tagged_flac(180, 20, &[]);
+        let clean_bytes = make_tagged_flac(180, 21, &[]);
+        let corrupt_hash = hex::encode(sha2::Sha256::digest(&corrupt_bytes));
+        let clean_hash = hex::encode(sha2::Sha256::digest(&clean_bytes));
+        let corrupt_hash_cb = corrupt_hash.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.integrity_override = Some(Arc::new(move |path, _expected| {
+            let corrupt_hash = corrupt_hash_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == corrupt_hash {
+                    IntegrityVerdict::Corrupt {
+                        reason: "CRC mismatch".into(),
+                        decode_errors: 3,
+                        decoded_seconds: 95.0,
+                    }
+                } else {
+                    IntegrityVerdict::Clean {
+                        decoded_seconds: 180.0,
+                        elapsed_ms: 15,
+                    }
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-corrupt".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: corrupt_bytes.clone(),
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-clean".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: clean_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s6".into(),
+            issue: FixIssue::QualityGlitch,
+            mismatch: None,
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: None,
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s6",
+            ActiveCandidateContext::new(
+                "song-ext-s6",
+                Some(spec),
+                false,
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s6", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("clean peer accepted");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), clean_hash);
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &corrupt_hash, None)
+                .is_some()
+        );
+
+        let lidarr_corrupt = rig.downloads_root.join("lidarr-corrupt.flac");
+        std::fs::write(&lidarr_corrupt, &corrupt_bytes).expect("write lidarr corrupt");
+        let lidarr_path = lidarr_corrupt.to_string_lossy().into_owned();
+        let lidarr_res = rig
+            .backend
+            .check_lidarr_file(
+                &rig.base,
+                &routing,
+                &mut download,
+                &lidarr_path,
+                LabelSource::TheFile,
+                None,
+            )
+            .await;
+        assert!(lidarr_res.is_err());
+        assert!(!lidarr_corrupt.exists());
+    }
+
+    #[tokio::test]
+    async fn t_s7_wrong_version_rejects_exact_master_and_live_and_accepts_studio() {
+        let same_master_bytes = make_tagged_flac(180, 30, &[("TITLE", "Song")]);
+        let live_bytes = make_tagged_flac(180, 31, &[("TITLE", "Song (Live)")]);
+        let studio_bytes = make_tagged_flac(180, 32, &[("TITLE", "Song")]);
+        let same_master_hash = hex::encode(sha2::Sha256::digest(&same_master_bytes));
+        let live_hash = hex::encode(sha2::Sha256::digest(&live_bytes));
+        let studio_hash = hex::encode(sha2::Sha256::digest(&studio_bytes));
+
+        let bad_raw = synthetic_print(0xDEAD_BEEF, 260);
+        let good_raw = synthetic_print(0x1357_9BDF, 260);
+        let compressed_bad = compress_test_print(&bad_raw);
+
+        let same_master_hash_cb = same_master_hash.clone();
+        let bad_raw_cb = bad_raw.clone();
+        let good_raw_cb = good_raw.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.raw_print_override = Some(Arc::new(move |path| {
+            let same_master_hash = same_master_hash_cb.clone();
+            let bad_raw = bad_raw_cb.clone();
+            let good_raw = good_raw_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == same_master_hash {
+                    Some(bad_raw)
+                } else {
+                    Some(good_raw)
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-master".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: same_master_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-live".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 2_000_000,
+                    bytes: live_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-studio".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: studio_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        rig.bad_copies.record(BadCopyEntry {
+            sha256: "9999999999999999999999999999999999999999999999999999999999999999".into(),
+            song_id: "song-ext-s7".into(),
+            scope: BadCopyScope::Shared,
+            role: BadCopyRole::FlaggedOriginal,
+            fix_id: "fix-s7".into(),
+            issue: "wrongVersion".into(),
+            fingerprint_rule: FingerprintRule::ExactMasterOnly(compressed_bad),
+            peer: None,
+            filename: None,
+            recorded_utc: Utc::now(),
+        });
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s7".into(),
+            issue: FixIssue::WrongVersion,
+            mismatch: Some(WrongVersionKind::LiveOrAcoustic),
+            scope: BadCopyScope::Shared,
+            bad_sha256: "9999999999999999999999999999999999999999999999999999999999999999".into(),
+            old_vocal_profile: None,
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s7",
+            ActiveCandidateContext::new(
+                "song-ext-s7",
+                Some(spec),
+                false,
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s7", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("studio peer accepted after master and live rejected");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), studio_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-studio"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &same_master_hash, None)
+                .is_some()
+        );
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &live_hash, None)
+                .is_some()
+        );
+        let requested = rig.slskd_state.lock().requested.clone();
+        assert_eq!(requested.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn t_s8_better_quality_vocal_drop_guard_rejects_instrumental_and_skips_intentional_instrumentals() {
+        let orig_bytes = make_tagged_flac(180, 40, &[]);
+        let drop_bytes = make_tagged_flac(180, 41, &[]);
+        let good_bytes = make_tagged_flac(180, 42, &[]);
+        let drop_hash = hex::encode(sha2::Sha256::digest(&drop_bytes));
+        let good_hash = hex::encode(sha2::Sha256::digest(&good_bytes));
+        let drop_hash_cb = drop_hash.clone();
+        let vocal_calls = Arc::new(AtomicUsize::new(0));
+        let vocal_calls_cb = Arc::clone(&vocal_calls);
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |path, _dur, _lrc| {
+            let drop_hash = drop_hash_cb.clone();
+            let calls = Arc::clone(&vocal_calls_cb);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == drop_hash {
+                    VocalVerdict::Absent(vocal_profile(0.22, 0.04))
+                } else {
+                    VocalVerdict::Present(vocal_profile(0.72, 0.30))
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-inst-upgrade".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: drop_bytes.clone(),
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-vocal-upgrade".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: good_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps.clone(),
+        )
+        .await;
+
+        let orig_path = rig.downloads_root.join("existing-original.flac");
+        std::fs::write(&orig_path, &orig_bytes).expect("write original");
+        let orig_str = orig_path.to_string_lossy().into_owned();
+
+        let _pin = rig.fix_specs.pin(
+            "ext-s8",
+            ActiveCandidateContext::new(
+                "song-ext-s8",
+                None,
+                true,
+                false,
+                Some(orig_str.clone()),
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download(
+            "ext-s8",
+            "Artist",
+            "Song",
+            "Album",
+            180,
+            true,
+            Some(orig_str.clone()),
+        );
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("vocal replacement accepted");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), good_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-vocal-upgrade"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &drop_hash, None)
+                .is_some()
+        );
+
+        assert!(is_explicit_instrumental_song("Midnight (Instrumental)", "Album"));
+        let calls_before = vocal_calls.load(Ordering::SeqCst);
+        let drop_file = rig.downloads_root.join("drop-cand.flac");
+        std::fs::write(&drop_file, &drop_bytes).expect("write drop");
+        let intentional_inst = evaluate_better_quality_vocal_guard(
+            false,
+            &orig_path,
+            "Midnight (Instrumental)",
+            "Album",
+            180.0,
+            &drop_file,
+            180.0,
+            None,
+            None,
+            &deps,
+        )
+        .await;
+        assert_eq!(intentional_inst, CandidateCheckOutcome::Accept);
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), calls_before);
+
+        let any_quality_outcome = evaluate_better_quality_vocal_guard(
+            true, &orig_path, "Song", "Album", 180.0, &drop_file, 180.0, None, None, &deps,
+        )
+        .await;
+        assert_eq!(any_quality_outcome, CandidateCheckOutcome::Accept);
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), calls_before);
+    }
+
+    #[tokio::test]
+    async fn instrumental_fix_rejects_inconclusive_vocal_verdict_and_advances_to_next_peer() {
+        let inconclusive_bytes = make_tagged_flac(180, 50, &[]);
+        let vocal_bytes = make_tagged_flac(180, 51, &[]);
+        let inconclusive_hash = hex::encode(sha2::Sha256::digest(&inconclusive_bytes));
+        let vocal_hash = hex::encode(sha2::Sha256::digest(&vocal_bytes));
+        let inconclusive_hash_cb = inconclusive_hash.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |path, _dur, _lrc| {
+            let inconclusive_hash = inconclusive_hash_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == inconclusive_hash {
+                    VocalVerdict::Inconclusive("ffmpeg timed out".into())
+                } else {
+                    VocalVerdict::Present(vocal_profile(0.75, 0.30))
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-timeout".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: inconclusive_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-vocal-ok".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: vocal_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-inconclusive".into(),
+            issue: FixIssue::Instrumental,
+            mismatch: None,
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: Some(vocal_profile(0.24, 0.04)),
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-inconclusive",
+            ActiveCandidateContext::new(
+                "song-inconclusive",
+                Some(spec),
+                false,
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) =
+            make_download("ext-inconclusive", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("peer 2 vocal copy succeeds after peer 1 inconclusive rejection");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), vocal_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-vocal-ok"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &inconclusive_hash, None)
+                .is_none(),
+            "inconclusive vocal verdict must not permanently poison sha256 in bad_copies"
+        );
+        let scope = SongScope::of_routing("soulseek", "ext-inconclusive", &routing);
+        assert!(
+            !rig.rejected.is_denied_for_song(
+                Some(&scope),
+                Some("peer-timeout"),
+                Some("Music\\Artist\\01 - Song.flac"),
+            ),
+            "inconclusive vocal verdict must not permanently deny the peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_song_and_manual_pick_do_not_trigger_better_quality_vocal_drop_guard() {
+        let orig_bytes = make_tagged_flac(180, 60, &[]);
+        let cand_bytes = make_tagged_flac(180, 61, &[]);
+        let cand_hash = hex::encode(sha2::Sha256::digest(&cand_bytes));
+        let vocal_calls = Arc::new(AtomicUsize::new(0));
+        let vocal_calls_cb = Arc::clone(&vocal_calls);
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |_path, _dur, _lrc| {
+            let calls = Arc::clone(&vocal_calls_cb);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                VocalVerdict::Absent(vocal_profile(0.20, 0.03))
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![PeerSpec {
+                username: "peer-picked".into(),
+                filename: "Music\\Artist\\01 - Song.flac".into(),
+                upload_speed: 2_000_000,
+                bytes: cand_bytes.clone(),
+                seconds: 180,
+            }],
+            deps,
+        )
+        .await;
+
+        let orig_path = rig.downloads_root.join("orig-wrong-song.flac");
+        std::fs::write(&orig_path, &orig_bytes).expect("write original");
+        let orig_str = orig_path.to_string_lossy().into_owned();
+
+        let _pin_wrong = rig.fix_specs.pin(
+            "ext-wrong-song",
+            ActiveCandidateContext::new(
+                "song-wrong",
+                None,
+                false,
+                false,
+                Some(orig_str.clone()),
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+        let (routing_wrong, mut dl_wrong) = make_download(
+            "ext-wrong-song",
+            "Artist",
+            "Song",
+            "Album",
+            180,
+            false,
+            Some(orig_str.clone()),
+        );
+        let landed_wrong = rig
+            .backend
+            .download_via_soulseek(
+                &rig.base,
+                &routing_wrong,
+                &mut dl_wrong,
+                &test_profile(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("wrong song bypasses better quality vocal guard");
+        assert_eq!(
+            sha256_file(Path::new(&landed_wrong)).await.expect("hash"),
+            cand_hash
+        );
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), 0);
+
+        let _pin_pick = rig.fix_specs.pin(
+            "ext-manual-pick",
+            ActiveCandidateContext::new(
+                "song-manual-pick",
+                None,
+                false,
+                false,
+                Some(orig_str.clone()),
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+        let (routing_pick, mut dl_pick) = make_download(
+            "ext-manual-pick",
+            "Artist",
+            "Song",
+            "Album",
+            180,
+            true,
+            Some(orig_str),
+        );
+        let landed_pick = rig
+            .backend
+            .download_via_soulseek(
+                &rig.base,
+                &routing_pick,
+                &mut dl_pick,
+                &test_profile(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("manual pickFoundSong bypasses better quality vocal guard");
+        assert_eq!(
+            sha256_file(Path::new(&landed_pick)).await.expect("hash"),
+            cand_hash
+        );
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), 0);
+    }
+}

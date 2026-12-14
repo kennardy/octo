@@ -2,6 +2,12 @@
 //! the song, the lyrics sources and the cover finder are fakes, and the download queue is
 //! watched so neither answer ever fetches the song again.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -152,7 +158,7 @@ impl Fixture {
                     data: front.to_vec(),
                 }]);
             }
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let size = std::fs::metadata(&original).expect("there").len();
 
@@ -315,7 +321,7 @@ async fn wrong_lyrics_pins_the_next_source_and_never_downloads_the_song() {
     let entries = t.journal.recent(200);
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0].action, LibraryAction::WrongLyrics);
-    assert_eq!(entries[0].state, LibraryActionState::Applied);
+    assert_eq!(entries[0].state, StoredActionState::Applied);
 }
 
 #[tokio::test]
@@ -402,7 +408,11 @@ fn lyrics_files(root: &std::path::Path) -> Vec<PathBuf> {
 #[tokio::test]
 async fn wrong_lyrics_waits_while_a_job_writes_the_music_folder() {
     let t = Arc::new(Fixture::new(LibraryAction::WrongLyrics, None, Vec::new()).await);
-    let tidy = t.gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = t
+        .gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
 
     let pressing = {
         let t = Arc::clone(&t);
@@ -423,7 +433,11 @@ async fn wrong_cover_waits_while_a_job_writes_the_music_folder() {
     let wrong = ramp(400);
     let right = bars(1200);
     let t = Arc::new(Fixture::new(LibraryAction::WrongCover, Some(&wrong), right.clone()).await);
-    let tidy = t.gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = t
+        .gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
 
     let pressing = {
         let t = Arc::clone(&t);
@@ -456,4 +470,168 @@ async fn wrong_lyrics_writes_go_through_the_lyrics_undo() {
     // The lyrics page's Undo takes the file Wrong lyrics added back out.
     assert!(t.sidecars.restore(&entries[0]));
     assert!(lyrics_files(&t.root).is_empty());
+}
+
+#[tokio::test]
+async fn wrong_lyrics_and_wrong_cover_return_folder_unavailable_and_pending_under_closed_root() {
+    use octo_core::settings::GateSettings;
+    use octo_gate_ticket::TimerSeam;
+
+    use super::{ActionDrivers, LibraryActionCodes};
+    use crate::services::gate::{ManualProbeSleeper, Target, TestGate};
+
+    let t = Fixture::new(LibraryAction::WrongLyrics, None, Vec::new()).await;
+    let pool_root = t.root.join("pool");
+    std::fs::create_dir_all(&pool_root).expect("pool dir");
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let gate = TestGate::with_settings(
+        &t.root,
+        &pool_root,
+        AppSettings::default(),
+        Some(Arc::clone(&sleeper)),
+    );
+    let timer = TimerSeam::new();
+    let drivers = Arc::new(ActionDrivers::start_with_timer(timer.clone()).expect("drivers"));
+    t.executor.set_gate_parts(gate.parts());
+    t.executor.set_action_drivers(Arc::clone(&drivers));
+    let timer_clone = timer.clone();
+    t.executor
+        .configure(move |seams| seams.timer_seam = Some(timer_clone));
+
+    // Closed music root -> FolderUnavailable, zero lyrics written.
+    gate.checker
+        .set_wait(Target::MusicRoot, "music folder closed", false);
+    let unavailable = gate
+        .gate
+        .run_root(|mut u| {
+            let exec = Arc::clone(&t.executor);
+            async move {
+                exec.start_http(
+                    &mut u,
+                    LibraryActionRequest::app(LibraryAction::WrongLyrics, "nd-1", "alice")
+                        .with_patience(Some(GateSettings::default().action_patience())),
+                )
+                .await
+                .expect("outcome")
+            }
+        })
+        .await;
+    assert_eq!(unavailable.state, LibraryActionState::FolderUnavailable);
+    assert_eq!(
+        unavailable.code.as_deref(),
+        Some(LibraryActionCodes::MUSIC_FOLDER_UNAVAILABLE)
+    );
+    assert!(lyrics_files(&t.root).is_empty());
+
+    // Held check + patience fires -> Pending, then reopen writes lyrics once.
+    let hold = gate.checker.hold_next(Target::MusicRoot);
+    let http_task = {
+        let exec = Arc::clone(&t.executor);
+        let gate_ref = Arc::clone(&gate.gate);
+        tokio::spawn(async move {
+            gate_ref
+                .run_root(|mut u| async move {
+                    exec.start_http(
+                        &mut u,
+                        LibraryActionRequest::app(LibraryAction::WrongLyrics, "nd-1", "alice")
+                            .with_patience(Some(Duration::from_millis(50))),
+                    )
+                    .await
+                    .expect("pending")
+                })
+                .await
+        })
+    };
+    hold.wait_entered().await;
+    let _ = timer.wait_armed("patience").await;
+    assert!(timer.fire_label("patience"));
+    let pending = http_task.await.expect("joined");
+    assert_eq!(pending.state, LibraryActionState::Pending);
+    assert!(lyrics_files(&t.root).is_empty());
+
+    gate.checker.set_pass(Target::MusicRoot);
+    hold.release();
+    t.executor.shutdown_supervisors().await;
+    assert_eq!(lyrics_files(&t.root).len(), 1);
+    drivers.shutdown();
+}
+
+#[tokio::test]
+async fn wrong_cover_blocked_write_publishes_pending_at_patience() {
+    use futures::FutureExt;
+    use octo_gate_ticket::TimerSeam;
+    use tokio::sync::Notify;
+
+    use super::ActionDrivers;
+    use crate::services::gate::{ManualProbeSleeper, TestGate};
+
+    let wrong = ramp(400);
+    let right = bars(1200);
+    let t = Fixture::new(LibraryAction::WrongCover, Some(&wrong), right.clone()).await;
+    let pool_root = t.root.join("pool");
+    std::fs::create_dir_all(&pool_root).expect("pool dir");
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let gate = TestGate::with_settings(
+        &t.root,
+        &pool_root,
+        AppSettings::default(),
+        Some(Arc::clone(&sleeper)),
+    );
+    let timer = TimerSeam::new();
+    let drivers = Arc::new(ActionDrivers::start_with_timer(timer.clone()).expect("drivers"));
+    t.executor.set_gate_parts(gate.parts());
+    t.executor.set_action_drivers(Arc::clone(&drivers));
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let timer_clone = timer.clone();
+        t.executor.configure(move |seams| {
+            seams.timer_seam = Some(timer_clone);
+            seams.stage_hook = Some(Arc::new(move |stage: &str| {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let hit = stage == "worker_after_answer_touch";
+                async move {
+                    if hit {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                }
+                .boxed()
+            }));
+        });
+    }
+
+    let http_task = {
+        let exec = Arc::clone(&t.executor);
+        let gate_ref = Arc::clone(&gate.gate);
+        tokio::spawn(async move {
+            gate_ref
+                .run_root(|mut u| async move {
+                    exec.start_http(
+                        &mut u,
+                        LibraryActionRequest::app(LibraryAction::WrongCover, "nd-1", "alice")
+                            .with_patience(Some(Duration::from_millis(50))),
+                    )
+                    .await
+                    .expect("pending")
+                })
+                .await
+        })
+    };
+
+    entered.notified().await;
+    let _ = timer.wait_armed("patience").await;
+    assert!(timer.fire_label("patience"));
+    let pending = http_task.await.expect("joined");
+    assert_eq!(pending.state, LibraryActionState::Pending);
+    assert_eq!(t.front(), wrong);
+
+    release.notify_one();
+    t.executor.shutdown_supervisors().await;
+    assert_eq!(t.front(), right);
+    drivers.shutdown();
 }

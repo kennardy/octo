@@ -60,11 +60,15 @@ fn settings(genre: GenreSettings, music: Option<&Path>) -> Arc<SettingsStore> {
     Arc::new(store)
 }
 
-fn worker(store: &Arc<GenreBackfillStore>, journal: &Arc<GenreBackfillJournal>) -> Arc<GenreBackfillWorker> {
+fn worker(
+    music: Option<&Path>,
+    store: &Arc<GenreBackfillStore>,
+    journal: &Arc<GenreBackfillJournal>,
+) -> Arc<GenreBackfillWorker> {
     Arc::new(GenreBackfillWorker::new(
         store.clone(),
         journal.clone(),
-        settings(GenreSettings::default(), None),
+        settings(GenreSettings::default(), music),
         None,
     ))
 }
@@ -113,7 +117,7 @@ async fn undo_keeps_entries_it_could_not_restore() {
     journal.append(&entry(&missing, "Rock", "Metal", 1));
     journal.append(&entry(&unreadable, "Jazz", "Blues", 2));
 
-    let worker = worker(&store, &journal);
+    let worker = worker(Some(&dir.root), &store, &journal);
     run_until_idle(&worker, &store, undo()).await;
 
     assert_eq!(store.current().status, GenreBackfillStatus::Completed);
@@ -142,7 +146,7 @@ async fn undo_restores_a_writable_file_and_drops_its_entry() {
     {
         let mut file = TagFile::open(&song).expect("opens");
         file.set_genres(&["Metal".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let store = Arc::new(GenreBackfillStore::new(Some(dir.root.join("state.json"))));
@@ -156,7 +160,7 @@ async fn undo_restores_a_writable_file_and_drops_its_entry() {
         .open(&song)
         .and_then(|file| file.set_modified(fraction))
         .expect("touched");
-    let worker = worker(&store, &journal);
+    let worker = worker(Some(&dir.root), &store, &journal);
     run_until_idle(&worker, &store, undo()).await;
 
     assert!(!journal.exists());
@@ -184,7 +188,7 @@ async fn a_compacted_journal_still_undoes_to_the_first_genre() {
     {
         let mut file = TagFile::open(&song).expect("opens");
         file.set_genres(&["Jazz".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let store = Arc::new(GenreBackfillStore::new(Some(dir.root.join("state.json"))));
     let journal = Arc::new(GenreBackfillJournal::new(Some(dir.root.join("journal.jsonl"))));
@@ -202,7 +206,7 @@ async fn a_compacted_journal_still_undoes_to_the_first_genre() {
         (&["Rock".to_string()][..], &["Jazz".to_string()][..])
     );
 
-    let worker = worker(&store, &journal);
+    let worker = worker(Some(&dir.root), &store, &journal);
     run_until_idle(&worker, &store, undo()).await;
 
     assert_eq!(TagFile::open(&song).expect("opens").genres(), ["Rock"]);
@@ -220,7 +224,7 @@ async fn the_worker_compacts_its_journal_when_it_starts() {
     let stopping = CancellationToken::new();
     stopping.cancel();
 
-    worker(&store, &journal)
+    worker(None, &store, &journal)
         .run(stopping)
         .await
         .expect("the worker ends cleanly");
@@ -235,7 +239,7 @@ async fn the_worker_compacts_its_journal_when_it_starts() {
 #[test]
 fn try_enqueue_refuses_while_a_request_is_waiting() {
     let store = Arc::new(GenreBackfillStore::new(None));
-    let worker = worker(&store, &Arc::new(GenreBackfillJournal::new(None)));
+    let worker = worker(None, &store, &Arc::new(GenreBackfillJournal::new(None)));
 
     assert!(worker.try_enqueue(GenreBackfillRequest::new(GenreBackfillScope::OctoDownloads, true)));
     assert!(!worker.try_enqueue(GenreBackfillRequest::new(
@@ -384,7 +388,7 @@ fn library(dir: &Dir, bytes: &[u8], songs: &[(&str, &[&str])]) -> PathBuf {
         std::fs::write(&path, bytes).expect("written");
         let mut file = TagFile::open(&path).expect("opens");
         file.set_genres(&genres.iter().map(|genre| genre.to_string()).collect::<Vec<_>>());
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     music
 }
@@ -696,7 +700,10 @@ async fn an_apply_while_another_library_job_writes_changes_nothing() {
         GenreBackfillRequest::new(GenreBackfillScope::WholeLibrary, true),
     )
     .await;
-    let tidy = gate.begin_job("Tidy artists").await.expect("free");
+    let tidy = gate
+        .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
+        .await
+        .expect("free");
 
     run_until_idle(
         &worker,
@@ -714,4 +721,292 @@ async fn an_apply_while_another_library_job_writes_changes_nothing() {
             .is_some_and(|why| why.contains("Tidy artists is changing the music folder"))
     );
     drop(tidy);
+}
+
+#[tokio::test]
+async fn whole_library_follows_music_folder_detection_and_ignores_pending_save() {
+    use octo_core::settings::SubsonicSettings;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let start = Dir::new();
+    let detected = Dir::new();
+    let pending = Dir::new();
+    let start_song = start.root.join("start.mp3");
+    let detected_song = detected.root.join("detected.mp3");
+    let pending_song = pending.root.join("pending.mp3");
+    let mp3 = crate::services::test_support::mp3();
+    std::fs::write(&start_song, &mp3).expect("start written");
+    std::fs::write(&detected_song, &mp3).expect("detected written");
+    std::fs::write(&pending_song, &mp3).expect("pending written");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .and(body_json(
+            serde_json::json!({ "username": "admin", "password": "pw" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "jwt-1",
+            "isAdmin": true,
+            "username": "admin",
+            "subsonicToken": "tok",
+            "subsonicSalt": "salt",
+        })))
+        .mount(&server)
+        .await;
+    let detected_text = detected.root.to_string_lossy().into_owned();
+    Mock::given(method("GET"))
+        .and(path("/api/library"))
+        .and(header("X-Nd-Authorization", "Bearer jwt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "id": 1, "name": "Music", "path": "/music", "remotePath": detected_text },
+        ])))
+        .mount(&server)
+        .await;
+
+    let store_settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(server.uri()),
+            admin_username: Some("admin".into()),
+            admin_password: Some("pw".into()),
+            auto_detect_download_path: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    store_settings.set_raw("Library:DownloadPath", Some(&start.root.to_string_lossy()));
+    let identity = crate::services::subsonic::NavidromeIdentityService::new(
+        Arc::clone(&store_settings),
+        crate::services::http_client_factory::default_client(),
+    );
+    let music_folder = MusicFolder::with_identity(&store_settings, identity.clone());
+    let worker = GenreBackfillWorker::new(
+        Arc::new(GenreBackfillStore::new(None)),
+        Arc::new(GenreBackfillJournal::new(None)),
+        Arc::clone(&store_settings),
+        None,
+    )
+    .with_music_folder(music_folder);
+
+    store_settings.set_raw("Library:DownloadPath", Some(&pending.root.to_string_lossy()));
+
+    let before_detect = worker
+        .enumerate(GenreBackfillScope::WholeLibrary)
+        .await
+        .expect("enumerated before detect");
+    assert_eq!(before_detect.len(), 1);
+    assert_eq!(Path::new(&before_detect[0]), start_song.as_path());
+
+    assert_eq!(
+        identity.detect_music_folder(true).await.as_deref(),
+        Some(detected_text.as_str())
+    );
+
+    let after_detect = worker
+        .enumerate(GenreBackfillScope::WholeLibrary)
+        .await
+        .expect("enumerated after detect");
+    assert_eq!(after_detect.len(), 1);
+    assert_eq!(Path::new(&after_detect[0]), detected_song.as_path());
+}
+
+#[tokio::test]
+async fn apply_awaits_mappings_loaded_and_checks_music_root_before_write_gate() {
+    use crate::services::gate::{RootSend, RootSignal, Unlocked, root_channel};
+    use crate::services::local::{LoadState, LocalSongMapping, ParsedExternalId, ParsedSongId};
+    use octo_core::models::domain::Song;
+
+    struct LoadingLibrary {
+        signal: RootSignal<LoadState>,
+        mappings: Vec<LocalSongMapping>,
+        awaited: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ILocalLibraryService for LoadingLibrary {
+        fn kept_version(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Option<crate::services::local::KeptFile> {
+            None
+        }
+        async fn get_local_path_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        async fn register_downloaded_song(&self, _: &Song, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_local_id_for_external_song(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn parse_song_id(&self, _: &str) -> ParsedSongId {
+            (false, None, None)
+        }
+        fn parse_external_id(&self, _: &str) -> ParsedExternalId {
+            (false, None, None, None)
+        }
+        async fn get_mappings(&self) -> Vec<LocalSongMapping> {
+            assert!(
+                self.awaited.load(Ordering::Acquire),
+                "get_mappings called before await_loaded completed"
+            );
+            self.mappings.clone()
+        }
+        async fn find_mapping_by_tags(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Option<LocalSongMapping> {
+            None
+        }
+        async fn forget_mapping(&self, _: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
+            Ok(Vec::new())
+        }
+        async fn trigger_library_scan(&self, _: bool) -> bool {
+            true
+        }
+        async fn get_scan_status(&self) -> Option<octo_core::models::subsonic::ScanStatus> {
+            None
+        }
+        fn loaded_signal(&self) -> RootSignal<LoadState> {
+            self.signal.clone()
+        }
+        async fn await_loaded(&self, unlocked: &mut Unlocked) -> LoadState {
+            let rx = self.signal.clone();
+            let state = match rx.wait_for(unlocked, |s| *s != LoadState::Loading).await {
+                Ok(r) => r,
+                Err(_) => LoadState::Failed,
+            };
+            self.awaited.store(true, Ordering::Release);
+            state
+        }
+    }
+
+    let bytes = audio_or_skip!("mp3");
+    let dir = Dir::new();
+    let music = library(&dir, &bytes, &[("track.mp3", &["UK Garage"])]);
+    let song_path = music.join("track.mp3").to_string_lossy().into_owned();
+
+    let (tx, rx): (RootSend<LoadState>, RootSignal<LoadState>) = root_channel(LoadState::Loading);
+    let lib = Arc::new(LoadingLibrary {
+        signal: rx,
+        mappings: vec![LocalSongMapping {
+            local_path: song_path.clone(),
+            ..LocalSongMapping::default()
+        }],
+        awaited: AtomicBool::new(false),
+    });
+
+    let store = Arc::new(GenreBackfillStore::new(None));
+    let journal = Arc::new(GenreBackfillJournal::new(None));
+    let gate = crate::services::library::library_write_gate::LibraryWriteGate::new();
+    let worker = Arc::new(
+        GenreBackfillWorker::new(
+            Arc::clone(&store),
+            Arc::clone(&journal),
+            settings(garage(), Some(&music)),
+            Some(Arc::clone(&lib) as Arc<dyn ILocalLibraryService>),
+        )
+        .with_write_gate(gate.clone()),
+    );
+
+    let stopping = CancellationToken::new();
+    let task = tokio::spawn(worker.clone().run(stopping.clone()));
+    assert!(worker.try_enqueue(GenreBackfillRequest::new(
+        GenreBackfillScope::OctoDownloads,
+        false,
+    )));
+
+    tokio::task::yield_now().await;
+    // While mappings are still Loading, the worker has not taken the write gate yet.
+    assert_eq!(gate.job(), None);
+    assert!(
+        gate.try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
+            .is_some()
+    );
+
+    tx.send(LoadState::Loaded);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && worker.is_pending() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stopping.cancel();
+    task.await.expect("joined").expect("clean");
+
+    assert!(lib.awaited.load(Ordering::Acquire));
+    assert_eq!(store.current().status, GenreBackfillStatus::Completed);
+    assert_eq!(genres_of(&music.join("track.mp3")), ["Rock"]);
+}
+
+/// A wired apply and its undo write inside their own library job: each save takes the job's
+/// passes, never a second hold on the write lock the job already has, so both finish.
+#[tokio::test]
+async fn a_wired_apply_and_undo_write_under_their_own_job() {
+    let bytes = audio_or_skip!("mp3");
+    let dir = Dir::new();
+    let music = library(&dir, &bytes, &[("b.mp3", &["UK Garage"])]);
+    let pool = dir.root.join("pool");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let test_gate = crate::services::gate::TestGate::new(&music, &pool);
+    let write_gate = crate::services::library::library_write_gate::LibraryWriteGate::new();
+    write_gate.set_gate_parts(test_gate.parts());
+    let (worker, store, journal) = walk_worker(&dir, garage(), &music, None);
+    let worker = Arc::new(
+        Arc::try_unwrap(worker)
+            .ok()
+            .expect("only this test holds the worker")
+            .with_write_gate(write_gate),
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        run_until_idle(
+            &worker,
+            &store,
+            GenreBackfillRequest::new(GenreBackfillScope::WholeLibrary, false),
+        ),
+    )
+    .await
+    .expect("the apply finishes under its own job");
+    assert_eq!(store.current().status, GenreBackfillStatus::Completed);
+    assert_eq!(genres_of(&music.join("b.mp3")), ["Rock"]);
+    assert!(journal.exists());
+
+    tokio::time::timeout(Duration::from_secs(20), run_until_idle(&worker, &store, undo()))
+        .await
+        .expect("the undo finishes under its own job");
+    assert_eq!(store.current().status, GenreBackfillStatus::Completed);
+    assert_eq!(genres_of(&music.join("b.mp3")), ["UK Garage"]);
+}
+
+/// A write the gate refused is the one kind a fresh check retries; a file's own error and a
+/// format the funnel does not write keep today's handling.
+#[test]
+fn only_a_write_the_gate_refused_is_retried() {
+    use crate::services::gate::Target;
+
+    let stale = || CommitError::Gate(GatedFsError::Stale(Target::MusicRoot));
+    assert!(is_gate_lost(&Err(stale())));
+    assert!(matches!(
+        commit_outcome("a.mp3", stale()),
+        FileOutcome::GateLost(_)
+    ));
+    assert!(!is_gate_lost(&Err(CommitError::Playing)));
+    assert!(matches!(
+        commit_outcome("a.mp3", CommitError::Playing),
+        FileOutcome::Failed(_)
+    ));
+    assert!(matches!(
+        commit_outcome("a.mp3", CommitError::Unsupported),
+        FileOutcome::Skipped
+    ));
+    assert!(matches!(
+        commit_outcome("a.mp3", CommitError::Tags(TagError::Io(io::Error::other("gone")))),
+        FileOutcome::Failed(_)
+    ));
 }

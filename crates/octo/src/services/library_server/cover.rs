@@ -1,0 +1,254 @@
+//! Cover art extraction, sidecar lookup, resizing, and HTTP cache headers for Octo's own library.
+//!
+//! Embedded art is read from audio files via `octo_media::tags::TagFile` (with a `lofty` fallback
+//! for containers `TagFile` does not open) on Tokio's blocking pool so worker threads never wait
+//! on disk I/O or image decoding. A [`CoverTarget`] names the images and songs to try, best first,
+//! and the first readable picture is served. Real artwork always returns `Last-Modified` and
+//! `ETag` headers; missing artwork returns `None` so callers can answer with a stand-in that
+//! carries no `Last-Modified` header and is never cached as real art.
+
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use lofty::config::{ParseOptions, ParsingMode};
+use lofty::file::TaggedFileExt;
+use lofty::picture::PictureType;
+use octo_media::cover::cover_image;
+use octo_media::tags::{TagFile, front_cover};
+use tokio::sync::Semaphore;
+
+use crate::services::gate::file_lock::with_header_lock;
+
+use super::query::{CoverSource, CoverTarget};
+
+/// Allowed bounds for the Subsonic `size` cover parameter (pixels on the longer side).
+const MIN_COVER_SIZE: u32 = 32;
+const MAX_COVER_SIZE: u32 = 2400;
+const RESIZE_JPEG_QUALITY: u8 = 85;
+pub const MAX_CONCURRENT_COVER_EXTRACTS: usize = 16;
+const MAX_SIDECAR_BYTES: u64 = 32 * 1024 * 1024;
+
+static COVER_EXTRACT_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_EXTRACTS)));
+
+/// Returns the number of currently available cover-extraction semaphore permits.
+pub fn available_cover_extract_permits() -> usize {
+    COVER_EXTRACT_SEMAPHORE.available_permits()
+}
+
+/// Extracted (and optionally resized) artwork ready to send as an HTTP image response.
+#[derive(Debug, Clone)]
+pub struct CoverArtBytes {
+    pub bytes: Bytes,
+    pub content_type: String,
+    pub last_modified: String,
+    pub etag: String,
+}
+
+/// Extracts cover art for `target` on the blocking pool, resizing when `requested_size` is
+/// positive (clamped to `32..=2400`). Returns `None` when no readable artwork exists.
+pub async fn extract_cover(target: CoverTarget, requested_size: Option<i32>) -> Option<CoverArtBytes> {
+    extract_cover_with_semaphore(Arc::clone(&COVER_EXTRACT_SEMAPHORE), target, requested_size).await
+}
+
+async fn extract_cover_with_semaphore(
+    sem: Arc<Semaphore>,
+    target: CoverTarget,
+    requested_size: Option<i32>,
+) -> Option<CoverArtBytes> {
+    let permit = sem.acquire_owned().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        extract_cover_sync(&target, requested_size)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn extract_cover_sync(target: &CoverTarget, requested_size: Option<i32>) -> Option<CoverArtBytes> {
+    let clamped_size = requested_size
+        .filter(|&sz| sz > 0)
+        .map(|sz| (sz as u32).clamp(MIN_COVER_SIZE, MAX_COVER_SIZE));
+
+    let (raw_bytes, source_path) = target.sources.iter().find_map(|source| {
+        let (bytes, path) = match source {
+            CoverSource::Image(path) => (read_bounded_sidecar(path)?, path),
+            CoverSource::Embedded(path) => (read_embedded_picture(path)?, path),
+        };
+        Some((bytes, path.clone()))
+    })?;
+
+    let (final_bytes, content_type) = match clamped_size {
+        Some(max_side) => match cover_image::shrink_to(&raw_bytes, max_side, RESIZE_JPEG_QUALITY) {
+            Some(shrunk) => (shrunk, "image/jpeg".to_string()),
+            None => {
+                let mime = cover_image::mime_type(&raw_bytes).to_string();
+                (raw_bytes, mime)
+            }
+        },
+        None => {
+            let mime = cover_image::mime_type(&raw_bytes).to_string();
+            (raw_bytes, mime)
+        }
+    };
+
+    let (last_modified, etag) = cache_headers_for(&source_path, final_bytes.len(), clamped_size);
+    Some(CoverArtBytes {
+        bytes: Bytes::from(final_bytes),
+        content_type,
+        last_modified,
+        etag,
+    })
+}
+
+fn read_embedded_picture(path: &Path) -> Option<Vec<u8>> {
+    with_header_lock(path, || read_embedded_picture_unlocked(path))
+}
+
+fn read_embedded_picture_unlocked(path: &Path) -> Option<Vec<u8>> {
+    // Fast path: 64 KB buffered reader + `read_properties(false)` skips audio-frame decoding and
+    // unbuffered syscalls when extracting only embedded artwork.
+    if let Ok(file) = std::fs::File::open(path) {
+        let reader = BufReader::with_capacity(64 * 1024, file);
+        let options = ParseOptions::new()
+            .parsing_mode(ParsingMode::Relaxed)
+            .read_properties(false)
+            .read_cover_art(true);
+        if let Ok(probe) = lofty::probe::Probe::new(reader)
+            .options(options)
+            .guess_file_type()
+            && let Ok(tagged) = probe.read()
+            && let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
+        {
+            let pictures = tag.pictures();
+            if let Some(chosen) = pictures
+                .iter()
+                .find(|p| p.pic_type() == PictureType::CoverFront)
+                .or_else(|| pictures.first())
+                && !chosen.data().is_empty()
+            {
+                return Some(chosen.data().to_vec());
+            }
+        }
+    }
+    if let Ok(file) = TagFile::open(path)
+        && let Some(picture) = front_cover(&file)
+        && !picture.data.is_empty()
+    {
+        return Some(picture.data);
+    }
+    None
+}
+
+fn read_bounded_sidecar(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SIDECAR_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn cache_headers_for(path: &Path, byte_len: usize, size: Option<u32>) -> (String, String) {
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    let last_modified = httpdate::fmt_http_date(modified);
+    let nanos = modified
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let size_tag = size.unwrap_or(0);
+    let etag = format!("\"{byte_len:x}-{nanos:x}-{size_tag}\"");
+    (last_modified, etag)
+}
+
+#[cfg(test)]
+pub(crate) fn embedded_picture_for_tests(path: &Path) -> Option<Vec<u8>> {
+    read_embedded_picture(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sidecar_exceeding_32_mib_is_skipped_in_favor_of_bounded_candidate() {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_EXTRACTS));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let huge = dir.path().join("cover.jpg");
+        let f = std::fs::File::create(&huge).expect("create huge sidecar");
+        f.set_len(MAX_SIDECAR_BYTES + 1).expect("set huge length");
+        drop(f);
+
+        let small = dir.path().join("folder.jpg");
+        let jpeg_stub = [0xFFu8, 0xD8, 0xFF, 0xD9];
+        std::fs::write(&small, jpeg_stub).expect("write fallback sidecar");
+
+        let target = CoverTarget {
+            sources: vec![
+                CoverSource::Image(dir.path().join("cover.jpg")),
+                CoverSource::Image(dir.path().join("folder.jpg")),
+            ],
+        };
+        let extracted = extract_cover_with_semaphore(Arc::clone(&sem), target, None)
+            .await
+            .expect("fallback sidecar");
+        assert_eq!(extracted.bytes.as_ref(), &jpeg_stub);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_COVER_EXTRACTS);
+    }
+
+    #[tokio::test]
+    async fn cancelled_extract_cover_holds_owned_permit_until_blocking_work_finishes() {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_EXTRACTS));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("blocked.flac");
+        std::fs::write(&audio, b"not-a-valid-flac").expect("seed audio");
+
+        let meta = std::fs::metadata(&audio).expect("audio metadata");
+        let key = crate::services::gate::file_lock::FileKey::of_path(&audio, &meta);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let exclusive = crate::services::gate::file_lock::file_locks()
+            .exclusive(key.dev, key.ino, std::time::Duration::from_secs(5), &cancel)
+            .expect("acquire exclusive header lock");
+
+        let target = CoverTarget {
+            sources: vec![CoverSource::Embedded(audio)],
+        };
+        let task = tokio::spawn(extract_cover_with_semaphore(Arc::clone(&sem), target, None));
+
+        for _ in 0..200 {
+            if sem.available_permits() == MAX_CONCURRENT_COVER_EXTRACTS - 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            sem.available_permits(),
+            MAX_CONCURRENT_COVER_EXTRACTS - 1,
+            "extract_cover must acquire a semaphore permit before entering spawn_blocking"
+        );
+
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            sem.available_permits(),
+            MAX_CONCURRENT_COVER_EXTRACTS - 1,
+            "dropping the async future must not release the permit while blocking work still runs"
+        );
+
+        drop(exclusive);
+
+        for _ in 0..200 {
+            if sem.available_permits() == MAX_CONCURRENT_COVER_EXTRACTS {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_COVER_EXTRACTS);
+    }
+}

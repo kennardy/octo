@@ -18,7 +18,10 @@ use crate::http::static_files::{StaticAssets, StaticRoots};
 use crate::logging::{self, HOSTING_LIFETIME};
 use crate::middleware::admin_port_split::{LocalPort, effective_admin_port};
 use crate::services::admin::deploy_facts::DeployFacts;
-use crate::services::crash_reports::server_panic::{IngestMode, install_panic_hook, pending_dir_in};
+use crate::services::crash_reports::server_panic::{
+    IngestMode, drain_notes, install_panic_hook, pending_dir_in, set_stop_drain_bound,
+};
+use crate::services::own_library::drain::LIBRARY_CLOSE_MARGIN;
 use crate::services::updates::native_install::install_kind;
 use crate::workers::SHUTDOWN_TIMEOUT;
 
@@ -126,24 +129,60 @@ pub fn no_https_line(cause: &str) -> String {
 /// Runs Octo until it is told to stop.
 pub async fn run() -> anyhow::Result<()> {
     let log_file = logging::init();
+    let settings_path = SettingsStore::default_settings_path();
+    if let Some(config_dir) = settings_path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(result) = crate::services::backup::apply_pending_restore_if_ready(config_dir, None)
+    {
+        if result.ok {
+            info!(
+                target: "Program",
+                "Applied staged backup restore ({} databases, {} files); previous data kept in {}",
+                result.restored_databases,
+                result.restored_files,
+                result.before_restore_dir.as_deref().unwrap_or("before-restore")
+            );
+        } else {
+            error!(
+                target: "Program",
+                "Staged backup restore failed and was rolled back: {}",
+                result.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+    }
+    let store = SettingsStore::load(&settings_path);
+    let gate = store.current().gate.clone();
+    set_stop_drain_bound(gate.config_watchdog());
     install_panic_hook(
-        pending_dir_in(&SettingsStore::default_settings_path()),
+        pending_dir_in(&settings_path),
         log_file.clone(),
+        gate.panic_note_wait(),
     );
     if let Some(line) = https_unavailable() {
         error!(target: "Program", "{line}");
         std::process::exit(SYSTEM_SETUP_EXIT);
     }
 
-    let settings_path = SettingsStore::default_settings_path();
-    let store = SettingsStore::load(&settings_path);
     if let Err(e) = store.start_watching() {
         error!("Could not watch {} for changes: {e:#}", settings_path.display());
     }
     // RestartTracker is snapshotted here, before the dashboard or first-run automation can
     // change anything.
+    let startup = store.fix_startup_mode();
+    crate::services::library::stamp_written::fix_process_mode(startup.is_octo());
     let state = AppState::build(store);
     state.set_log_file(log_file);
+    if startup.is_octo() {
+        if let Err(e) = state.accounts.open_store().await {
+            warn!("Could not open accounts.db at startup: {e}");
+        }
+        // Chosen now, and again after every account change (E7a), so the first admin made on a
+        // new install becomes the keeper without a restart.
+        state.accounts.keep_keeper_in(state.settings.clone()).await;
+    }
+    // Wanted keeps its rows here in both modes.
+    if let Err(e) = state.user_data.open_store().await {
+        warn!("Could not open userdata.db at startup: {e}");
+    }
     let _ = ingest_pending(&state, IngestMode::Startup).await;
 
     let roots = StaticRoots::from_env();
@@ -190,8 +229,10 @@ pub async fn run() -> anyhow::Result<()> {
     // First-run automation, in the background while the host starts.
     tokio::spawn(first_run(state.clone()));
 
-    // The startup validation, awaited before the server starts listening.
-    state.startup_validation.start().await;
+    tokio::spawn({
+        let validation = state.startup_validation.clone();
+        async move { validation.start().await }
+    });
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -223,7 +264,7 @@ pub async fn run() -> anyhow::Result<()> {
         .with_graceful_shutdown(async move { server_stop.cancelled().await })
         .await
     });
-    if let Some(admin_listener) = admin_listener {
+    let admin_server = admin_listener.map(|admin_listener| {
         let admin_app = on_port(app, admin_port);
         let admin_stop = stop.clone();
         tokio::spawn(async move {
@@ -236,32 +277,96 @@ pub async fn run() -> anyhow::Result<()> {
             {
                 error!("The dashboard's own port failed: {e}");
             }
-        });
-    }
+        })
+    });
 
     shutdown_signal(lifetime.clone()).await;
     info!(target: HOSTING_LIFETIME, "Application is shutting down...");
+    stop_action_drivers(&state).await;
     lifetime.cancel();
     stop.cancel();
 
-    // One budget for the in-flight requests and the workers together.
+    // One budget for the in-flight requests and the workers together. The own library's store
+    // stays open while both ports drain, and closes when they have or a margin before the
+    // deadline, whichever comes first.
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-    let server_done = async {
-        match tokio::time::timeout_at(deadline, server).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(e))) => error!("The server failed while stopping: {e}"),
-            Ok(Err(e)) => error!("The server task failed: {e}"),
-            Err(_) => warn!("Requests still running after the shutdown timeout were dropped"),
+    let drained = CancellationToken::new();
+    let server_done = {
+        let drained = drained.clone();
+        async move {
+            match tokio::time::timeout_at(deadline, server).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => error!("The server failed while stopping: {e}"),
+                Ok(Err(e)) => error!("The server task failed: {e}"),
+                Err(_) => warn!("Requests still running after the shutdown timeout were dropped"),
+            }
+            if let Some(admin_server) = admin_server {
+                match tokio::time::timeout_at(deadline, admin_server).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => error!("The dashboard's own port task failed: {e}"),
+                    Err(_) => {
+                        warn!("Dashboard requests still running after the shutdown timeout were dropped")
+                    }
+                }
+            }
+            drained.cancel();
         }
     };
-    let (_, report) = tokio::join!(server_done, state.workers.shutdown_until(deadline));
+    let library_closed = {
+        let drained = drained.clone();
+        state.own_library.close_after_drain(
+            async move { drained.cancelled().await },
+            SHUTDOWN_TIMEOUT.saturating_sub(LIBRARY_CLOSE_MARGIN),
+        )
+    };
+    let (_, report, ()) = tokio::join!(
+        server_done,
+        state.workers.shutdown_until(deadline),
+        library_closed
+    );
+    state.accounts.close().await;
+    state.user_data.close().await;
     if !report.abandoned.is_empty() {
         warn!(
             "Abandoned background workers at shutdown: {}",
             report.abandoned.join(", ")
         );
     }
+    finish_action_runtime_shutdown(&state).await;
+    let drain_bound = state.settings.current().gate.config_watchdog();
+    let _ = tokio::task::spawn_blocking(move || drain_notes(drain_bound)).await;
     Ok(())
+}
+
+/// Stops the action drivers OS thread before cancelling the app lifetime token so woken action
+/// workers cannot emit `WorkerEnded` to a live driver and close entries that belong to the next
+/// boot.
+pub(crate) async fn stop_action_drivers(state: &AppState) {
+    let drivers = std::sync::Arc::clone(&state.action_drivers);
+    let _ = tokio::task::spawn_blocking(move || drivers.shutdown()).await;
+}
+
+/// Finishes action runtime shutdown after HTTP and background workers drain: wait for all
+/// main-runtime action supervisors to finish and drop their `Joiners` seats, then shut down the
+/// journal flusher OS thread for its final save.
+pub(crate) async fn finish_action_runtime_shutdown(state: &AppState) {
+    state.library_action_executor.shutdown_supervisors().await;
+
+    let journal = std::sync::Arc::clone(&state.library_action_journal);
+    let _ = tokio::task::spawn_blocking(move || journal.shutdown()).await;
+}
+
+#[cfg(test)]
+async fn shutdown_action_runtime_with_hook(state: &AppState, mut on_step: impl FnMut(&'static str)) {
+    stop_action_drivers(state).await;
+    on_step("drivers");
+
+    state.library_action_executor.shutdown_supervisors().await;
+    on_step("supervisors");
+
+    let journal = std::sync::Arc::clone(&state.library_action_journal);
+    let _ = tokio::task::spawn_blocking(move || journal.shutdown()).await;
+    on_step("journal");
 }
 
 /// The app as one listener serves it: every request carries the port it came in on, which the
@@ -295,10 +400,11 @@ fn announce_sign_in(state: &AppState, admin_port: u16) {
     } else {
         let recovery = &state.admin_recovery_code;
         let code = recovery.current();
-        let no_navidrome = state
-            .settings
-            .raw("Subsonic:Url")
-            .is_none_or(|url| octo_core::common::dotnet::is_blank(&url));
+        let no_navidrome = settings.server.mode != octo_core::settings::ServerMode::Octo
+            && state
+                .settings
+                .raw("Subsonic:Url")
+                .is_none_or(|url| octo_core::common::dotnet::is_blank(&url));
         match code {
             Some(code) if no_navidrome => info!(
                 target: "Program",
@@ -326,6 +432,10 @@ fn announce_sign_in(state: &AppState, admin_port: u16) {
 /// ambiguous (several servers, none found) is left for the dashboard so we never silently point
 /// at the wrong server.
 pub async fn first_run(state: AppState) {
+    if state.settings.startup_mode().is_octo() {
+        state.own_library.music_folder_known();
+        return;
+    }
     let url_missing = state
         .settings
         .current()
@@ -368,6 +478,8 @@ pub async fn first_run(state: AppState) {
 
     // Detect the music folder from whatever URL we now have (configured or adopted).
     state.navidrome_identity.detect_music_folder(true).await;
+    // The own library reads its root from the folder found here (D18).
+    state.own_library.music_folder_known();
 }
 
 #[cfg(test)]
@@ -430,5 +542,20 @@ mod tests {
         assert!(line.contains("(unexpected error: No CA certificates were loaded from the system)"));
         assert!(line.contains("apt install ca-certificates"));
         assert!(!line.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn shutdown_action_runtime_stops_drivers_then_supervisors_then_journal() {
+        let mut settings = octo_core::settings::AppSettings::default();
+        settings.library_actions.enabled = true;
+        settings.library_actions.allowed_users = vec!["alice".to_string()];
+        let state = AppState::for_tests(settings);
+        let mut steps: Vec<&'static str> = Vec::new();
+        shutdown_action_runtime_with_hook(&state, |step| steps.push(step)).await;
+        assert_eq!(steps, vec!["drivers", "supervisors", "journal"]);
+        assert!(
+            state.library_action_executor.joiners().is_empty(),
+            "all joiner seats must be cleared after supervisor drain"
+        );
     }
 }

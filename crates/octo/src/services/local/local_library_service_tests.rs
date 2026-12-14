@@ -1,6 +1,12 @@
 //! Tests of the local library service and the `.mappings.json` contract. A wiremock server
 //! stands in for Subsonic, answering every call with the scan status.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 
 use octo_core::models::domain::Song;
@@ -328,7 +334,7 @@ async fn two_people_with_two_mixes_of_one_song_id_each_find_their_own() {
             .await,
         Some(mix_2015)
     );
-    let keys: Vec<String> = f.service.read(|map| map.keys().cloned().collect()).expect("read");
+    let keys: Vec<String> = f.service.mapping_keys_for_test().expect("read");
     assert_eq!(
         keys,
         [
@@ -374,10 +380,8 @@ async fn the_same_version_again_replaces_its_mapping_and_never_doubles_it() {
     std::fs::write(&first, "mp3").expect("write");
     std::fs::write(&again, "flac").expect("write");
     // Saved as today's code saves it: the plain key, with its recording.
-    {
-        let mut cached = f.service.mappings.lock();
-        let map = f.service.loaded(&mut cached).expect("loaded");
-        map.all.set(
+    f.service
+        .insert_raw_for_test(
             "soulseek:help".to_string(),
             LocalSongMapping {
                 external_provider: "soulseek".into(),
@@ -386,9 +390,8 @@ async fn the_same_version_again_replaces_its_mapping_and_never_doubles_it() {
                 music_brainz_recording_id: Some("rec-2009".into()),
                 ..Default::default()
             },
-        );
-        map.reindex();
-    }
+        )
+        .await;
     f.service
         .register_downloaded_song(&version_of("REC-2009"), &again)
         .await
@@ -415,6 +418,7 @@ async fn todays_mappings_file_loads_unchanged_beside_a_second_version() {
     let text = std::fs::read_to_string(FIXTURE).expect("the fixture is in the repo");
     let f = Fixture::new().await;
     std::fs::write(f.mappings_file(), &text).expect("copy the fixture");
+    assert_eq!(f.service.load_now_for_test().await, LoadState::Loaded);
     let other = f.path("Svefn-g-englar (live).flac");
     std::fs::write(&other, "live").expect("write");
 
@@ -454,13 +458,14 @@ async fn the_mappings_fixture_round_trips_byte_for_byte() {
     let text = std::fs::read_to_string(FIXTURE).expect("the fixture is in the repo");
     let f = Fixture::new().await;
     std::fs::write(f.mappings_file(), &text).expect("copy the fixture");
+    assert_eq!(f.service.load_now_for_test().await, LoadState::Loaded);
 
     let mappings = f.service.get_mappings().await;
     assert_eq!(mappings.len(), 2);
     assert_eq!(mappings[0].artist, "Sigur Rós");
     assert_eq!(mappings[1].source_peer, None);
 
-    // A forget of a path nobody has writes nothing; registering again writes the same file.
+    // A forget of a path nobody has writes nothing; saving again writes the same file.
     assert!(
         f.service
             .forget_mapping("/nowhere.flac")
@@ -468,11 +473,7 @@ async fn the_mappings_fixture_round_trips_byte_for_byte() {
             .expect("no write")
             .is_empty()
     );
-    {
-        let mut cached = f.service.mappings.lock();
-        let map = f.service.loaded(&mut cached).expect("loaded");
-        f.service.save(&map.all).expect("saved");
-    }
+    f.service.save_now_for_test().await.expect("saved");
     assert_eq!(
         std::fs::read_to_string(f.mappings_file()).expect("written"),
         text.trim_end_matches('\n')
@@ -539,6 +540,7 @@ async fn kept_hearts_survive_a_rollback() {
 
     let f = Fixture::new().await;
     std::fs::write(f.mappings_file(), format!(r#"{{"{key}":{rewritten}}}"#)).expect("writes");
+    assert_eq!(f.service.load_now_for_test().await, LoadState::Loaded);
     let loaded = f.service.get_mappings().await;
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].key(), key);
@@ -555,6 +557,7 @@ async fn kept_hearts_survive_a_rollback() {
         format!(r#"{{"{key}":{}}}"#, octo_core::json::to_string(&unmarked)),
     )
     .expect("writes");
+    assert_eq!(f.service.load_now_for_test().await, LoadState::Loaded);
     let loaded = f.service.get_mappings().await;
     let heart = loaded[0].heart.as_ref().expect("the kept heart");
     assert!(heart.server_made, "the field says Octo made the record");
@@ -680,6 +683,7 @@ async fn find_mapping_by_tags_answers_only_an_unambiguous_file() {
 async fn a_corrupt_mappings_file_is_moved_aside() {
     let f = Fixture::new().await;
     std::fs::write(f.mappings_file(), "{ not json").expect("write");
+    assert_eq!(f.service.load_now_for_test().await, LoadState::Loaded);
 
     assert!(f.service.get_mappings().await.is_empty());
     assert!(!f.mappings_file().exists());
@@ -697,6 +701,7 @@ async fn a_corrupt_mappings_file_is_moved_aside() {
 async fn a_null_mappings_file_is_empty() {
     let f = Fixture::new().await;
     std::fs::write(f.mappings_file(), "null").expect("write");
+    assert_eq!(f.service.load_now_for_test().await, LoadState::Loaded);
     assert!(f.service.get_mappings().await.is_empty());
     assert!(f.mappings_file().exists());
 }
@@ -1067,6 +1072,40 @@ async fn a_full_scan_tells_the_library_index() {
         .expect("notified");
 }
 
+/// One scan Octo starts reaches every notice, the library index's and the
+/// own library's, whether it is a full scan or one library's.
+#[tokio::test]
+async fn a_scan_tells_the_library_index_and_the_own_library() {
+    let f = Fixture::new().await;
+    let family = Arc::new(tokio::sync::Notify::new());
+    let own = Arc::new(tokio::sync::Notify::new());
+    let service = service_for(&f.server.uri(), f.dir.path())
+        .with_scan_notice(family.clone())
+        .with_scan_notice(own.clone());
+    assert!(service.trigger_library_scan(true).await);
+    tokio::time::timeout(std::time::Duration::from_secs(1), family.notified())
+        .await
+        .expect("the library index heard it");
+    tokio::time::timeout(std::time::Duration::from_secs(1), own.notified())
+        .await
+        .expect("the own library heard it");
+
+    let server = scanning_navidrome().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let family = Arc::new(tokio::sync::Notify::new());
+    let own = Arc::new(tokio::sync::Notify::new());
+    let service = admin_service(&server.uri(), dir.path())
+        .with_scan_notice(family.clone())
+        .with_scan_notice(own.clone());
+    assert!(service.trigger_library_scan_of(3).await);
+    tokio::time::timeout(std::time::Duration::from_secs(1), family.notified())
+        .await
+        .expect("the library index heard the targeted scan");
+    tokio::time::timeout(std::time::Duration::from_secs(1), own.notified())
+        .await
+        .expect("the own library heard the targeted scan");
+}
+
 #[tokio::test]
 async fn the_mapping_paths_hook_hears_every_path_a_mapping_write_touches_after_the_lock() {
     let f = Fixture::new().await;
@@ -1075,10 +1114,7 @@ async fn the_mapping_paths_hook_hears_every_path_a_mapping_write_touches_after_t
     let (into, weak) = (told.clone(), Arc::downgrade(&service));
     service.on_mapping_paths(Arc::new(move |paths: &[String]| {
         if let Some(service) = weak.upgrade() {
-            assert!(
-                service.mappings.try_lock().is_some(),
-                "told after the mappings' lock"
-            );
+            assert!(service.is_mappings_lock_free(), "told after the mappings' lock");
         }
         into.lock().extend_from_slice(paths);
     }));
@@ -1146,6 +1182,7 @@ async fn every_mapping_writer_reaches_the_by_song_index_and_stamps_the_song() {
         .await
         .expect("registered");
     let again = service_for(&f.server.uri(), f.dir.path());
+    assert_eq!(again.load_now_for_test().await, LoadState::Loaded);
     assert!(again.kept_version(None, "soulseek", "ext-1", false).is_some());
     // With the disk looked at, a file gone is left out; without, the index answers as it is.
     std::fs::remove_file(&moved).expect("removed");
@@ -1238,5 +1275,686 @@ async fn a_mapping_change_stamps_the_registered_song_after_the_lock_goes() {
             .snapshot()
             .facts_changed_at
             .is_some()
+    );
+}
+
+// ---- Lock-free I/O, first-load outer loop, save coalescing, and failed-load reload ----------
+
+/// Blocking gate used by tests to hold a blocking-thread hook until released without wall-clock
+/// sleeps.
+struct SyncGate {
+    entered: tokio::sync::Notify,
+    entered_count: std::sync::atomic::AtomicUsize,
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl SyncGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            entered_count: std::sync::atomic::AtomicUsize::new(0),
+            release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
+    fn enter_and_wait(&self) {
+        self.entered_count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.entered.notify_waiters();
+        let (lock, cv) = &self.release;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while !*released {
+            released = cv.wait(released).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    async fn wait_entered(&self, count: usize) {
+        loop {
+            let notified = self.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.entered_count.load(std::sync::atomic::Ordering::Acquire) >= count {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cv) = &self.release;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *released = true;
+        cv.notify_all();
+    }
+}
+
+fn gated_service(tg: &crate::services::gate::test_kit::TestGate) -> Arc<LocalLibraryService> {
+    let http = crate::services::http_client_factory::default_client();
+    let nav_identity = NavidromeIdentityService::new(Arc::clone(&tg.settings), http.clone());
+    Arc::new(LocalLibraryService::with_music_folder(
+        Arc::clone(&tg.settings),
+        http,
+        Arc::new(ExternalIdRegistry::in_memory()),
+        nav_identity,
+        tg.music_folder.clone(),
+    ))
+}
+
+#[tokio::test]
+async fn first_load_waits_on_closed_root_while_readers_return_and_writers_error() {
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::{ManualProbeSleeper, TestGate};
+
+    let music = tempfile::tempdir().expect("music temp dir");
+    let pool = tempfile::tempdir().expect("pool temp dir");
+    let track = music.path().join("kept.flac");
+    std::fs::write(&track, b"audio").expect("write track");
+    let track_str = track.to_string_lossy().into_owned();
+
+    // Seed `.mappings.json` on disk before startup.
+    let seeded = LocalSongMapping {
+        external_provider: "soulseek".into(),
+        external_id: "song-1".into(),
+        local_path: track_str.clone(),
+        title: "Kept Song".into(),
+        artist: "Kept Artist".into(),
+        album: "Kept Album".into(),
+        ..Default::default()
+    };
+    let seeded_json = format!(
+        r#"{{"{}":{}}}"#,
+        seeded.key(),
+        octo_core::json::to_string(&seeded)
+    );
+    std::fs::write(music.path().join(".mappings.json"), seeded_json).expect("write mappings");
+
+    let sleeper = Arc::new(ManualProbeSleeper::new());
+    let tg = TestGate::with_settings(
+        music.path(),
+        pool.path(),
+        AppSettings::default(),
+        Some(Arc::clone(&sleeper)),
+    );
+    tg.checker
+        .set_wait(Target::MusicRoot, "Music folder offline at boot.", false);
+
+    let service = gated_service(&tg);
+    service.start_initial_load(tg.parts());
+
+    // Wait until the first-load outer loop checks the root and parks on the probe loop.
+    sleeper.wait_next_sleep().await;
+    assert_eq!(service.loaded().current(), LoadState::Loading);
+    assert_eq!(tg.gate.parked(Target::MusicRoot), 1);
+
+    // Readers never wait while Loading.
+    assert!(service.get_mappings().await.is_empty());
+    assert_eq!(
+        service
+            .get_local_path_for_external_song("soulseek", "song-1")
+            .await,
+        None
+    );
+    assert_eq!(
+        service
+            .find_mapping_by_tags(Some("Kept Artist"), Some("Kept Song"), None)
+            .await,
+        None
+    );
+    assert_eq!(service.kept_version(None, "soulseek", "song-1", true), None);
+
+    // Writers return Err immediately while Loading.
+    let err = service
+        .register_downloaded_song(&song("s", "Other", Some("soulseek"), Some("song-2")), &track_str)
+        .await
+        .expect_err("writer refuses while loading");
+    assert!(
+        err.to_string().contains("could not be written"),
+        "unexpected error: {err}"
+    );
+    assert!(service.forget_mapping(&track_str).await.is_err());
+    assert!(service.forget_mapping_keyed("soulseek:song-1").await.is_err());
+    assert!(service.restore_mappings(&[seeded], &track_str).await.is_err());
+    assert!(service.update_local_path(&track_str, &track_str).await.is_err());
+
+    // A deciding outer loop awaits the load holding no locks (Unlocked is borrowed mutably).
+    let waiting_service = Arc::clone(&service);
+    let mut waiter_unlocked = tg.mint_unlocked();
+    let waiter = tokio::spawn(async move {
+        let state = waiting_service.await_loaded(&mut waiter_unlocked).await;
+        (state, waiter_unlocked)
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+
+    // Zero gated locks are held while the deciding loop waits.
+    let probe_u = tg.mint_unlocked();
+    let lref = crate::services::gate::LocksRef::from_unlocked(&probe_u);
+    assert!(lref.try_download_permit().is_ok());
+    assert!(lref.try_write_share().is_some());
+    assert!(lref.try_placement_lock().is_some());
+
+    // Root returns: probe loop wakes the parked first load, which finishes and unblocks the waiter.
+    tg.checker.set_pass(Target::MusicRoot);
+    tg.gate.watch_event(Target::MusicRoot);
+
+    let (final_state, _u) = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter unblocked")
+        .expect("waiter joined");
+    assert_eq!(final_state, LoadState::Loaded);
+    assert_eq!(service.loaded().current(), LoadState::Loaded);
+    assert_eq!(
+        service
+            .get_local_path_for_external_song("soulseek", "song-1")
+            .await,
+        Some(track_str)
+    );
+}
+
+#[tokio::test]
+async fn held_save_frees_readers_and_coalesces_queued_writers_after_save_lock() {
+    let f = Fixture::new().await;
+    let service = Arc::new(service_for(&f.server.uri(), f.dir.path()));
+    assert_eq!(service.load_now_for_test().await, LoadState::Loaded);
+
+    let one = f.path("one.flac");
+    let two = f.path("two.flac");
+    let three = f.path("three.flac");
+    let four = f.path("four.flac");
+    for p in [&one, &two, &three, &four] {
+        std::fs::write(p, b"audio").expect("write");
+    }
+    for (id, p) in [("1", &one), ("2", &two), ("3", &three), ("4", &four)] {
+        service
+            .register_downloaded_song(&song(id, &format!("Song {id}"), Some("soulseek"), Some(id)), p)
+            .await
+            .expect("seeded");
+    }
+
+    let saves_before = service.saves();
+    let save_gate = SyncGate::new();
+    let events: Arc<parking_lot::Mutex<Vec<String>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let hold_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    {
+        let events_lock = Arc::clone(&events);
+        let events_snap = Arc::clone(&events);
+        let gate_ref = Arc::clone(&save_gate);
+        let hold_flag = Arc::clone(&hold_first);
+        service.set_seams(MappingsSeams {
+            on_save_lock: Some(Arc::new(move || {
+                events_lock.lock().push("save_lock".to_string());
+            })),
+            on_snapshot: Some(Arc::new(move |generation| {
+                events_snap.lock().push(format!("snapshot:{generation}"));
+            })),
+            before_save_io: Some(Arc::new(move |_gen| {
+                if hold_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    gate_ref.enter_and_wait();
+                }
+            })),
+            ..Default::default()
+        });
+    }
+
+    // Writer 1 starts saving and is held inside disk I/O.
+    let s1 = Arc::clone(&service);
+    let one_clone = one.clone();
+    let w1 = tokio::spawn(async move { s1.forget_mapping(&one_clone).await });
+    save_gate.wait_entered(1).await;
+
+    // While Writer 1's save is held, every reader returns immediately with the data lock free.
+    assert!(service.is_mappings_lock_free());
+    let live = service.get_mappings().await;
+    assert_eq!(live.len(), 3);
+    assert_eq!(
+        service.get_local_path_for_external_song("soulseek", "4").await,
+        Some(four.clone())
+    );
+    assert!(
+        service
+            .find_mapping_by_tags(Some("Test Artist"), Some("Song 4"), None)
+            .await
+            .is_some()
+    );
+
+    // Writers 2 and 3 mutate memory and queue behind save_lock without taking any JSON snapshot yet.
+    let s2 = Arc::clone(&service);
+    let two_clone = two.clone();
+    let w2 = tokio::spawn(async move { s2.forget_mapping(&two_clone).await });
+    let s3 = Arc::clone(&service);
+    let three_clone = three.clone();
+    let w3 = tokio::spawn(async move { s3.forget_mapping(&three_clone).await });
+
+    // Wait until both mutations have landed in memory (showing both queued behind save_lock).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.get_mappings().await.len() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both queued writers mutated memory");
+    assert!(!w2.is_finished());
+    assert!(!w3.is_finished());
+
+    // Only Writer 1 has snapshotted so far; neither queued writer took a snapshot before save_lock.
+    {
+        let log = events.lock();
+        let snap_count = log.iter().filter(|e| e.starts_with("snapshot:")).count();
+        assert_eq!(
+            snap_count, 1,
+            "queued writers must not snapshot before save_lock: {log:?}"
+        );
+    }
+
+    // Release Writer 1's held save; one more save covers both Writer 2 and Writer 3, and the
+    // third writer sees its generation already saved and skips writing.
+    save_gate.release();
+    w1.await.expect("w1 join").expect("w1 ok");
+    w2.await.expect("w2 join").expect("w2 ok");
+    w3.await.expect("w3 join").expect("w3 ok");
+
+    assert_eq!(
+        service.saves(),
+        saves_before + 2,
+        "one save for writer 1 and one coalesced save for writers 2 and 3"
+    );
+    let log = events.lock().clone();
+    let snap_positions: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.starts_with("snapshot:").then_some(i))
+        .collect();
+    assert_eq!(snap_positions.len(), 2, "exactly two snapshots: {log:?}");
+    assert_eq!(
+        log[snap_positions[1] - 1],
+        "save_lock",
+        "second snapshot must follow acquiring save_lock: {log:?}"
+    );
+
+    // The file on disk holds all three removals and keeps only song 4.
+    let on_disk = std::fs::read_to_string(f.mappings_file()).expect("read mappings");
+    assert!(!on_disk.contains("one.flac"), "{on_disk}");
+    assert!(!on_disk.contains("two.flac"), "{on_disk}");
+    assert!(!on_disk.contains("three.flac"), "{on_disk}");
+    assert!(on_disk.contains("four.flac"), "{on_disk}");
+}
+
+#[tokio::test]
+async fn restore_mappings_stats_off_lock_restores_removed_and_skips_replaced() {
+    let f = Fixture::new().await;
+    let service = Arc::new(service_for(&f.server.uri(), f.dir.path()));
+    assert_eq!(service.load_now_for_test().await, LoadState::Loaded);
+
+    let orig_a = f.path("orig-a.flac");
+    let newer_a = f.path("newer-a.flac");
+    let orig_b = f.path("orig-b.flac");
+    let newer_b = f.path("newer-b.flac");
+    let replaced_b = f.path("replaced-b.flac");
+    for p in [&orig_a, &newer_a, &orig_b, &newer_b, &replaced_b] {
+        std::fs::write(p, b"audio").expect("write");
+    }
+
+    let song_a = song("a", "Song A", Some("soulseek"), Some("id-a"));
+    let song_b = song("b", "Song B", Some("soulseek"), Some("id-b"));
+    service
+        .register_downloaded_song(&song_a, &orig_a)
+        .await
+        .expect("reg orig a");
+    let dropped_a = service.forget_mapping(&orig_a).await.expect("forget orig a");
+    service
+        .register_downloaded_song(&song_b, &orig_b)
+        .await
+        .expect("reg orig b");
+    let dropped_b = service.forget_mapping(&orig_b).await.expect("forget orig b");
+
+    // Newer copies land for both keys before restore_mappings runs.
+    service
+        .register_downloaded_song(&song_a, &newer_a)
+        .await
+        .expect("reg newer a");
+    service
+        .register_downloaded_song(&song_b, &newer_b)
+        .await
+        .expect("reg newer b");
+
+    // Hold restore_mappings inside its blocking stat pass on the first path.
+    let stat_gate = SyncGate::new();
+    let hold_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let gate_ref = Arc::clone(&stat_gate);
+        let hold_flag = Arc::clone(&hold_once);
+        service.set_seams(MappingsSeams {
+            before_stat_restore: Some(Arc::new(move |_path| {
+                if hold_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    gate_ref.enter_and_wait();
+                }
+            })),
+            ..Default::default()
+        });
+    }
+
+    let mut to_restore = dropped_a;
+    to_restore.extend(dropped_b);
+    let restore_svc = Arc::clone(&service);
+    let restore_path = orig_a.clone();
+    let restore_task =
+        tokio::spawn(async move { restore_svc.restore_mappings(&to_restore, &restore_path).await });
+
+    stat_gate.wait_entered(1).await;
+
+    // Data lock is free during the stat: get_mappings returns at once.
+    assert!(service.is_mappings_lock_free());
+    assert_eq!(service.get_mappings().await.len(), 2);
+
+    // Key A's newer mapping is removed during the stat -> key A must be restored.
+    service.forget_mapping(&newer_a).await.expect("remove newer a");
+    // Key B's newer mapping is replaced with a different mapping during the stat -> key B must be skipped.
+    service
+        .register_downloaded_song(&song_b, &replaced_b)
+        .await
+        .expect("replace newer b");
+
+    stat_gate.release();
+    restore_task.await.expect("restore joined").expect("restore ok");
+
+    assert_eq!(
+        service.get_local_path_for_external_song("soulseek", "id-a").await,
+        Some(orig_a),
+        "key removed during stat is restored"
+    );
+    assert_eq!(
+        service.get_local_path_for_external_song("soulseek", "id-b").await,
+        Some(replaced_b),
+        "key replaced with another mapping during stat is skipped"
+    );
+}
+
+#[tokio::test]
+async fn failed_load_returns_at_once_reloads_single_flight_and_recovers() {
+    use crate::services::gate::test_kit::TestGate;
+
+    let music = tempfile::tempdir().expect("music temp dir");
+    let pool = tempfile::tempdir().expect("pool temp dir");
+    let tg = TestGate::new(music.path(), pool.path());
+    let service = gated_service(&tg);
+
+    let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let read_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hold_reload_gate = Arc::new(parking_lot::Mutex::new(None::<Arc<SyncGate>>));
+    let reload_done = Arc::new(tokio::sync::Notify::new());
+    let reload_done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    {
+        let fail_flag = Arc::clone(&fail_reads);
+        let reads = Arc::clone(&read_count);
+        let hold_gate = Arc::clone(&hold_reload_gate);
+        let done_notify = Arc::clone(&reload_done);
+        let done_count = Arc::clone(&reload_done_count);
+        service.set_seams(MappingsSeams {
+            read_hook: Some(Arc::new(move |_path| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let gate = hold_gate.lock().clone();
+                if let Some(gate) = gate {
+                    gate.enter_and_wait();
+                }
+                if fail_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "EACCES",
+                    )))
+                } else {
+                    None
+                }
+            })),
+            on_reload_done: Some(Arc::new(move |_state| {
+                done_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                done_notify.notify_waiters();
+            })),
+            ..Default::default()
+        });
+    }
+
+    let wait_done_count = |target: usize| {
+        let notify = Arc::clone(&reload_done);
+        let count = Arc::clone(&reload_done_count);
+        async move {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if count.load(std::sync::atomic::Ordering::Acquire) >= target {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    };
+
+    service.start_initial_load(tg.parts());
+    wait_done_count(1).await;
+    assert_eq!(service.loaded().current(), LoadState::Failed);
+    assert_eq!(read_count.load(std::sync::atomic::Ordering::Acquire), 1);
+
+    // An outer loop's await_loaded returns Failed immediately (never hangs), and starts one reload.
+    let mut unlocked = tg.mint_unlocked();
+    let first_await = service.await_loaded(&mut unlocked).await;
+    assert_eq!(first_await, LoadState::Failed);
+    wait_done_count(2).await;
+    assert_eq!(read_count.load(std::sync::atomic::Ordering::Acquire), 2);
+    assert_eq!(service.loaded().current(), LoadState::Failed);
+
+    // While Failed, readers answer empty and writers return Err.
+    assert!(service.get_mappings().await.is_empty());
+    let track = music.path().join("placed.flac");
+    std::fs::write(&track, b"audio").expect("write track");
+    let track_str = track.to_string_lossy().into_owned();
+    let write_err = service
+        .register_downloaded_song(&song("s", "Placed", Some("soulseek"), Some("p1")), &track_str)
+        .await
+        .expect_err("writer errors while Failed");
+    assert!(
+        write_err.to_string().contains("could not be written"),
+        "unexpected error: {write_err}"
+    );
+
+    // Single-flight reload: hold one reload in read_hook and call await_loaded four times;
+    // all four return Failed immediately and start only one reload read.
+    let gate = SyncGate::new();
+    *hold_reload_gate.lock() = Some(Arc::clone(&gate));
+    assert_eq!(service.await_loaded(&mut unlocked).await, LoadState::Failed);
+    gate.wait_entered(1).await;
+    for _ in 0..3 {
+        assert_eq!(service.await_loaded(&mut unlocked).await, LoadState::Failed);
+    }
+    assert_eq!(read_count.load(std::sync::atomic::Ordering::Acquire), 3);
+    *hold_reload_gate.lock() = None;
+    gate.release();
+    wait_done_count(3).await;
+    assert_eq!(service.loaded().current(), LoadState::Failed);
+
+    // File becomes readable again: the next await triggers a reload that lands as Loaded.
+    fail_reads.store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(service.await_loaded(&mut unlocked).await, LoadState::Failed);
+    wait_done_count(4).await;
+    assert_eq!(service.loaded().current(), LoadState::Loaded);
+    assert_eq!(service.await_loaded(&mut unlocked).await, LoadState::Loaded);
+
+    // Subsequent download registration now succeeds and writes `.mappings.json` to disk.
+    service
+        .register_downloaded_song(&song("s", "Placed", Some("soulseek"), Some("p1")), &track_str)
+        .await
+        .expect("registered after recovery");
+    let on_disk =
+        std::fs::read_to_string(music.path().join(".mappings.json")).expect("mappings file written");
+    assert!(on_disk.contains("placed.flac"), "{on_disk}");
+}
+
+#[test]
+fn create_download_directory_skips_when_own_library_enabled() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let missing_root = dir.path().join("unmounted-music");
+
+    let store = SettingsStore::for_tests(AppSettings {
+        own_library: octo_core::settings::OwnLibrarySettings {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    store.set_raw("Library:DownloadPath", Some(&missing_root.to_string_lossy()));
+    let settings = Arc::new(store);
+    let http = crate::services::http_client_factory::default_client();
+    let service = LocalLibraryService::new(
+        Arc::clone(&settings),
+        http.clone(),
+        Arc::new(ExternalIdRegistry::in_memory()),
+        NavidromeIdentityService::new(settings, http),
+    );
+
+    service.create_download_directory();
+    assert!(
+        !missing_root.exists(),
+        "root directory must not be created while own library is enabled"
+    );
+}
+
+#[tokio::test]
+async fn excluding_lookups_skip_the_excluded_path_and_keep_distinct_paths() {
+    let f = Fixture::new().await;
+    let first = f.path("Hold On.flac");
+    let alt = f.path("Hold On (Alt).flac");
+    std::fs::write(&first, b"first").expect("written");
+    std::fs::write(&alt, b"alt").expect("written");
+
+    let mut s = song("s1", "Hold On", Some("deezer"), Some("9001"));
+    s.artist = "Artist".into();
+    s.album = "Album".into();
+    f.service
+        .register_downloaded_song(&s, &first)
+        .await
+        .expect("registered first");
+    let alt_song = Song {
+        music_brainz_recording_id: Some("mbid-alt".into()),
+        ..s.clone()
+    };
+    f.service
+        .register_downloaded_song_as(
+            &alt_song,
+            &alt,
+            Some(KeptHeart {
+                users: vec!["ann".into()],
+                recording: Some(octo_core::fingerprint::heart_gate::HeardRecording {
+                    ids: vec!["mbid-alt".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("registered alt");
+
+    let by_ext = f
+        .service
+        .get_local_path_for_external_song_excluding("deezer", "9001", Some(&alt))
+        .await;
+    assert_eq!(
+        by_ext.as_deref(),
+        Some(first.as_str()),
+        "excluding one path must still return the other existing mapping"
+    );
+
+    let by_tags = f
+        .service
+        .find_mapping_by_tags_excluding(Some("Artist"), Some("Hold On"), Some("Album"), Some(&alt))
+        .await;
+    assert_eq!(
+        by_tags.as_ref().map(|m| m.local_path.as_str()),
+        Some(first.as_str()),
+        "tag exclusion must skip only the excluded path and return the sole remaining match"
+    );
+
+    #[cfg(unix)]
+    {
+        // Case-only difference on a case-sensitive filesystem is a distinct file:
+        // excluding the lowercase variant must not exclude `Case Song.flac` in either lookup.
+        let mut s_case = song("s2", "Case Song", Some("deezer"), Some("9002"));
+        s_case.artist = "Case Artist".into();
+        s_case.album = "Case Album".into();
+        let upper = f.path("Case Song.flac");
+        let lower_case = f.path("Case song.flac");
+        std::fs::write(&upper, b"upper").expect("written");
+        std::fs::write(&lower_case, b"lower_case").expect("written");
+        f.service
+            .register_downloaded_song(&s_case, &upper)
+            .await
+            .expect("registered upper");
+        let mut s_case_lower = song("s3", "Case Song", Some("deezer"), Some("9003"));
+        s_case_lower.artist = "Case Artist".into();
+        s_case_lower.album = "Case Album".into();
+        f.service
+            .register_downloaded_song(&s_case_lower, &lower_case)
+            .await
+            .expect("registered lower_case");
+
+        let by_ext_case = f
+            .service
+            .get_local_path_for_external_song_excluding("deezer", "9002", Some(&lower_case))
+            .await;
+        assert_eq!(
+            by_ext_case.as_deref(),
+            Some(upper.as_str()),
+            "case-only differing path on Unix must not exclude the distinct external-id mapping"
+        );
+
+        let by_tags_case = f
+            .service
+            .find_mapping_by_tags_excluding(
+                Some("Case Artist"),
+                Some("Case Song"),
+                Some("Case Album"),
+                Some(&lower_case),
+            )
+            .await;
+        assert_eq!(
+            by_tags_case.as_ref().map(|m| m.local_path.as_str()),
+            Some(upper.as_str()),
+            "case-only differing path on Unix must exclude only the exact path in tag lookup"
+        );
+    }
+}
+
+#[tokio::test]
+async fn find_mapping_by_tags_excluding_returns_none_when_two_other_files_remain() {
+    let f = Fixture::new().await;
+    let excluded = f.path("Ambiguous_0.flac");
+    let keep_a = f.path("Ambiguous_1.flac");
+    let keep_b = f.path("Ambiguous_2.flac");
+    for p in [&excluded, &keep_a, &keep_b] {
+        std::fs::write(p, b"audio").expect("written");
+    }
+
+    for (idx, p) in [&excluded, &keep_a, &keep_b].into_iter().enumerate() {
+        let mut s = song(
+            &format!("a{idx}"),
+            "Echo",
+            Some("deezer"),
+            Some(&format!("910{idx}")),
+        );
+        s.artist = "Band".into();
+        s.album = "Record".into();
+        f.service
+            .register_downloaded_song(&s, p)
+            .await
+            .expect("registered");
+    }
+
+    let found = f
+        .service
+        .find_mapping_by_tags_excluding(Some("Band"), Some("Echo"), Some("Record"), Some(&excluded))
+        .await;
+    assert!(
+        found.is_none(),
+        "two remaining live files after exclusion must stay ambiguous and return None"
     );
 }

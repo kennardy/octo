@@ -28,7 +28,7 @@ const FLAC: &[u8] = b"fLaC-the-whole-song";
 const PREVIEW: &[u8] = &[1, 2, 3];
 
 struct World {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     _navidrome: MockServer,
     folder: tempfile::TempDir,
     streams: Arc<FakeStreams>,
@@ -265,7 +265,10 @@ async fn a_caller_whose_audio_has_a_ceiling_gets_the_preview() {
         .body(Body::empty())
         .expect("a request");
     request.extensions_mut().insert(caller);
-    let response = stream(State(w.state.clone()), request).await.expect("answered");
+    let unlocked = crate::services::gate::test_kit::TestGate::mint_unlocked_with(w.state.gate_locks.clone());
+    let response = stream(State((*w.state).clone()), unlocked, request)
+        .await
+        .expect("answered");
     let body = response.into_body().collect().await.expect("read").to_bytes();
     assert_eq!(body.as_ref(), PREVIEW);
     assert!(Path::new(&w.folder.path().join(file_name("soulseek", "song1", "flac"))).is_file());
@@ -458,4 +461,53 @@ async fn with_wait_for_lossless_a_ready_song_served_is_kept_in_the_library_by_it
     // And the play goes on with the file it started on.
     let later = w.play("Octo", Some("bytes=5-")).await;
     assert_eq!(later.body.as_ref(), &FLAC[5..]);
+}
+
+#[tokio::test]
+async fn under_stream_only_a_play_keeps_no_copy_and_never_waits_for_one() {
+    use crate::services::outside_music::counted;
+    use octo_core::settings::{HeartDownloadSource, HeartDownloadStep, OutsideMusic};
+
+    let w = world(|s| {
+        s.subsonic.download_on_play = true;
+        s.subsonic.wait_for_lossless_on_play = true;
+        s.subsonic.heart_download_sources = vec![HeartDownloadStep {
+            source: HeartDownloadSource::YouTube,
+            song_enabled: Some(true),
+            album_enabled: Some(true),
+            ..Default::default()
+        }];
+        s.subsonic.outside_music = OutsideMusic::StreamOnly;
+    })
+    .await;
+
+    let reply = w.play("Symfonium", None).await;
+    assert!(is_preview(&reply), "{:?}", reply.body);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(counted::admitted(), 0);
+    assert!(w.state.track_acquisition_queue.is_idle());
+}
+
+#[tokio::test]
+async fn with_stream_and_save_the_same_play_queues_its_copy() {
+    use crate::services::common::test_fakes::until;
+    use crate::services::outside_music::counted;
+    use octo_core::settings::{HeartDownloadSource, HeartDownloadStep};
+
+    let w = world(|s| {
+        s.subsonic.download_on_play = true;
+        s.subsonic.heart_download_sources = vec![HeartDownloadStep {
+            source: HeartDownloadSource::YouTube,
+            song_enabled: Some(true),
+            album_enabled: Some(true),
+            ..Default::default()
+        }];
+    })
+    .await;
+
+    let reply = w.play("Symfonium", None).await;
+    assert!(is_preview(&reply), "{:?}", reply.body);
+    until(|| counted::admitted() > 0 || !w.state.track_acquisition_queue.is_idle()).await;
 }

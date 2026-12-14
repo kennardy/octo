@@ -4,18 +4,17 @@
 //! (cover thumbnails do).
 
 use axum::extract::Request;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
 use super::admin_guard::is_admin_path;
+use super::has_segment_prefix;
 
-/// Whether a path is `/admin` or below it: case-insensitive, and only at a segment boundary.
+/// Whether a path is `/admin` or `/dashboard` (or below either): case-insensitive, at a segment
+/// boundary, ignoring repeated slashes.
 pub fn is_dashboard_path(path: &str) -> bool {
-    let prefix = "/admin";
-    path.len() >= prefix.len()
-        && path[..prefix.len()].eq_ignore_ascii_case(prefix)
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_segment_prefix(path, &["admin"]) || has_segment_prefix(path, &["dashboard"])
 }
 
 pub async fn admin_security_headers(req: Request, next: Next) -> Response {
@@ -26,6 +25,15 @@ pub async fn admin_security_headers(req: Request, next: Next) -> Response {
     }
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
+    insert_security_headers(headers);
+    if api && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+/// Puts the headers every dashboard page and admin answer carries on `headers`.
+pub(super) fn insert_security_headers(headers: &mut HeaderMap) {
     headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -36,10 +44,6 @@ pub async fn admin_security_headers(req: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
-    if api && !headers.contains_key(header::CACHE_CONTROL) {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    res
 }
 
 #[cfg(test)]
@@ -50,7 +54,17 @@ mod tests {
     fn dashboard_paths_match_at_segment_boundaries_ignoring_case() {
         assert!(is_dashboard_path("/admin"));
         assert!(is_dashboard_path("/Admin/index.html"));
+        assert!(is_dashboard_path("///admin"));
+        assert!(is_dashboard_path("///Admin//index.html"));
+        assert!(is_dashboard_path("/dashboard"));
+        assert!(is_dashboard_path("/Dashboard/"));
+        assert!(is_dashboard_path("///dashboard"));
+        assert!(is_dashboard_path("///dashboard//"));
         assert!(!is_dashboard_path("/administrator"));
+        assert!(!is_dashboard_path("///administrator"));
+        assert!(!is_dashboard_path("/dashboardx"));
+        assert!(!is_dashboard_path("///dashboardx"));
         assert!(!is_dashboard_path("/api/admin"));
+        assert!(!is_dashboard_path("/api//admin/settings"));
     }
 }

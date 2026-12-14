@@ -48,12 +48,21 @@ pub(crate) struct AlbumRun {
     /// Set when the chain ended with Lidarr's follow still bringing the album: the follow's end
     /// then ends the heart.
     followed: std::sync::atomic::AtomicBool,
+    /// Whom the chain waited on: only their own sign-in can say whether the album is theirs, and
+    /// it has not. The heart is held for them when the chain is over.
+    held_for: Mutex<Option<String>>,
 }
 
 impl AlbumRun {
     /// The chain ends here with Lidarr's follow still bringing the album.
     pub(super) fn following(&self) {
         self.followed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Only `user`'s own sign-in can say whether the album is theirs, and it has not: nothing
+    /// downloads, and the heart is held for them once the chain is over.
+    pub(super) fn hold_for_person(&self, user: &str) {
+        *self.held_for.lock() = Some(user.to_string());
     }
 
     /// Since when a Soulseek outage has been waited out for the saved heart this chain runs for.
@@ -169,14 +178,37 @@ impl HeartAcquisitionCoordinator {
             heart,
             whole: std::sync::atomic::AtomicBool::new(false),
             followed: std::sync::atomic::AtomicBool::new(false),
+            held_for: Mutex::new(None),
         })
+    }
+
+    /// Whether the host is shutting down (a shutdown cuts chains short without failing rows or
+    /// deleting saved album hearts).
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.tracker().is_some_and(|tracker| tracker.stopping())
+    }
+
+    /// Cancels every running album chain's stop token during shutdown so walks awaiting the gate
+    /// exit immediately without failing any rows.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_all_album_runs(&self) {
+        let stops: Vec<CancellationToken> = self
+            .album_runs
+            .lock()
+            .runs
+            .values()
+            .map(|run| run.stop.clone())
+            .collect();
+        for stop in stops {
+            stop.cancel();
+        }
     }
 
     /// The album is whole for the person `run` ran for, or every source ran: the end of the chain
     /// ends their saved heart. Nothing while the app stops, since a chain cut short by the stop is
     /// not one that ran every source.
     pub(super) fn album_whole(&self, run: &AlbumRun) {
-        if self.tracker().is_some_and(|tracker| tracker.stopping()) {
+        if self.is_stopping() {
             return;
         }
         run.whole.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -186,7 +218,7 @@ impl HeartAcquisitionCoordinator {
     /// the whole album, so nothing of the album is left for the chain to fetch. Nothing while the
     /// app stops, or on a task no saved heart runs on.
     pub(super) fn end_task_heart(&self) {
-        if self.tracker().is_some_and(|tracker| tracker.stopping()) {
+        if self.is_stopping() {
             return;
         }
         if let (Some(store), Ok(number)) = (self.hearts(), HEART.try_with(|number| *number)) {
@@ -199,6 +231,17 @@ impl HeartAcquisitionCoordinator {
     pub(super) fn album_runs_now(&self, provider: &str, album_external_id: &str) -> bool {
         let album = key_of(provider, album_external_id);
         self.album_runs.lock().runs.values().any(|run| run.album == album)
+    }
+
+    /// Whether a chain of the album runs now for `user`: listed for them and not left by them.
+    pub(crate) fn album_runs_for(&self, provider: &str, album_external_id: &str, user: &str) -> bool {
+        let album = key_of(provider, album_external_id);
+        let user = to_lower_invariant(user.trim());
+        self.album_runs
+            .lock()
+            .runs
+            .values()
+            .any(|run| run.album == album && run.people.contains(&user))
     }
 
     /// `who` hearted the album: its songs are theirs from now on. Under the list's lock, so the end
@@ -285,17 +328,21 @@ impl HeartAcquisitionCoordinator {
         run: AlbumRun,
         ended: std::thread::Result<T>,
     ) -> T {
-        self.album_run_left(provider, album_external_id, &run, true);
+        let stopping = self.is_stopping();
+        if !stopping {
+            self.album_run_left(provider, album_external_id, &run, true);
+        }
         let stopped = run.stopped();
         let whole = run.whole.load(std::sync::atomic::Ordering::SeqCst);
         let followed = run.followed.load(std::sync::atomic::Ordering::SeqCst);
         let heart = run.heart.clone();
+        let held_for = run.held_for.lock().take();
         drop(run);
+        let saved = heart.is_some();
         // A saved heart ends with the chain that ran every source or made the album whole, and
-        // only then; one that ended any other way (a hold, a panic, a lookup nobody answered,
-        // Lidarr's follow) stays saved, with nothing fetching for it until it starts again. Only
-        // this chain's own record goes: a heart made again since has a number of its own.
-        if let Some((store, number)) = heart {
+        // only then; one cut short by shutdown or any other stop stays saved on disk. Only this
+        // chain's own record goes: a heart made again since has a number of its own.
+        if !stopping && let Some((store, number)) = heart {
             if whole && ended.is_ok() {
                 store.remove(number);
                 self.hearts_parked.lock().remove(&number);
@@ -305,9 +352,18 @@ impl HeartAcquisitionCoordinator {
                 self.hearts_parked.lock().insert(number);
             }
         }
+        // A chain that waited on its person's own sign-in is held for them only now, with its saved
+        // heart parked, so the settle their next call starts finds it parked and starts it.
+        if !stopping
+            && !stopped
+            && let Some(user) = held_for
+            && let Some(person) = self.extras.owned.as_ref().and_then(|owned| owned.person_albums())
+        {
+            person.hold(&user, provider, album_external_id, saved);
+        }
         match ended {
             Ok(ended) => {
-                if stopped && !self.album_runs_now(provider, album_external_id) {
+                if !stopping && stopped && !self.album_runs_now(provider, album_external_id) {
                     self.fail_album_songs(provider, album_external_id, NO_TRACK_SOURCE);
                 }
                 ended
@@ -519,7 +575,7 @@ impl HeartAcquisitionCoordinator {
     /// with [`ALBUM_ERROR_LINE`], unless tracks of it or the album itself are held (its row then
     /// says so again). Nothing while another chain of the album runs: that one ends them.
     pub(super) fn album_chain_died(&self, provider: &str, album_external_id: &str) {
-        if self.album_runs_now(provider, album_external_id) {
+        if self.is_stopping() || self.album_runs_now(provider, album_external_id) {
             return;
         }
         let Some(tracker) = self.tracker() else {

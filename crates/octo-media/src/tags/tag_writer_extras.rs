@@ -281,6 +281,24 @@ pub fn set_multi(file: &mut TagFile, field: TagField, values: &[String]) {
     }
 }
 
+/// The artists of a song: the artist field, and on an ID3v2.3 tag (which keeps one artist frame
+/// value) the ARTISTS field as well, so every value survives.
+pub fn set_artists_with_multi(file: &mut TagFile, artists: &[String]) {
+    file.set_performers(artists);
+    if file.id3v2.as_ref().is_some_and(|tag| tag.version == 3) {
+        set_multi(file, TagFields::ARTISTS, artists);
+    }
+}
+
+/// The album artists of a song, with ALBUM_ARTISTS on an ID3v2.3 tag as
+/// [`set_artists_with_multi`] does for ARTISTS.
+pub fn set_album_artists_with_multi(file: &mut TagFile, album_artists: &[String]) {
+    file.set_album_artists(album_artists);
+    if file.id3v2.as_ref().is_some_and(|tag| tag.version == 3) {
+        set_multi(file, TagFields::ALBUM_ARTISTS, album_artists);
+    }
+}
+
 /// Values exactly as given, untrimmed, replacing the field; none removes it. For copying
 /// another file's values, where one changed character changes what they hash to.
 pub fn set_exact(file: &mut TagFile, field: TagField, values: &[String]) {
@@ -335,6 +353,35 @@ pub fn set_original_date(file: &mut TagFile, date: Option<&str>) {
     }
     if let Some(apple) = tags.apple {
         apple.set_dash_box(APPLE_MEAN, "originaldate", Some(text));
+    }
+}
+
+/// The recording date as a whole text, such as `1999-04-05`: the year goes everywhere
+/// [`TagFile::set_year`] writes it (ID3v1 keeps only that), then TDRC on ID3v2 (written as TYER,
+/// as it is, on a version 3 tag, as TagLib# does), DATE on a Vorbis comment and ©day on MP4 take
+/// the whole text. Text that does not start with a four-digit year writes nothing.
+pub fn set_recording_date(file: &mut TagFile, date: &str) {
+    let text = date.trim();
+    let Some(year) = text
+        .get(..4)
+        .filter(|head| head.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|head| head.parse::<u32>().ok())
+    else {
+        return;
+    };
+    file.set_year(year);
+    if text.len() == 4 {
+        return;
+    }
+    let tags = native_tags(file);
+    if let Some(id3) = tags.id3 {
+        id3.set_text_frame("TDRC", &[text]);
+    }
+    if let Some(xiph) = tags.xiph {
+        xiph.set_field("DATE", &[text]);
+    }
+    if let Some(apple) = tags.apple {
+        apple.set_text(apple_names::DAY, Some(text));
     }
 }
 

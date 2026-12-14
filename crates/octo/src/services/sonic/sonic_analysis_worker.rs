@@ -34,6 +34,7 @@ use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use serde::Serialize;
+#[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -42,10 +43,10 @@ use super::sonic_client::{ISonicClient, SonicAnswer, SonicParts};
 use super::sonic_store::{SonicFailure, SonicSong, SonicStore};
 use super::transition_store::{FIRST_REVISION, RevisionProgress, TransitionEntry, TransitionStore};
 use crate::services::common::{AcquisitionTracker, DownloadArrivals, IAcquisitionActivity};
-use crate::services::library::navidrome_song_path_resolver::{Candidate, PathSource};
+use crate::services::gate::library_read::open_tags;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
-use crate::services::library::{NavidromePlaylistApi, NavidromeSongPathResolver};
 
 /// A local file of a library song, as the analysis stamps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +94,7 @@ pub trait IPublishedTempo: Send + Sync {
 
 /// The tempo in a file's BPM tag and its ISRC, read from the file itself.
 pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
-    match octo_media::tags::TagFile::open(path) {
+    match open_tags(path) {
         Ok(mut file) => (
             i32::try_from(file.bpm()).ok().filter(|&bpm| bpm > 0),
             file.isrc().into_iter().collect(),
@@ -104,12 +105,12 @@ pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
 
 /// The library as Navidrome lists it, with each file checked where Octo can read it.
 pub struct NavidromeSonicLibrary {
-    api: Arc<NavidromePlaylistApi>,
-    resolver: Arc<NavidromeSongPathResolver>,
+    api: Arc<dyn LibraryApi>,
+    resolver: Arc<dyn LibraryApi>,
 }
 
 impl NavidromeSonicLibrary {
-    pub fn new(api: Arc<NavidromePlaylistApi>, resolver: Arc<NavidromeSongPathResolver>) -> Self {
+    pub fn new(api: Arc<dyn LibraryApi>, resolver: Arc<dyn LibraryApi>) -> Self {
         NavidromeSonicLibrary { api, resolver }
     }
 }
@@ -148,24 +149,7 @@ impl ISonicLibrary for NavidromeSonicLibrary {
     /// The verified local file of a song from Navidrome's song list; None when Octo cannot read
     /// it here (Sounds alike sends only files it can name to octo-sonic).
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile> {
-        let candidate = Candidate {
-            id: row.id.clone(),
-            raw_path: Some(row.path.clone()),
-            library_path: row.library_path.clone(),
-            size: row.size,
-            title: row.title.clone(),
-            artist: row.artist.clone(),
-            album: row.album.clone().unwrap_or_default(),
-            suffix: row.suffix.clone(),
-            duration: row.duration,
-            source: PathSource::NativeApi,
-            missing: false,
-            album_artist: row.album_artist.clone(),
-            library_id: row.library_id,
-        };
-        let resolved = self
-            .resolver
-            .verify(&candidate, &self.resolver.music_root(), true)?;
+        let resolved = self.resolver.verify_row(row)?;
         SonicFile::stat(&resolved.absolute_path)
     }
 }
@@ -311,6 +295,7 @@ pub struct SonicAnalysisWorker {
     published: OnceLock<Arc<dyn IPublishedTempo>>,
     /// Fired once when profiles are read again after a pause or after octo-sonic was off; a
     /// signal nobody waits for is kept for the next wait.
+    #[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
     resumed: Arc<Notify>,
     /// What tests count and hold of the looks for outside songs whose file is gone.
     #[cfg(test)]
@@ -345,6 +330,11 @@ impl SonicAnalysisWorker {
             reads_sound: AtomicBool::new(true),
             revision: AtomicI32::new(0),
             published: OnceLock::new(),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's own round or resume signal"
+            )]
             resumed: Arc::new(Notify::new()),
             status: Mutex::new((
                 "Waiting".to_string(),
@@ -383,6 +373,7 @@ impl SonicAnalysisWorker {
 
     /// Fired when profiles are read again: unpaused from the dashboard, or octo-sonic back from
     /// off while not paused.
+    #[allow(clippy::disallowed_types, reason = "a worker's own round or resume signal")]
     pub fn resumed(&self) -> Arc<Notify> {
         Arc::clone(&self.resumed)
     }
@@ -436,6 +427,10 @@ impl SonicAnalysisWorker {
             #[cfg(test)]
             {
                 if let Some(hold) = hold {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "test harness hold points; the test body holds no gate guard at these waits"
+                    )]
                     hold.notified().await;
                 }
             }
@@ -482,12 +477,20 @@ impl SonicAnalysisWorker {
 
     /// Told once at the end of each look for gone outside files.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     fn outside_looked(&self) -> Arc<Notify> {
         Arc::clone(&self.outside_look.done)
     }
 
     /// Holds every later look before its file checks until `hold` is told.
     #[cfg(test)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     fn hold_outside_looks(&self, hold: Arc<Notify>) {
         *self.outside_look.hold.lock() = Some(hold);
     }
@@ -1412,6 +1415,10 @@ impl Default for OutsideLine {
 /// What tests count and hold of the looks for outside songs whose file is gone.
 #[cfg(test)]
 #[derive(Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 struct OutsideLook {
     passes: std::sync::atomic::AtomicUsize,
     done: Arc<Notify>,

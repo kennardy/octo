@@ -2,6 +2,12 @@
 //! words and plans the app has, and the dashboard's runs of fixes and lookups. The activity feed
 //! is tested in `controllers::admin::activity`; the lookup test checks the run here.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -797,7 +803,7 @@ async fn a_lookup_says_what_it_found_and_what_to_pick() {
     );
     assert_eq!(lookups[1].detail.as_deref(), Some("Nothing matched."));
     let finished = run.progress().finished_utc.expect("finished");
-    let items = activity::health(Some(&HealthActivity::from(&*run)), None, finished);
+    let items = activity::health(Some(&HealthActivity::from(&*run)), None, finished, false);
     assert_eq!(items.len(), 1);
     assert_eq!(
         (items[0].page, items[0].state, items[0].detail.as_deref()),
@@ -840,7 +846,7 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
     }
     let run = health.run().expect("a run");
     let now = Utc::now();
-    let items = activity::health(Some(&HealthActivity::from(&*run)), Some(now), now);
+    let items = activity::health(Some(&HealthActivity::from(&*run)), Some(now), now, false);
 
     let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
     assert_eq!(titles, ["Checking your library", "Joining albums"]);
@@ -853,7 +859,7 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
         ),
         (Some(0), Some(20), Some("changes"), Some("NOKIA"))
     );
-    assert!(activity::health(None, None, now).is_empty());
+    assert!(activity::health(None, None, now, false).is_empty());
     assert!(health.stop());
     gate.notify_one();
 }
@@ -1324,4 +1330,235 @@ async fn health_never_sees_personal_libraries() {
     let off = checked_with_family(false, &[], rows).await;
     assert_eq!(off.report.checked, 2);
     assert_eq!(ids_of(&off.report.duplicates[0].copies), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn health_remove_step_keeps_finding_unsettled_and_skips_carry_on_folder_unavailable() {
+    use octo_core::settings::{LibraryActionDefinition, LibraryActionSettings, SubsonicSettings};
+    use serde_json::json;
+    use wiremock::matchers::{any, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::library::library_action_test_support::{Extras, executor, store};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("music");
+    std::fs::create_dir_all(root.join("Artist")).expect("music dir");
+    let copy_path = root.join("Artist/Copy.flac");
+    std::fs::write(&copy_path, [7u8; 64]).expect("written");
+
+    let navidrome = MockServer::builder().start().await;
+    Mock::given(path("/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"token": "jwt", "isAdmin": true, "username": "admin"})),
+        )
+        .mount(&navidrome)
+        .await;
+    Mock::given(path("/api/song/nd-dup"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "nd-dup",
+            "path": "Artist/Copy.flac",
+            "size": 64,
+            "title": "Song",
+            "artist": "Artist",
+            "album": "Album",
+            "suffix": "flac",
+            "duration": 100
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&navidrome)
+        .await;
+
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: false,
+            allowed_users: vec!["alice".into()],
+            actions: vec![LibraryActionDefinition {
+                action: LibraryAction::Delete,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            url: Some(navidrome.uri()),
+            admin_username: Some("admin".into()),
+            admin_password: Some("secret".into()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    settings.set_raw("Library:DownloadPath", Some(&root.to_string_lossy()));
+
+    let exec = executor(&settings, Extras::default());
+    let checker = Arc::new(ScriptedChecker::new(root.clone(), dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+    exec.gate_parts().gate.set_checker(checker);
+
+    let rows = vec![
+        song("nd-keep", "Song", "Album", "flac", Some(2020), "flac"),
+        song("nd-dup", "Song", "Album", "mp3", Some(2020), "mp3"),
+    ];
+    let read_page: ReadPage = Arc::new(move |start, _| {
+        let rows = rows.clone();
+        async move {
+            let page = if start == 0 { rows.clone() } else { Vec::new() };
+            let count = page.len();
+            Some((page, count))
+        }
+        .boxed()
+    });
+    let clock = Clock::system();
+    let snapshot = Arc::new(LibrarySnapshot::with(read_page, clock.clone()));
+    let health = Arc::new(LibraryHealthService::new(
+        snapshot,
+        Arc::new(LibraryRescan::new(None)),
+        settings,
+        HealthServices {
+            executor: Some(exec),
+            ..Default::default()
+        },
+        clock,
+    ));
+
+    let step = FixStep::new(actions::REMOVE, "nd-dup", "Song");
+    let policy = health.app_policy("alice");
+    let answer = health
+        .send_through_services(&step, "alice", &policy)
+        .await
+        .expect("answer");
+    assert_eq!(answer.state, "folderunavailable");
+    assert!(
+        answer
+            .detail
+            .as_deref()
+            .is_some_and(|text| text.contains("music folder")),
+        "{answer:?}"
+    );
+    assert!(copy_path.exists(), "closed root must leave duplicate untouched");
+
+    // Verify a full fix run leaves the finding unsettled in the health report.
+    let mut sorted = RunSorted::default();
+    sorted.sort(step, &answer);
+    assert!(sorted.done.is_empty());
+    assert_eq!(sorted.failed.len(), 1);
+    assert!(health.state.lock().removed.is_empty());
+}
+
+#[test]
+fn pending_library_action_maps_to_pending_not_failed_and_summarizes_as_waiting() {
+    assert_eq!(action_state_name(LibraryActionState::Pending), "pending");
+    assert_ne!(action_state_name(LibraryActionState::Pending), "failed");
+
+    let step = FixStep::new(actions::REMOVE, "nd-dup", "Song");
+    let answer = FixAnswer::new("pending", Some("Will finish when the music folder answers."));
+    let mut sorted = RunSorted::default();
+    sorted.sort(step, &answer);
+    assert!(sorted.done.is_empty());
+    assert!(
+        sorted.failed.is_empty(),
+        "pending action must never count as failed"
+    );
+    assert_eq!(sorted.pending.len(), 1);
+    assert_eq!(sorted.pending[0].1, "Will finish when the music folder answers.");
+
+    let outcome = sorted.outcome(false, Vec::new());
+    let summary = outcome.summary();
+    assert!(summary.contains("Waiting on 1 song to finish."), "{summary}");
+    assert!(
+        summary.contains("Will finish when the music folder answers."),
+        "{summary}"
+    );
+    assert!(!summary.contains("could not be done"), "{summary}");
+}
+
+#[tokio::test]
+async fn health_partitions_shared_and_member_scopes_with_exact_library_counts_and_abilities() {
+    let mut shared = song("s1", "Shared Song", "Shared Album", "al-s", Some(2020), "flac");
+    shared.library_id = Some(1);
+    shared.library_path = Some("/music".into());
+    shared.path = "Artist/Shared Album/s1.flac".into();
+
+    let mut alex1 = song("a1", "Alex Song", "Alex Album", "al-a", Some(2021), "flac");
+    alex1.library_id = Some(3);
+    alex1.library_path = Some("/members/alex".into());
+    alex1.path = "Artist/Alex Album/a1.flac".into();
+
+    let mut alex2 = song("a2", "Alex Song", "Alex Album", "al-a", Some(2021), "mp3");
+    alex2.library_id = Some(3);
+    alex2.library_path = Some("/members/alex".into());
+    alex2.path = "Artist/Alex Album/a2.mp3".into();
+
+    let rows = vec![shared, alex1, alex2];
+    let read_page: ReadPage = Arc::new(move |start, _| {
+        let rows = rows.clone();
+        async move {
+            let page = if start == 0 { rows.clone() } else { Vec::new() };
+            let held = page.len();
+            Some((page, held))
+        }
+        .boxed()
+    });
+    let clock = Clock::fixed(Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap());
+    let snapshot = Arc::new(LibrarySnapshot::with(read_page, clock.clone()));
+    let mut app_settings = AppSettings::default();
+    use octo_core::settings::LibraryActionDefinition;
+    app_settings.library_actions.enabled = true;
+    app_settings.library_actions.allowed_users = vec!["admin".into()];
+    app_settings.library_actions.dry_run = false;
+    app_settings.library_actions.actions = vec![LibraryActionDefinition {
+        action: LibraryAction::BetterQuality,
+        enabled: true,
+        ..Default::default()
+    }];
+    let health = Arc::new(LibraryHealthService::new(
+        snapshot,
+        Arc::new(LibraryRescan::new(None)),
+        Arc::new(SettingsStore::for_tests(app_settings)),
+        HealthServices {
+            scope: Some(crate::services::family::library_index::scope_for_tests(
+                true,
+                &[("alex", 3)],
+            )),
+            ..Default::default()
+        },
+        clock,
+    ));
+
+    let shared_snap = health
+        .report_for(&HealthScope::Shared, false)
+        .await
+        .expect("shared report");
+    assert_eq!(shared_snap.scope, HealthScope::Shared);
+    assert_eq!(shared_snap.report.checked, 1);
+    assert!(shared_snap.report.duplicates.is_empty());
+    assert_eq!(shared_snap.libraries.len(), 2);
+    assert_eq!(shared_snap.libraries[0].id, "shared");
+    assert_eq!(shared_snap.libraries[0].songs, 1);
+    assert_eq!(shared_snap.libraries[1].id, "member:alex");
+    assert_eq!(shared_snap.libraries[1].songs, 2);
+
+    let alex_scope = HealthScope::Member("alex".into());
+    let alex_snap = health.report_for(&alex_scope, false).await.expect("alex report");
+    assert_eq!(alex_snap.scope, alex_scope);
+    assert_eq!(alex_snap.report.checked, 2);
+    assert_eq!(alex_snap.report.duplicates.len(), 1);
+    assert_eq!(ids_of(&alex_snap.report.duplicates[0].copies), ["a1", "a2"]);
+
+    // Better quality upgrades are disabled on member scopes.
+    let policy = health.app_policy("admin");
+    assert!(!health.abilities_for_scope(&policy, &alex_scope).upgrade);
+
+    // SavedUndo without Scope defaults cleanly to Shared.
+    let legacy: SavedUndo =
+        serde_json::from_str(r#"{"User":"admin","RunId":"r1","Steps":[]}"#).expect("parse");
+    assert_eq!(legacy.scope, HealthScope::Shared);
 }

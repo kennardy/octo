@@ -24,6 +24,7 @@ use crate::services::fingerprint::catalog_clip::ClipPrints;
 use crate::services::fingerprint::download_verification_service::ANOTHER_VERSION_PREFIX;
 use crate::services::fingerprint::download_verification_service::GateBuild;
 use crate::services::fingerprint::download_verification_service::{HeartCandidate, HeartCheck, LabelSource};
+use crate::services::gate::library_read::{open_tags, read_file_facts};
 use octo_core::fingerprint::heart_gate::HeardRecord;
 use octo_core::fingerprint::keyless::KeylessSays;
 use octo_core::settings::YouTubeDownloadFormat;
@@ -48,6 +49,10 @@ pub(crate) enum FileJudged {
     Hold(AcquisitionHeld),
     /// A play's file nothing could prove: thrown away, and the play keeps none.
     NotProven(String),
+    /// A gated filesystem error (`Stale`, `NeedsGate`, or `RootFileError`) surfaced while
+    /// checking or holding the file; callers must exit for outer-loop handling without blaming
+    /// peers or discarding the file.
+    GateError(anyhow::Error),
 }
 
 /// Whether a gate is a heart's or a play's, judged by its asker's own gate wherever it runs.
@@ -538,7 +543,7 @@ pub(crate) fn own_artist(path: &str, labels: &LabelSource) -> Option<String> {
         LabelSource::Delivered(delivered) => delivered.to_string_lossy().into_owned(),
         LabelSource::None => return None,
     };
-    let file = TagFile::open(&from).ok()?;
+    let file = open_tags(&from).ok()?;
     let named = |name: Option<String>| name.filter(|name| !SongIdentity::is_placeholder_artist(name));
     named(file.first_performer()).or_else(|| named(file.first_album_artist()))
 }
@@ -1028,13 +1033,17 @@ impl SoulseekDownloadService {
                 } else {
                     file_line_for(gate, waiting_for).to_string()
                 };
-            let Some(moved) = move_to_hold(base, &download.song, path) else {
-                return FileJudged::Refuse {
-                    reason: "the file could not be moved aside to wait".to_string(),
-                    shared: false,
-                    verdict: first.verification.clone(),
-                    refused: Vec::new(),
-                };
+            let moved = match move_to_hold_with_pass(base, &download.song, path, download.passes.as_ref()) {
+                Ok(Some(moved)) => moved,
+                Ok(None) => {
+                    return FileJudged::Refuse {
+                        reason: "the file could not be moved aside to wait".to_string(),
+                        shared: false,
+                        verdict: first.verification.clone(),
+                        refused: Vec::new(),
+                    };
+                }
+                Err(err) => return FileJudged::GateError(err.into_anyhow()),
             };
             for (gate, check) in &checks {
                 ledger.record(&gate.user, gate.origin, outcome_of(gate, &check.verdict));
@@ -1060,7 +1069,7 @@ impl SoulseekDownloadService {
                 .any(|(_, check)| matches!(check.verdict, GateVerdict::Hold(_)))
         {
             // A play never holds: what its gate cannot judge now is thrown away.
-            let _ = std::fs::remove_file(path);
+            let _ = remove_file_with_pass(download.passes.as_ref(), path);
             return FileJudged::NotProven(reason);
         }
         // Whoever's gate could not tell this version apart keeps what they heard if nothing better
@@ -1143,8 +1152,8 @@ impl SoulseekDownloadService {
         };
         if turned_away {
             // A bulk wait never keeps the download worker: the file waits for its turn aside.
-            return match move_to_hold(base, &download.song, path) {
-                Some(moved) => {
+            return match move_to_hold_with_pass(base, &download.song, path, download.passes.as_ref()) {
+                Ok(Some(moved)) => {
                     // Judged while it is there, so it is stamped with its folder's token and a later look tells it.
                     crate::services::common::folder_token::shared()
                         .judge_known_async(vec![moved.clone()])
@@ -1158,7 +1167,8 @@ impl SoulseekDownloadService {
                         users: Vec::new(),
                     })
                 }
-                None => FileJudged::Keep(verdict),
+                Ok(None) => FileJudged::Keep(verdict),
+                Err(err) => FileJudged::GateError(err.into_anyhow()),
             };
         }
         // A Find songs pick is never held: with AcoustID not answering, its file is thrown away and
@@ -1168,7 +1178,7 @@ impl SoulseekDownloadService {
             && self.verification.is_fingerprinting_enabled()
         {
             info!("AcoustID did not answer for the pick of {track_key}; its file is thrown away: {path}");
-            let _ = std::fs::remove_file(path);
+            let _ = remove_file_with_pass(download.passes.as_ref(), path);
             return FileJudged::Hold(AcquisitionHeld {
                 waiting_for: WaitingFor::AcoustId,
                 line: ACOUST_ID_BUSY.to_string(),
@@ -1177,12 +1187,22 @@ impl SoulseekDownloadService {
                 users: Vec::new(),
             });
         }
-        if verdict.verdict == VerificationVerdict::Mismatch && file_exists(path) {
-            let file_ms = TagFile::open(path)
-                .ok()
-                .map(|file| file.duration().as_millis() as i64);
-            verdict =
-                DownloadVerificationService::settle_stray_link(verdict, &title, routing.duration, file_ms);
+        if verdict.verdict == VerificationVerdict::Mismatch {
+            match file_exists_with_pass(download.passes.as_ref(), path) {
+                Ok(true) => {
+                    let file_ms = open_tags(path)
+                        .ok()
+                        .map(|file| file.duration().as_millis() as i64);
+                    verdict = DownloadVerificationService::settle_stray_link(
+                        verdict,
+                        &title,
+                        routing.duration,
+                        file_ms,
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => return FileJudged::GateError(err.into_anyhow()),
+            }
         }
         if verdict.verdict == VerificationVerdict::Mismatch {
             return FileJudged::Refuse {
@@ -1345,25 +1365,28 @@ impl SoulseekDownloadService {
                         refused: gates_r(),
                     };
                 }
-                KeylessStep::Park { waiting, unmoved } => match move_to_hold(base, &download.song, path) {
-                    Some(moved) => {
-                        info!(
-                            "The file of {track_key} waits aside for {}: {moved}",
-                            file_line(waiting)
-                        );
-                        return FileJudged::Hold(AcquisitionHeld {
-                            waiting_for: waiting,
-                            line: file_line(waiting).to_string(),
-                            files: vec![moved],
-                            lidarr: Vec::new(),
-                            users: Vec::new(),
-                        });
+                KeylessStep::Park { waiting, unmoved } => {
+                    match move_to_hold_with_pass(base, &download.song, path, download.passes.as_ref()) {
+                        Ok(Some(moved)) => {
+                            info!(
+                                "The file of {track_key} waits aside for {}: {moved}",
+                                file_line(waiting)
+                            );
+                            return FileJudged::Hold(AcquisitionHeld {
+                                waiting_for: waiting,
+                                line: file_line(waiting).to_string(),
+                                files: vec![moved],
+                                lidarr: Vec::new(),
+                                users: Vec::new(),
+                            });
+                        }
+                        Ok(None) => unmoved,
+                        Err(err) => return FileJudged::GateError(err.into_anyhow()),
                     }
-                    None => unmoved,
-                },
+                }
                 KeylessStep::Drop => {
                     info!("The play of {track_key} cannot be settled now; its file is thrown away: {path}");
-                    let _ = std::fs::remove_file(path);
+                    let _ = remove_file_with_pass(download.passes.as_ref(), path);
                     return FileJudged::NotProven(
                         "the catalog could not settle which song it is just now".to_string(),
                     );
@@ -1465,7 +1488,7 @@ impl SoulseekDownloadService {
         let min = base.current_soulseek_settings().effective_min_score_fraction();
         let reading = read_answer(&answer, &r, min);
         let read_labels = |from: &str| {
-            let facts = octo_media::tags::tag_writer_extras::read_facts(from, true);
+            let facts = read_file_facts(from, true);
             octo_core::fingerprint::heart_gate::FileLabels {
                 isrcs: facts.isrcs,
                 recording_id: facts.recording_id,
@@ -1574,13 +1597,32 @@ impl SoulseekDownloadService {
                 .deny_for_heart(&song, r, Some(username), Some(filename), reason);
         }
     }
+
+    /// Every filename that every gate of a gated download has previously refused from `username`.
+    pub(crate) fn denied_filenames_for_gates(&self, download: &TrackDownload, username: &str) -> Vec<String> {
+        if !gated(download) {
+            return Vec::new();
+        }
+        let Some(first) = download.gates.first() else {
+            return Vec::new();
+        };
+        let song = download.song.external_id.clone().unwrap_or_default();
+        let first_r = first.r.clone().unwrap_or_default();
+        let mut denied = self
+            .rejected_peers
+            .denied_filenames_for_heart(&song, &first_r, username);
+        if download.gates.len() > 1 {
+            denied.retain(|filename| self.denied_for_gates(download, username, filename));
+        }
+        denied
+    }
 }
 
 impl SoulseekDownloadService {
     /// A0 for a heart's or a play's own heard video: a whole copy of that video's own stream at the
     /// heard format and size, remuxed without re-encoding (AAC in mp4 stays `.m4a`, Opus in webm
     /// becomes `.opus`), then judged with its own identity. Kept, it lands as that video's audio
-    /// in the server's YouTube download format (`you_tube_audio::heard_in_format_counted`). None when no
+    /// in the server's YouTube download format (`you_tube_audio::heard_in_format_with_pass`). None when no
     /// gate heard a video or no such copy is had now; the error when the file waits or a play's is
     /// not proven.
     pub(crate) async fn heard_stream_copy(
@@ -1658,14 +1700,25 @@ impl SoulseekDownloadService {
                     super::you_tube_audio::throttled(super::you_tube_audio::PROGRESS_EVERY, |done, total| {
                         base.track(|t| fresh.bytes(t, done, total))
                     });
-                match self.made_copy(&copies, id, format, incoming, &mut on_bytes).await {
-                    MadeCopy::Here(remuxed, identity) => (remuxed, identity, false),
-                    MadeCopy::Fetched(landed, identity) => (landed, identity, true),
-                    MadeCopy::NotNow => {
+                match self
+                    .made_copy(
+                        &copies,
+                        id,
+                        format,
+                        incoming,
+                        download.passes.as_ref(),
+                        &mut on_bytes,
+                    )
+                    .await
+                {
+                    Ok(MadeCopy::Here(remuxed, identity)) => (remuxed, identity, false),
+                    Ok(MadeCopy::Fetched(landed, identity)) => (landed, identity, true),
+                    Ok(MadeCopy::NotNow) => {
                         busy = true;
                         continue;
                     }
-                    MadeCopy::Gone => continue,
+                    Ok(MadeCopy::Gone) => continue,
+                    Err(err) => return Some(Err(err.into_anyhow())),
                 }
             } else {
                 let mut on_bytes =
@@ -1694,9 +1747,12 @@ impl SoulseekDownloadService {
                     content_type: kind.clone(),
                     itag: *itag,
                 };
-                let Some(remuxed) = remux_audio(&copy, &kind, incoming, id).await else {
-                    continue;
-                };
+                let remuxed =
+                    match remux_audio_with_pass(&copy, &kind, incoming, id, download.passes.as_ref()).await {
+                        Ok(Some(path)) => path,
+                        Ok(None) => continue,
+                        Err(err) => return Some(Err(err.into_anyhow())),
+                    };
                 (remuxed, identity, false)
             };
             base.track(|t| t.stage(&provider, &track_key, AcquisitionState::Verifying, None, None));
@@ -1719,16 +1775,21 @@ impl SoulseekDownloadService {
                             super::you_tube_audio::PROGRESS_EVERY,
                             |done, total| base.track(|t| heard_stream.bytes(t, done, total)),
                         );
-                        super::you_tube_audio::heard_in_format_counted(
+                        match super::you_tube_audio::heard_in_format_with_pass(
                             self.youtube.as_ref(),
                             &remuxed,
                             id,
                             format,
                             incoming,
                             super::you_tube_audio::FETCH_STALL,
+                            download.passes.as_ref(),
                             &mut on_bytes,
                         )
                         .await
+                        {
+                            Ok(path) => path,
+                            Err(err) => return Some(Err(err.into_anyhow())),
+                        }
                     };
                     base.log_step(
                         download.song.external_id.as_deref().unwrap_or_default(),
@@ -1742,13 +1803,14 @@ impl SoulseekDownloadService {
                     download.song.verification = Some(Box::new(verdict));
                     return Some(Ok(landed));
                 }
+                FileJudged::GateError(err) => return Some(Err(err)),
                 FileJudged::Hold(held) => return Some(Err(held.into())),
                 FileJudged::NotProven(_) => {
-                    let _ = std::fs::remove_file(&remuxed);
+                    let _ = remove_file_with_pass(download.passes.as_ref(), &remuxed);
                     return Some(Err(not_proven()));
                 }
                 FileJudged::Refuse { .. } => {
-                    let _ = std::fs::remove_file(&remuxed);
+                    let _ = remove_file_with_pass(download.passes.as_ref(), &remuxed);
                 }
             }
         }
@@ -1801,44 +1863,47 @@ impl SoulseekDownloadService {
         id: &str,
         format: YouTubeDownloadFormat,
         incoming: &str,
+        passes: Option<&PassSet>,
         on_bytes: &mut (dyn FnMut(u64, u64) + Send),
-    ) -> MadeCopy {
+    ) -> Result<MadeCopy, GatedFsError> {
         if let Some(copy) = copies.copy_path_of(id, None, None) {
             let kind = copies
                 .copy_facts(id)
                 .map(|(_, kind)| kind)
                 .unwrap_or_else(|| "audio/mp4".to_string());
-            if let Some(remuxed) = remux_audio(&copy, &kind, incoming, id).await {
+            if let Some(remuxed) = remux_audio_with_pass(&copy, &kind, incoming, id, passes).await? {
                 let identity = HeardSource::Video {
                     id: id.to_string(),
                     size: std::fs::metadata(&copy).map(|meta| meta.len()).ok(),
                     content_type: kind,
                     itag: None,
                 };
-                return MadeCopy::Here(remuxed, identity);
+                return Ok(MadeCopy::Here(remuxed, identity));
             }
         }
-        match super::you_tube_audio::fetch_counted(
+        match super::you_tube_audio::fetch_with_pass(
             self.youtube.as_ref(),
             id,
             format,
             incoming,
             super::you_tube_audio::FETCH_STALL,
+            passes,
             on_bytes,
         )
-        .await
+        .await?
         {
             super::you_tube_audio::YouTubeAudio::Saved(landed) => {
+                let size = file_size_u64_with_pass(passes, &landed)?;
                 let identity = HeardSource::Video {
                     id: id.to_string(),
-                    size: std::fs::metadata(&landed).map(|meta| meta.len()).ok(),
+                    size,
                     content_type: landed_type(&landed).to_string(),
                     itag: None,
                 };
-                MadeCopy::Fetched(landed, identity)
+                Ok(MadeCopy::Fetched(landed, identity))
             }
-            super::you_tube_audio::YouTubeAudio::Gone => MadeCopy::Gone,
-            super::you_tube_audio::YouTubeAudio::NotNow => MadeCopy::NotNow,
+            super::you_tube_audio::YouTubeAudio::Gone => Ok(MadeCopy::Gone),
+            super::you_tube_audio::YouTubeAudio::NotNow => Ok(MadeCopy::NotNow),
         }
     }
 
@@ -1872,7 +1937,7 @@ impl SoulseekDownloadService {
             return KeptHeld::NoneLeft;
         };
         for other in left {
-            let _ = std::fs::remove_file(&other);
+            let _ = remove_file_with_pass(download.passes.as_ref(), &other);
         }
         let settings = base.current_soulseek_settings();
         let printed = self
@@ -1884,7 +1949,7 @@ impl SoulseekDownloadService {
                 settings.effective_fingerprint_timeout_seconds(),
             )
             .await;
-        let seconds = TagFile::open(&file)
+        let seconds = open_tags(&file)
             .ok()
             .map(|tags| tags.duration_seconds())
             .filter(|seconds| *seconds > 0)
@@ -1994,46 +2059,69 @@ impl SoulseekDownloadService {
 /// The audio stream of a whole copy of a video's stream, remuxed into its own container without
 /// re-encoding: AAC in mp4 as `.m4a`, Opus in webm as `.opus`. None when ffmpeg is missing or
 /// failed.
+pub(crate) async fn remux_audio_with_pass(
+    copy: &Path,
+    content_type: &str,
+    folder: &str,
+    video_id: &str,
+    passes: Option<&PassSet>,
+) -> Result<Option<String>, GatedFsError> {
+    let extension = if content_type.to_ascii_lowercase().contains("webm") {
+        "opus"
+    } else {
+        "m4a"
+    };
+    create_dir_all_with_pass(passes, folder)?;
+    let out = combine(folder, &format!("{video_id}-{}.{extension}", new_guid()));
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(copy)
+            .args(["-vn", "-map", "0:a:0", "-c:a", "copy"])
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    match run {
+        Ok(Ok(output)) if output.status.success() && file_exists_with_pass(passes, &out)? => Ok(Some(out)),
+        Ok(Ok(output)) => {
+            warn!(
+                "ffmpeg could not remux the stream of {}: {}",
+                copy.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            let _ = remove_file_with_pass(passes, &out);
+            Ok(None)
+        }
+        Ok(Err(e)) => {
+            warn!("ffmpeg could not run to remux a heard stream: {e}");
+            let _ = remove_file_with_pass(passes, &out);
+            Ok(None)
+        }
+        Err(_) => {
+            warn!("ffmpeg timed out remuxing the stream of {}", copy.display());
+            let _ = remove_file_with_pass(passes, &out);
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn remux_audio(
     copy: &Path,
     content_type: &str,
     folder: &str,
     video_id: &str,
 ) -> Option<String> {
-    let extension = if content_type.to_ascii_lowercase().contains("webm") {
-        "opus"
-    } else {
-        "m4a"
-    };
-    std::fs::create_dir_all(folder).ok()?;
-    let out = combine(folder, &format!("{video_id}-{}.{extension}", new_guid()));
-    let run = tokio::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-i"])
-        .arg(copy)
-        .args(["-vn", "-map", "0:a:0", "-c:a", "copy"])
-        .arg(&out)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await;
-    match run {
-        Ok(output) if output.status.success() && file_exists(&out) => Some(out),
-        Ok(output) => {
-            warn!(
-                "ffmpeg could not remux the stream of {}: {}",
-                copy.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            let _ = std::fs::remove_file(&out);
-            None
-        }
-        Err(e) => {
-            warn!("ffmpeg could not run to remux a heard stream: {e}");
-            None
-        }
-    }
+    remux_audio_with_pass(copy, content_type, folder, video_id, None)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// A copy of the video a keep of the version Octo plays judges, with the identity it is judged by.
@@ -2061,15 +2149,21 @@ fn landed_type(path: &str) -> &'static str {
 }
 
 /// Moves a file into the one hold path, `<download>/.octo-incoming/held/<song>/`, which no sweep
-/// touches. A file already there stays. None when it cannot be moved.
-pub(crate) fn move_to_hold(base: &BaseDownloadService, song: &Song, path: &str) -> Option<String> {
+/// touches. A file already there stays. Propagates gated filesystem errors (`Stale`, `NeedsGate`,
+/// `RootFileError`) instead of returning `None`.
+pub(crate) fn move_to_hold_with_pass(
+    base: &BaseDownloadService,
+    song: &Song,
+    path: &str,
+    passes: Option<&PassSet>,
+) -> Result<Option<String>, GatedFsError> {
     let download_path = base.download_path();
-    if download_path.is_empty() || !file_exists(path) {
-        return None;
+    if download_path.is_empty() || !file_exists_with_pass(passes, path)? {
+        return Ok(None);
     }
     let root = held_root(Path::new(&download_path));
     if Path::new(path).starts_with(&root) {
-        return Some(path.to_string());
+        return Ok(Some(path.to_string()));
     }
     let record = HeldAcquisition {
         kind: HeldKind::Track,
@@ -2078,13 +2172,11 @@ pub(crate) fn move_to_hold(base: &BaseDownloadService, song: &Song, path: &str) 
         ..Default::default()
     };
     let folder = record.hold_folder(Path::new(&download_path));
-    std::fs::create_dir_all(&folder).ok()?;
+    create_dir_all_with_pass(passes, &folder.to_string_lossy())?;
     let target = folder.join(format!("{}-{}", new_guid(), file_name(path)));
-    if std::fs::rename(path, &target).is_err() {
-        std::fs::copy(path, &target).ok()?;
-        let _ = std::fs::remove_file(path);
-    }
-    Some(target.to_string_lossy().to_string())
+    let target_str = target.to_string_lossy().to_string();
+    rename_or_copy_remove_with_pass(passes, path, &target_str)?;
+    Ok(Some(target_str))
 }
 
 /// A play whose file nothing could prove ends with this error, so a waiting play serves its

@@ -20,7 +20,7 @@ use crate::services::common::test_fakes::{FakeDownloads, until};
 use crate::services::common::{AcquisitionRequest, TrackAcquisitionQueue};
 
 struct Fixture {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     _navidrome: MockServer,
     downloads: Arc<FakeDownloads>,
     song: String,
@@ -73,7 +73,9 @@ impl Fixture {
             ))
             .body(Body::empty())
             .expect("a request");
-        let response = star(State(self.state.clone()), request).await.expect("answered");
+        let response = star(State((*self.state).clone()), request)
+            .await
+            .expect("answered");
         let body = response.into_body().collect().await.expect("read").to_bytes();
         serde_json::from_slice(&body).expect("JSON")
     }
@@ -267,4 +269,89 @@ async fn a_song_hearted_with_its_album_brings_the_album_once() {
     until(|| !fixture.albums().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(fixture.albums().len(), 1, "{:?}", fixture.albums());
+}
+
+#[tokio::test]
+async fn disabled_heart_sources_and_external_playlists_return_clear_errors() {
+    let fixture = Fixture::new(false, false).await;
+    let album = album_id(&fixture.state, "Mezzanine");
+
+    // Album downloads on heart are disabled: starring an outside album returns a clear Subsonic
+    // error instead of fake 200 OK (for both `id=` and `albumId=`).
+    let by_id = fixture.star(&album).await;
+    assert_eq!(by_id["subsonic-response"]["status"], "failed", "{by_id}");
+    assert_eq!(
+        by_id["subsonic-response"]["error"]["message"],
+        "Album downloads on heart are turned off on this server."
+    );
+    let album_param_req = Request::builder()
+        .uri(format!(
+            "/rest/star.view?albumId={album}&u=winters&t=tok&s=salt&v=1.16.1&c=test&f=json"
+        ))
+        .body(Body::empty())
+        .expect("a request");
+    let album_param_resp = star(State(fixture.state.clone()), album_param_req)
+        .await
+        .expect("answered");
+    let album_param: serde_json::Value = serde_json::from_slice(
+        &album_param_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("read")
+            .to_bytes(),
+    )
+    .expect("JSON");
+    assert_eq!(
+        album_param["subsonic-response"]["status"], "failed",
+        "{album_param}"
+    );
+    assert_eq!(
+        album_param["subsonic-response"]["error"]["message"],
+        "Album downloads on heart are turned off on this server."
+    );
+
+    // Song downloads on heart turned off: starring an outside song returns a clear Subsonic error
+    // instead of forwarding the unknown external ID to Navidrome.
+    let no_songs = {
+        let navidrome = MockServer::start().await;
+        Mock::given(path("/rest/ping"))
+            .respond_with(navidrome_json(NAVIDROME_OK))
+            .mount(&navidrome)
+            .await;
+        let mut app = settings(&navidrome.uri());
+        app.subsonic.heart_download_sources = vec![HeartDownloadStep {
+            source: HeartDownloadSource::YouTube,
+            song_enabled: Some(false),
+            album_enabled: Some(true),
+            ..Default::default()
+        }];
+        let state = AppState::for_tests(app);
+        let song = register_song(&state, "Teardrop", Some("Mezzanine"));
+        let req = Request::builder()
+            .uri(format!(
+                "/rest/star.view?id={song}&u=winters&t=tok&s=salt&v=1.16.1&c=test&f=json"
+            ))
+            .body(Body::empty())
+            .expect("a request");
+        let resp = star(State((*state).clone()), req).await.expect("answered");
+        let body = resp.into_body().collect().await.expect("read").to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&body).expect("JSON")
+    };
+    assert_eq!(no_songs["subsonic-response"]["status"], "failed", "{no_songs}");
+    assert_eq!(
+        no_songs["subsonic-response"]["error"]["message"],
+        "Song downloads on heart are turned off on this server."
+    );
+
+    // Starring an external playlist returns a clear message.
+    let ext_playlist = fixture.star("pl-deezer-12345").await;
+    assert_eq!(
+        ext_playlist["subsonic-response"]["status"], "failed",
+        "{ext_playlist}"
+    );
+    assert_eq!(
+        ext_playlist["subsonic-response"]["error"]["message"],
+        "External playlists cannot be favorited."
+    );
 }

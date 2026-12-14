@@ -9,8 +9,8 @@ exclude = ["sonic"]
 
 [workspace.package]
 # Not the release the dashboard shows: CARGO_PKG_VERSION cannot hold the leading zero of
-# 2026.10.05. That comes from OCTO_VERSION at build time, else the root VERSION file, else the
-# C# app's octo/octo.csproj while both builds live side by side (crates/octo-core/build.rs).
+# 2026.10.05. That comes from OCTO_VERSION at build time, else the root VERSION file
+# (crates/octo-core/build.rs).
 version = "2026.10.5"
 edition = "2024"
 rust-version = "1.99"
@@ -21,6 +21,10 @@ publish = false
 octo-core = { path = "crates/octo-core" }
 octo-subsonic = { path = "crates/octo-subsonic" }
 octo-media = { path = "crates/octo-media" }
+octo-library = { path = "crates/octo-library" }
+octo-store = { path = "crates/octo-store" }
+octo-gate-ticket = { path = "crates/octo-gate-ticket" }
+octo-action-driver = { path = "crates/octo-action-driver" }
 
 anyhow = "1"
 any_ascii = "0.3"
@@ -44,6 +48,7 @@ indexmap = { version = "2", features = ["serde"] }
 ipnet = { version = "2.12", features = ["serde"] }
 md-5 = "0.11"
 mime_guess = "2"
+nix = { version = "0.31", default-features = false, features = ["fs", "time"] }
 notify = "8"
 parking_lot = "0.12"
 percent-encoding = "2"
@@ -52,9 +57,10 @@ rand = "0.10"
 rapidfuzz = "0.5"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "gzip", "deflate", "rustls", "multipart", "form", "query", "charset", "http2"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 serde_repr = "0.1"
 sha2 = "0.11"
 similar = "2.7"
@@ -81,8 +87,12 @@ cosmic-text = "0.19"
 
 # Tests
 insta = { version = "1", features = ["json"] }
+syn = { version = "2", features = ["full", "visit", "parsing"] }
 tempfile = "3"
+trybuild = "1"
 wiremock = "0.6"
+# The test oracle only (octo-library's taglib.wasm, D12); never a normal dependency.
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -113,4 +123,8 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 4
+strip = "symbols"
+
+[profile.release.package.octo]
+codegen-units = 8
 strip = "symbols"

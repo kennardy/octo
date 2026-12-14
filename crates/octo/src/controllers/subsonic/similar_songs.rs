@@ -16,13 +16,26 @@ use octo_subsonic::xml::XElement;
 use serde_json::{Map, Value};
 use tracing::{debug, info, warn};
 
-use super::action_helpers::{SubsonicCall, int_param, is_successful_subsonic_response};
+use super::action_helpers::{SubsonicCall, int_param, int_try_parse, is_successful_subsonic_response};
 use crate::app::AppState;
 use crate::services::last_fm::LastFmRadioTrackResolver;
+use crate::services::outside_music::OUTSIDE_OFF;
+use crate::services::radio::song_radio_service::{FollowUpAnswer, SourceAsk};
 
-/// The most songs Octo's own apps (`octoMix=client`) may ask one radio for. The sources are
-/// asked for at most 100 too (`SongRadioService::build`).
+/// The most songs Octo's own apps (`octoMix=client`) may ask one radio for.
 const MOST_FOR_OCTO_APPS: i32 = 100;
+
+/// Parses `octoOutsideOnly` and `octoDiscovery` into an optional `0..=100` discovery target.
+fn parse_discovery_target(call: &SubsonicCall) -> Option<i32> {
+    let outside_raw = call.param_or("octoOutsideOnly", "").trim();
+    if outside_raw.eq_ignore_ascii_case("true") || outside_raw == "1" {
+        return Some(100);
+    }
+    call.parameters
+        .get("octoDiscovery")
+        .and_then(|raw| int_try_parse(raw))
+        .map(|pct| pct.clamp(0, 100))
+}
 
 pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> Response {
     let call = match SubsonicCall::read(&state, req).await {
@@ -37,6 +50,10 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
     // for every other app this order is the radio, so outside songs are placed at random at the
     // radio's own mix (last_fm_radio_placement).
     let client_order = dotnet::eq_ignore_case(call.param_or("octoMix", ""), "client");
+    let asked_target = parse_discovery_target(&call);
+    let outside_only = asked_target == Some(100);
+    let shows_outside = settings.subsonic.outside_music.shows_outside();
+    let discovery_target = radio_discovery(shows_outside, asked_target);
     // Octo's apps may ask for up to 100 songs, whatever RadioTrackCount is: at Lots and Mostly
     // new they need more outside songs than a 50-song answer holds. Every other app gets the
     // dashboard's count at most, as before.
@@ -58,22 +75,39 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
         "similarSongs"
     };
 
+    let follow_up = call.param_or("octoFollowUp", "").trim().to_string();
+    if !follow_up.is_empty() {
+        return radio_follow_up(&state, &call, &follow_up, response_key).await;
+    }
+    let progressive = client_order && is_true(call.param_or("octoProgressive", ""));
+
     if dotnet::is_blank(&id) {
         return builder
             .create_error(format, 10, "Missing id parameter")
             .into_response();
     }
+    if !shows_outside && outside_only {
+        return builder
+            .create_empty_radio_response(format, response_key, Some(OUTSIDE_OFF))
+            .into_response();
+    }
 
     // Check if radio is configured and enabled
     if !state.song_radio.enabled() {
-        // Navidrome has never seen an outside id, so it would only answer "not found".
-        if state.local_library.parse_song_id(&id).0 {
-            return builder.create_response(format, response_key).into_response();
+        let notice = disabled_radio_notice(&state);
+        // Navidrome has never seen an outside id, and pure outside discovery must never leak
+        // library songs from upstream Navidrome.
+        if outside_only || state.local_library.parse_song_id(&id).0 {
+            return builder
+                .create_empty_radio_response(format, response_key, Some(notice))
+                .into_response();
         }
         debug!("Last.fm radio not configured, relaying to upstream server");
         return match call.proxy.relay(&endpoint, &call.parameters).await {
             Ok(result) => call.file(&result.body, result.content_type.as_deref()),
-            Err(_) => builder.create_response(format, response_key).into_response(),
+            Err(_) => builder
+                .create_empty_radio_response(format, response_key, Some(notice))
+                .into_response(),
         };
     }
 
@@ -172,41 +206,132 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
         library_song: library_seed,
         you_tube_id: seed_video,
     };
-    let mut resolved_songs = state
-        .song_radio
-        .build(
-            &seed,
-            count,
-            listener.as_deref(),
-            &call.parameters,
-            &bans,
-            &resolver,
-            client_order,
-        )
-        .await;
+    let ((mut resolved_songs, follow_up), trouble) = crate::services::last_fm::lookup_trouble::watch(async {
+        if progressive {
+            state
+                .song_radio
+                .start(SourceAsk {
+                    seed: seed.clone(),
+                    count,
+                    listener: listener.clone(),
+                    auth: call.parameters.clone(),
+                    bans: bans.clone(),
+                    resolver: resolver.clone(),
+                    client_order,
+                    discovery_target,
+                })
+                .await
+        } else {
+            let songs = state
+                .song_radio
+                .build(
+                    &seed,
+                    count,
+                    listener.as_deref(),
+                    &call.parameters,
+                    &bans,
+                    &resolver,
+                    client_order,
+                    discovery_target,
+                )
+                .await;
+            (songs, None)
+        }
+    })
+    .await;
     if resolved_songs.is_empty() {
         // Nothing from Octo's sources (no Last.fm key, say, and an artist none of the others
-        // knows): Navidrome's own agents may still answer, as they did before Octo's radio.
-        if !is_external
+        // knows): Navidrome's own agents may still answer, unless the caller requested outside-only.
+        if !outside_only
+            && !is_external
             && let Some(upstream) = call.proxy.relay_safe(&endpoint, &call.parameters).await
             && !upstream.body.is_empty()
             && is_successful_subsonic_response(&upstream.body, format)
         {
             return call.file(&upstream.body, upstream.content_type.as_deref());
         }
-        return builder.create_response(format, response_key).into_response();
+        let notice = trouble
+            .any()
+            .then_some("Radio sources are temporarily unavailable. Try again in a moment.");
+        return builder
+            .create_empty_radio_response(format, response_key, notice)
+            .into_response();
     }
-
-    // Outside picks take the lengths already known for them; the rest are looked up in the
-    // background for the next answer.
-    state.metadata_service.complete_song_lengths(&mut resolved_songs);
 
     let local_count = resolved_songs.iter().filter(|song| song.is_local).count();
     info!(
-        "Radio for '{artist_name} - {track_title}' -> {} songs ({local_count} local, {} external)",
+        "Radio for '{artist_name} - {track_title}' (discovery={discovery_target:?}) -> {} songs ({local_count} local, {} external)",
         resolved_songs.len(),
         resolved_songs.len() - local_count
     );
+    after_radio(&state, &call, listener.as_deref(), &mut resolved_songs);
+    build_similar_songs_response(
+        &state,
+        format,
+        &resolved_songs,
+        response_key,
+        follow_up.as_deref(),
+    )
+}
+
+/// The rest of a two-part radio (`octoFollowUp`, from an answer to `octoProgressive`), for the
+/// listener whose sign-in this server accepts now: error 40 for a sign-in it refuses, error 70
+/// for a token that is unknown, too old or another listener's, and error 0 when the rest is not
+/// ready in time.
+async fn radio_follow_up(state: &AppState, call: &SubsonicCall, token: &str, response_key: &str) -> Response {
+    let format = call.format.as_str();
+    let builder = &state.subsonic_response_builder;
+    let mut auth = call.parameters.clone();
+    auth.shift_remove("octoFollowUp");
+    let verified = call
+        .proxy
+        .relay_safe("rest/ping", &auth)
+        .await
+        .is_some_and(|check| is_successful_subsonic_response(&check.body, format));
+    if !verified {
+        return builder
+            .create_error(format, 40, "Wrong username or password")
+            .into_response();
+    }
+    let listener = state
+        .request_identity
+        .username(&call.parameters, &call.proxy)
+        .await
+        .ok()
+        .flatten();
+    let mut songs = match state.song_radio.follow_up(token, listener.as_deref()).await {
+        FollowUpAnswer::Rest(songs) => songs,
+        FollowUpAnswer::Gone => {
+            return builder
+                .create_error(format, 70, "This radio has ended: start it again")
+                .into_response();
+        }
+        FollowUpAnswer::Late => {
+            return builder
+                .create_error(format, 0, "The rest of this radio took too long: start it again")
+                .into_response();
+        }
+    };
+    info!("Radio follow-up -> {} songs", songs.len());
+    after_radio(state, call, listener.as_deref(), &mut songs);
+    build_similar_songs_response(state, format, &songs, response_key, None)
+}
+
+fn is_true(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.eq_ignore_ascii_case("true") || raw == "1"
+}
+
+/// What every radio answer sets going: the lengths known for its outside songs, its queue for
+/// the scrobble-driven warm-up, its songs as radio songs for the ones fetched ahead, the
+/// loudness of a signed-in listener's outside songs, and a warm-up of the first outside songs.
+fn after_radio(state: &AppState, call: &SubsonicCall, listener: Option<&str>, resolved_songs: &mut [Song]) {
+    if resolved_songs.is_empty() {
+        return;
+    }
+    // Outside picks take the lengths already known for them; the rest are looked up in the
+    // background for the next answer.
+    state.metadata_service.complete_song_lengths(resolved_songs);
 
     // Track this radio queue so scrobble events can drive the sliding-window
     // prewarm of upcoming externals.
@@ -222,10 +347,10 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
     );
     // A signed-in listener's song radio is one of their next-up lists, its first outside songs
     // measured ahead.
-    if let Some(listener) = listener.as_deref() {
+    if let Some(listener) = listener {
         super::playlists::ask_list_loudness(
-            &state,
-            &call,
+            state,
+            call,
             listener,
             resolved_songs
                 .iter()
@@ -234,14 +359,30 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
         );
     }
 
-    // Fire-and-forget prewarm for the top of the queue so the first few taps don't pay the
-    // full cold yt-dlp resolve. Local songs are skipped by the prewarmer (they have no
-    // registry entry).
-    let metadata = Arc::clone(&state.metadata_service);
-    let prewarm = resolved_songs.clone();
-    tokio::spawn(async move { metadata.prewarm_you_tube_ids(&prewarm, 8).await });
+    // Fire-and-forget prewarm for the top of the queue when outside songs are present so the first
+    // few taps do not pay the full cold yt-dlp resolve.
+    if resolved_songs.iter().any(|song| !song.is_local) {
+        let metadata = Arc::clone(&state.metadata_service);
+        let prewarm = resolved_songs.to_vec();
+        tokio::spawn(async move { metadata.prewarm_you_tube_ids(&prewarm, 8).await });
+    }
+}
 
-    build_similar_songs_response(&state, format, &resolved_songs, response_key)
+/// The discovery share a radio is built with: the one asked for, or none found online at all
+/// (library picks only) while Outside music is Off.
+pub(crate) fn radio_discovery(shows_outside: bool, asked: Option<i32>) -> Option<i32> {
+    if shows_outside { asked } else { Some(0) }
+}
+
+/// Plain-language reason why song radio is currently inactive on this server.
+fn disabled_radio_notice(state: &AppState) -> &'static str {
+    if !state.settings.current().last_fm.enable_radio {
+        "Radio is turned off on this server."
+    } else if state.song_radio.sources().has_resting() {
+        "Radio sources are temporarily unavailable. Try again in a moment."
+    } else {
+        "No radio sources are configured on this server."
+    }
 }
 
 /// The video song radio seeds from for the outside song under `id`: the song's video for new
@@ -257,6 +398,7 @@ fn build_similar_songs_response(
     format: &str,
     songs: &[Song],
     response_key: &str,
+    follow_up: Option<&str>,
 ) -> Response {
     let builder = &state.subsonic_response_builder;
     if format == "json" {
@@ -266,6 +408,9 @@ fn build_similar_songs_response(
             .collect();
         let mut similar = Map::new();
         similar.insert("song".into(), Value::Array(json_songs));
+        if let Some(token) = follow_up {
+            similar.insert("octoFollowUp".into(), token.into());
+        }
         let mut body = Map::new();
         body.insert("status".into(), "ok".into());
         body.insert("version".into(), SUBSONIC_VERSION.into());
@@ -273,6 +418,9 @@ fn build_similar_songs_response(
         return builder.create_json_response(Value::Object(body)).into_response();
     }
     let mut similar = XElement::ns(SUBSONIC_NAMESPACE, response_key);
+    if let Some(token) = follow_up {
+        similar = similar.attr("octoFollowUp", token);
+    }
     for song in songs {
         similar.push(builder.convert_song_to_xml(song, Some(SUBSONIC_NAMESPACE)));
     }

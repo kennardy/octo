@@ -32,6 +32,8 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
+use crate::services::gate::library_read::hold_paths;
+use crate::services::gate::{GatedFsError, PassSet, RootMatch, gated_fs};
 use crate::services::prefetch::heard_samples::{
     FpcalcClass, HeardFetch, HeardFile, HeardSamples, WHOLE_SONG_CAP_BYTES,
 };
@@ -140,13 +142,22 @@ impl Decode {
 
     /// Stops a decode whose rest is not needed, and waits for its end.
     fn abandon(mut self) {
-        (self.stop)();
-        drop(self.done.take());
-        if let Some(watchdog) = self.watchdog.take() {
-            let _ = watchdog.join();
-        }
+        self.stop_and_reap();
+    }
+
+    fn stop_and_reap(&mut self) {
         if let Some(wait) = self.wait.take() {
+            (self.stop)();
+            drop(self.done.take());
+            if let Some(watchdog) = self.watchdog.take() {
+                let _ = watchdog.join();
+            }
             wait();
+        } else {
+            drop(self.done.take());
+            if let Some(watchdog) = self.watchdog.take() {
+                let _ = watchdog.join();
+            }
         }
     }
 
@@ -175,6 +186,12 @@ impl Decode {
         }
         let ended_well = self.wait.take().is_some_and(|wait| wait());
         ended_well && !self.failed && !self.timed_out.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Decode {
+    fn drop(&mut self) {
+        self.stop_and_reap();
     }
 }
 
@@ -208,6 +225,9 @@ pub fn run_measured(
     file: &Path,
     timeout: Duration,
 ) -> Option<HeardMasterVerdict> {
+    // ffmpeg opens both files by their paths, up to two at once; both stay held until every decode
+    // has been finished or abandoned, which waits for its child.
+    let _held = hold_paths(&[heard, file]);
     let mut first_heard = FirstPass::new();
     if !decode_into(decoder, heard, timeout, |frames| {
         first_heard.push(frames);
@@ -361,6 +381,37 @@ impl HeardRound {
             Ok(copy) => copy,
             Err(answer) => return (answer, None),
         };
+        self.run_measured_with_copy(copy, file).await
+    }
+
+    /// Pass-gated [`Self::check_measured`]: checks rooted `HeardAudio::File` and rooted `file`
+    /// paths through `gated_fs::is_file` on a blocking thread before decoding so stale passes,
+    /// missing target passes, and lost-disk errors propagate instead of turning into `HeardGone`.
+    pub async fn check_measured_with_pass(
+        &self,
+        passes: &PassSet,
+        file: &Path,
+    ) -> Result<(HeardMaster, Option<HeardMasterVerdict>), GatedFsError> {
+        if matches!(passes.roots().match_path(file), RootMatch::Under { .. }) {
+            let child = passes.for_child();
+            let candidate = file.to_path_buf();
+            let exists = gated_fs::run_blocking(move || gated_fs::is_file(&child, &candidate)).await?;
+            if !exists {
+                return Ok((HeardMaster::Undecided, None));
+            }
+        }
+        let copy = match self.copy_with_pass(passes).await? {
+            Ok(copy) => copy,
+            Err(answer) => return Ok((answer, None)),
+        };
+        Ok(self.run_measured_with_copy(copy, file).await)
+    }
+
+    async fn run_measured_with_copy(
+        &self,
+        copy: Arc<RoundCopy>,
+        file: &Path,
+    ) -> (HeardMaster, Option<HeardMasterVerdict>) {
         let parts = &self.0.parts;
         let _slot = parts.samples.slot(FpcalcClass::Heart).await;
         let decoder = parts.decoder.lock().clone();
@@ -389,8 +440,17 @@ impl HeardRound {
             .await
             .map_err(|_| HeardMaster::Undecided)?;
         let file = match &self.0.heard {
-            HeardAudio::File(path) if path.is_file() => HeardFile::Held(path.clone()),
-            HeardAudio::File(_) => return Err(HeardMaster::HeardGone),
+            HeardAudio::File(path) => {
+                let probe = path.clone();
+                let present = tokio::task::spawn_blocking(move || probe.is_file())
+                    .await
+                    .unwrap_or(false);
+                if present {
+                    HeardFile::Held(path.clone())
+                } else {
+                    return Err(HeardMaster::HeardGone);
+                }
+            }
             HeardAudio::Heard(record) => match self
                 .0
                 .parts
@@ -409,6 +469,57 @@ impl HeardRound {
         });
         *self.0.copy.lock() = Some(Arc::clone(&copy));
         Ok(copy)
+    }
+
+    async fn copy_with_pass(
+        &self,
+        passes: &PassSet,
+    ) -> Result<Result<Arc<RoundCopy>, HeardMaster>, GatedFsError> {
+        let _one = self.0.making.lock().await;
+        if let Some(copy) = self.0.copy.lock().clone() {
+            return Ok(Ok(copy));
+        }
+        self.pause_siblings();
+        let permit = match Arc::clone(&self.0.parts.permits).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return Ok(Err(HeardMaster::Undecided)),
+        };
+        let file = match &self.0.heard {
+            HeardAudio::File(path) => {
+                let present = if matches!(passes.roots().match_path(path), RootMatch::Under { .. }) {
+                    let child = passes.for_child();
+                    let probe = path.clone();
+                    gated_fs::run_blocking(move || gated_fs::is_file(&child, &probe)).await?
+                } else {
+                    let probe = path.clone();
+                    tokio::task::spawn_blocking(move || probe.is_file())
+                        .await
+                        .unwrap_or(false)
+                };
+                if present {
+                    HeardFile::Held(path.clone())
+                } else {
+                    return Ok(Err(HeardMaster::HeardGone));
+                }
+            }
+            HeardAudio::Heard(record) => match self
+                .0
+                .parts
+                .samples
+                .heard_file(record, WHOLE_SONG_CAP_BYTES)
+                .await
+            {
+                HeardFetch::Ready(file) => file,
+                HeardFetch::Busy => return Ok(Err(HeardMaster::Busy)),
+                HeardFetch::Gone => return Ok(Err(HeardMaster::HeardGone)),
+            },
+        };
+        let copy = Arc::new(RoundCopy {
+            file,
+            _permit: permit,
+        });
+        *self.0.copy.lock() = Some(Arc::clone(&copy));
+        Ok(Ok(copy))
     }
 
     /// The round waits on something outside it: its copy goes and its place is freed. The next
@@ -547,6 +658,48 @@ impl HeardMasterCheck {
             acquisition_key.map(str::to_string),
         );
         let answer = round.check_measured(file).await;
+        round.pause();
+        answer
+    }
+
+    /// Pass-gated [`Self::check_once`].
+    pub async fn check_once_with_pass(
+        &self,
+        passes: &PassSet,
+        heard: HeardAudio,
+        file: &Path,
+    ) -> Result<HeardMaster, GatedFsError> {
+        self.check_once_in_with_pass(passes, None, heard, file).await
+    }
+
+    /// Pass-gated [`Self::check_once_in`].
+    pub async fn check_once_in_with_pass(
+        &self,
+        passes: &PassSet,
+        acquisition_key: Option<&str>,
+        heard: HeardAudio,
+        file: &Path,
+    ) -> Result<HeardMaster, GatedFsError> {
+        Ok(self
+            .check_once_measured_with_pass(passes, acquisition_key, heard, file)
+            .await?
+            .0)
+    }
+
+    /// Pass-gated [`Self::check_once_measured`].
+    pub async fn check_once_measured_with_pass(
+        &self,
+        passes: &PassSet,
+        acquisition_key: Option<&str>,
+        heard: HeardAudio,
+        file: &Path,
+    ) -> Result<(HeardMaster, Option<HeardMasterVerdict>), GatedFsError> {
+        let round = HeardRound::new(
+            Arc::clone(&self.parts),
+            heard,
+            acquisition_key.map(str::to_string),
+        );
+        let answer = round.check_measured_with_pass(passes, file).await;
         round.pause();
         answer
     }

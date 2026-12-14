@@ -51,11 +51,13 @@ fn over(path: &Path, env: &[(&str, &str)]) -> (Arc<SettingsStore>, App) {
     let store = Arc::new(SettingsStore::from_env(env, Some(path.to_path_buf())));
     let mut state = AppState::for_tests(AppSettings::default());
     {
-        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds the test state yet");
+        let inner = state
+            .services_mut()
+            .expect("nothing else holds the test state yet");
         inner.settings = Arc::clone(&store);
         inner.settings_writer = Arc::new(SettingsFileWriter::new(path));
     }
-    (store, app(state))
+    (store, app((*state).clone()))
 }
 
 async fn save(app: &App, body: Value) {

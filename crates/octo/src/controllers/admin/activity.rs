@@ -17,6 +17,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::json::datetime;
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::lyrics::{LyricsLibraryMode, LyricsLibraryRun, LyricsLibraryStatus};
+use octo_core::models::subsonic::ScanStatus;
 use octo_core::soulseek::soulseek_sharing::SharingReport;
 use serde::Serialize;
 
@@ -27,12 +28,17 @@ use crate::http::routes::RouteSet;
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, AcquisitionState};
 use crate::services::common::song_finder::FindSnapshot;
 use crate::services::cover_art::{CoverUpgradeMode, CoverUpgradeRun, CoverUpgradeStatus};
+use crate::services::gate::{LastAnswer, Target};
 use crate::services::health::HealthRun;
 use crate::services::imports::import_views::ImportOverview;
+use crate::services::imports::trickle_worker::trickle_states;
 use crate::services::library::duplicate_scan_worker::DuplicateScanResult;
 use crate::services::library::tidy::{TidyMode, TidyRun, TidyStatus, TidyTask};
 use crate::services::library::upgrade_queue::{UpgradeJob, UpgradeStates};
 use crate::services::metadata::genre_backfill_state::{GenreBackfillRun, GenreBackfillStatus};
+use crate::services::own_library::card::held_for;
+use crate::services::own_library::kinds::PassPhase;
+use crate::services::own_library::state::LibraryState;
 
 pub fn routes() -> RouteSet {
     RouteSet::new().route("/api/admin/activity", get(get_activity))
@@ -165,8 +171,14 @@ async fn get_activity(State(state): State<AppState>, request: Request) -> Respon
         }
         let library_health = &state.library_health;
         let run = library_health.run().as_deref().map(HealthActivity::from);
-        items.extend(health(run.as_ref(), library_health.checking_since(), now));
+        items.extend(health(
+            run.as_ref(),
+            library_health.checking_since(),
+            now,
+            state.settings.startup_mode().is_octo(),
+        ));
     }
+    items.extend(parked(&parked_snapshot(&state)));
     items.extend(downloads(&state.acquisition_tracker.all(), now));
     let worker = &state.duplicate_scan_worker;
     items.extend(duplicates(
@@ -186,18 +198,14 @@ async fn get_activity(State(state): State<AppState>, request: Request) -> Respon
         let report = state.soulseek_sharing.report(false, None).await;
         items.push(rescan(&RescanReport::from(&report), requested, now));
     }
-    if let Some(scan) = state.local_library.get_scan_status().await
-        && scan.scanning
-    {
-        let mut item = ActivityItem::new(
-            "navidrome-scan",
-            "scan",
-            "library",
-            "Navidrome is scanning your library",
-            "running",
-        );
-        item.done = scan.count;
-        item.unit = Some("songs");
+    let scan_item = if state.settings.startup_mode().is_octo() {
+        let own_state = state.own_library.state().get();
+        library_scan_activity(true, Some(&own_state), None)
+    } else {
+        let scan = state.local_library.get_scan_status().await;
+        library_scan_activity(false, None, scan.as_ref())
+    };
+    if let Some(item) = scan_item {
         items.push(item);
     }
 
@@ -593,11 +601,36 @@ pub fn downloads(all: &[AcquisitionSnapshot], now: DateTime<Utc>) -> Option<Acti
             }),
         );
     }
+    let all_parked = moving.iter().all(|a| a.parked);
     let front = moving
         .iter()
-        .find(|a| a.state == AcquisitionState::Downloading)
+        .find(|a| a.state == AcquisitionState::Downloading && !a.parked)
+        .or_else(|| moving.iter().find(|a| !a.parked))
         .unwrap_or(&moving[0]);
     let name = format!("{} · {}", text(&front.artist), text(&front.title));
+    if all_parked {
+        let waiting_line = front
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .unwrap_or("waiting for the folder");
+        let title = if moving.len() == 1 {
+            format!("Waiting to fetch {}", text(&front.title))
+        } else {
+            format!("Waiting to fetch {} songs", n0(moving.len() as i64))
+        };
+        let detail = if moving.len() == 1 {
+            format!("{} · {waiting_line}", text(&front.artist))
+        } else {
+            format!("{name} · {waiting_line}")
+        };
+        return Some(
+            ActivityItem::new("downloads", "downloads", "fetched", title, "waiting")
+                .detail(Some(detail))
+                .started(moving.iter().map(|a| a.started_at).min()),
+        );
+    }
     let title = if moving.len() == 1 {
         format!("Fetching {}", text(&front.title))
     } else {
@@ -735,6 +768,7 @@ pub fn find(looks: &[FindLook], now: DateTime<Utc>) -> Option<ActivityItem> {
 /// What the activity view reads of a person's imports (`ImportOverview`): the trickle.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImportsActivity {
+    pub trickle_state: String,
     pub trickle_downloading: i32,
     pub trickle_done: i32,
     pub trickle_queued: i32,
@@ -743,6 +777,7 @@ pub struct ImportsActivity {
 impl From<&ImportOverview> for ImportsActivity {
     fn from(overview: &ImportOverview) -> Self {
         ImportsActivity {
+            trickle_state: overview.trickle.state.clone(),
             trickle_downloading: overview.trickle.downloading,
             trickle_done: overview.trickle.done,
             trickle_queued: overview.trickle.queued,
@@ -750,10 +785,31 @@ impl From<&ImportOverview> for ImportsActivity {
     }
 }
 
-/// The trickle while it fetches.
+/// The trickle while it fetches, or while it holds for the music folder.
 pub fn imports(overview: &ImportsActivity) -> Vec<ActivityItem> {
     let mut items = Vec::new();
-    if overview.trickle_downloading > 0 {
+    let remaining = overview.trickle_queued + overview.trickle_downloading;
+    if overview.trickle_state == trickle_states::WAITING_FOR_MUSIC_FOLDER && remaining > 0 {
+        let detail = if overview.trickle_done > 0 {
+            format!(
+                "{} done, {} waiting",
+                n0(overview.trickle_done.into()),
+                n0(remaining.into())
+            )
+        } else {
+            format!("{} waiting", n0(remaining.into()))
+        };
+        items.push(
+            ActivityItem::new(
+                "imports:trickle",
+                "imports",
+                "imports",
+                "Imports waiting for the music folder",
+                "waiting",
+            )
+            .detail(Some(detail)),
+        );
+    } else if overview.trickle_downloading > 0 {
         items.push(
             ActivityItem::new(
                 "imports:trickle",
@@ -770,6 +826,75 @@ pub fn imports(overview: &ImportsActivity) -> Vec<ActivityItem> {
         );
     }
     items
+}
+
+/// Snapshot of work waiting on the music folder or the members folder, for the activity toast.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParkedActivity {
+    pub music_waiting: usize,
+    pub pool_waiting: usize,
+    pub music_closed_ms: u64,
+    pub pool_closed_ms: u64,
+    pub music_closed: bool,
+    pub pool_closed: bool,
+}
+
+fn parked_snapshot(state: &AppState) -> ParkedActivity {
+    let summary = state.track_acquisition_queue.parked_summary();
+    let gate = &state.placement_gate;
+    let music_waiting = summary.by_target[0].max(gate.parked(Target::MusicRoot));
+    let pool_waiting = summary.by_target[1].max(gate.parked(Target::Pool));
+    let music_closed = matches!(gate.last_answer(Target::MusicRoot), LastAnswer::Wait { .. });
+    let pool_closed = matches!(gate.last_answer(Target::Pool), LastAnswer::Wait { .. });
+    ParkedActivity {
+        music_waiting,
+        pool_waiting,
+        music_closed_ms: gate
+            .current_outage(Target::MusicRoot)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        pool_closed_ms: gate
+            .current_outage(Target::Pool)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        music_closed,
+        pool_closed,
+    }
+}
+
+/// Waiting work across the music folder and the members folder: one calm waiting toast while
+/// anything is parked on either target.
+pub fn parked(input: &ParkedActivity) -> Option<ActivityItem> {
+    let total = input.music_waiting + input.pool_waiting;
+    if total == 0 {
+        return None;
+    }
+    let title = match (input.music_waiting > 0, input.pool_waiting > 0) {
+        (true, true) => "Waiting for music and members folders",
+        (true, false) => "Waiting for the music folder",
+        (false, true) => "Waiting for the members folder",
+        (false, false) => return None,
+    };
+    let count_part = match (input.music_waiting, input.pool_waiting) {
+        (music, pool) if music > 0 && pool > 0 => format!(
+            "{} on music folder, {} on members folder",
+            n0(music as i64),
+            n0(pool as i64)
+        ),
+        _ => format!("{} waiting", n0(total as i64)),
+    };
+    let closed_ms = match (input.music_closed, input.pool_closed) {
+        (true, true) => input.music_closed_ms.max(input.pool_closed_ms),
+        (true, false) => input.music_closed_ms,
+        (false, true) => input.pool_closed_ms,
+        (false, false) => 0,
+    };
+    let detail = if closed_ms >= 1_000 {
+        format!("{count_part} · unavailable for {}", held_for(closed_ms))
+    } else {
+        count_part
+    };
+    Some(ActivityItem::new("gate:parked", "gate", "status", title, "waiting").detail(Some(detail)))
 }
 
 /// What the activity view reads of a Library health run (`HealthRun`).
@@ -817,14 +942,21 @@ impl From<&HealthRun> for HealthActivity {
     }
 }
 
-/// Library health: a check of the library while one runs, and a run of fixes or lookups.
+/// Library health: a check of the library while one runs, and a run of fixes or lookups. `octo`:
+/// Octo runs its own library, so the check reads Octo's library rather than Navidrome's.
 pub fn health(
     run: Option<&HealthActivity>,
     checking: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    octo: bool,
 ) -> Vec<ActivityItem> {
     let mut items = Vec::new();
     if let Some(since) = checking {
+        let reading = if octo {
+            "Reading every song in the library"
+        } else {
+            "Reading every song from Navidrome"
+        };
         items.push(
             ActivityItem::new(
                 "health:check",
@@ -833,7 +965,7 @@ pub fn health(
                 "Checking your library",
                 "running",
             )
-            .detail(Some("Reading every song from Navidrome".to_string()))
+            .detail(Some(reading.to_string()))
             .started(Some(since)),
         );
     }
@@ -1003,6 +1135,54 @@ pub fn rescan(report: &RescanReport, requested: DateTime<Utc>, now: DateTime<Utc
     // says done.
     ActivityItem::new(id, "share", "soulseek", "slskd rescanned your share", "done")
         .detail(report.files.map(|files| format!("{} files shared", n0(files))))
+}
+
+pub fn library_scan_activity(
+    is_octo: bool,
+    own_state: Option<&LibraryState>,
+    external_scan: Option<&ScanStatus>,
+) -> Option<ActivityItem> {
+    if is_octo {
+        let state = own_state?;
+        let pass = state.pass.as_ref()?;
+        let mut item = ActivityItem::new(
+            "octo-scan",
+            "scan",
+            "libscan",
+            "Octo is scanning your library",
+            "running",
+        );
+        match pass.phase {
+            PassPhase::Listing => {
+                item.detail = Some("Finding music files in your library folder".to_owned());
+                item.done = i32::try_from(pass.listed).ok();
+                item.unit = Some("files");
+            }
+            PassPhase::Reading => {
+                item.detail = Some("Indexing songs into Octo's library".to_owned());
+                item.done = i32::try_from(pass.read).ok();
+                item.total = i32::try_from(pass.to_read).ok().filter(|&n| n > 0);
+                item.unit = Some("songs");
+            }
+            PassPhase::Reconciling => {
+                item.detail = Some("Finishing library scan".to_owned());
+                item.done = i32::try_from(state.live_present_count()).ok();
+                item.unit = Some("songs");
+            }
+        }
+        return Some(item);
+    }
+    let scan = external_scan.filter(|scan| scan.scanning)?;
+    let mut item = ActivityItem::new(
+        "navidrome-scan",
+        "scan",
+        "library",
+        "Navidrome is scanning your library",
+        "running",
+    );
+    item.done = scan.count;
+    item.unit = Some("songs");
+    Some(item)
 }
 
 #[cfg(test)]

@@ -8,7 +8,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use parking_lot::Mutex;
 
-use super::directory_browser::is_writable;
+use super::directory_browser::{is_writable, is_writable_gated};
+use crate::services::gate::{PlacementGate, Unlocked};
 
 /// How a folder is asked whether Octo can write to it.
 pub type FolderProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -29,7 +30,7 @@ struct FolderFacts {
 pub struct LibraryFolderCheck {
     facts: Mutex<Option<FolderFacts>>,
     clock: Clock,
-    probe: FolderProbe,
+    probe: Option<FolderProbe>,
 }
 
 impl Default for LibraryFolderCheck {
@@ -40,12 +41,15 @@ impl Default for LibraryFolderCheck {
 
 impl LibraryFolderCheck {
     /// The check over the system clock. Its probe says no for an empty path or no folder, and
-    /// otherwise writes and deletes a probe file in the folder.
+    /// otherwise writes and deletes a probe file in the folder: through the placement gate in
+    /// [`check_gated`](Self::check_gated), which is the only way to write inside a gated root such
+    /// as the music folder, and directly in [`check`](Self::check), which only folders outside
+    /// every gated root can pass.
     pub fn new() -> Self {
         LibraryFolderCheck {
             facts: Mutex::new(None),
             clock: Clock::system(),
-            probe: Arc::new(|path: &str| !path.is_empty() && Path::new(path).is_dir() && is_writable(path)),
+            probe: None,
         }
     }
 
@@ -57,30 +61,70 @@ impl LibraryFolderCheck {
 
     /// The same check asking folders through `probe`.
     pub fn with_probe(mut self, probe: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
-        self.probe = Arc::new(probe);
+        self.probe = Some(Arc::new(probe));
         self
     }
 
     /// Whether Octo can write to the folder at `path`: the kept answer while it is for this folder
     /// and younger than [`RECHECK_EVERY_MINUTES`], else (or when `force`) a fresh one, which is
-    /// kept. One caller asks at a time.
+    /// kept. One caller asks at a time. The fresh answer writes directly, so a folder inside a
+    /// gated root reads as not writable here; callers that hold an [`Unlocked`] ask
+    /// [`check_gated`](Self::check_gated).
     pub fn check(&self, path: &str, force: bool) -> bool {
         let now = self.clock.now();
         let mut facts = self.facts.lock();
-        if !force
-            && let Some(kept) = facts.as_ref()
-            && kept.path == path
-            && now - kept.probed_at < TimeDelta::minutes(RECHECK_EVERY_MINUTES)
-        {
-            return kept.writable;
+        if let Some(kept) = Self::kept_answer(facts.as_ref(), path, force, now) {
+            return kept;
         }
-        let writable = (self.probe)(path);
+        let writable = match &self.probe {
+            Some(probe) => probe(path),
+            None => Self::is_folder(path) && is_writable(path),
+        };
         *facts = Some(FolderFacts {
             path: path.to_string(),
             writable,
             probed_at: now,
         });
         writable
+    }
+
+    /// [`check`](Self::check) for the music folder: a fresh answer writes its probe file through
+    /// the placement gate, so a healthy library folder reads as writable. Two callers may ask at
+    /// once; the gate keeps their probes apart.
+    pub async fn check_gated(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        path: &str,
+        force: bool,
+    ) -> bool {
+        if let Some(kept) = Self::kept_answer(self.facts.lock().as_ref(), path, force, self.clock.now()) {
+            return kept;
+        }
+        let writable = match &self.probe {
+            Some(probe) => probe(path),
+            None => Self::is_folder(path) && is_writable_gated(unlocked, gate, path).await,
+        };
+        *self.facts.lock() = Some(FolderFacts {
+            path: path.to_string(),
+            writable,
+            probed_at: self.clock.now(),
+        });
+        writable
+    }
+
+    fn kept_answer(facts: Option<&FolderFacts>, path: &str, force: bool, now: DateTime<Utc>) -> Option<bool> {
+        facts
+            .filter(|kept| {
+                !force
+                    && kept.path == path
+                    && now - kept.probed_at < TimeDelta::minutes(RECHECK_EVERY_MINUTES)
+            })
+            .map(|kept| kept.writable)
+    }
+
+    fn is_folder(path: &str) -> bool {
+        !path.is_empty() && Path::new(path).is_dir()
     }
 
     /// Drops the kept answer, so the next check asks the folder again.

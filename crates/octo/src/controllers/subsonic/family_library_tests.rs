@@ -23,7 +23,7 @@ use crate::services::family::FamilyCaller;
 use crate::services::family::test_support::member;
 
 struct Fixture {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     navidrome: MockServer,
     _members: tempfile::TempDir,
     songs: Vec<String>,
@@ -121,7 +121,7 @@ impl Fixture {
 
     async fn update(&self, query: &str) -> serde_json::Value {
         let response = mutate_playlist(
-            State(self.state.clone()),
+            State((*self.state).clone()),
             self.request("updatePlaylist", query, Some(Self::sam())),
         )
         .await;
@@ -226,12 +226,18 @@ async fn the_remove_playlist_never_takes_shared_songs() {
 #[tokio::test]
 async fn a_member_removes_only_their_own_songs_with_library_actions() {
     let fixture = Fixture::new().await;
-    let response = apply_library_action(
-        State(fixture.state.clone()),
-        fixture.request("libraryAction", "id=shared-1&action=remove", Some(Fixture::sam())),
-    )
-    .await
-    .expect("answered");
+    let response = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            apply_library_action(
+                State((*fixture.state).clone()),
+                unlocked,
+                fixture.request("libraryAction", "id=shared-1&action=remove", Some(Fixture::sam())),
+            )
+        })
+        .await
+        .expect("answered");
     let body = response.into_body().collect().await.expect("read").to_bytes();
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     let envelope = &answer["subsonic-response"];
@@ -240,15 +246,86 @@ async fn a_member_removes_only_their_own_songs_with_library_actions() {
     let code = envelope["error"]["code"].as_i64();
     assert!(matches!(code, Some(50) | Some(70)), "{answer}");
 
-    let edit = apply_library_action(
-        State(fixture.state.clone()),
-        fixture.request("libraryAction", "id=shared-1&action=retag", Some(Fixture::sam())),
-    )
-    .await
-    .expect("answered");
+    // A managed member with a personal library routes edit actions through the scoped
+    // personal-edit path; a shared song is skipped (never modified), never applied.
+    let edit = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            apply_library_action(
+                State((*fixture.state).clone()),
+                unlocked,
+                fixture.request("libraryAction", "id=shared-1&action=retag", Some(Fixture::sam())),
+            )
+        })
+        .await
+        .expect("answered");
     let body = edit.into_body().collect().await.expect("read").to_bytes();
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
-    assert_eq!(answer["subsonic-response"]["error"]["code"], 50);
+    assert_eq!(answer["subsonic-response"]["status"], "ok", "{answer}");
+    assert_eq!(
+        answer["subsonic-response"]["libraryAction"]["state"], "skipped",
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn member_retag_boundaries_for_personal_and_non_personal_members() {
+    let fixture = Fixture::new().await;
+
+    // Even when library actions are enabled and Sam is listed, retagging a shared song
+    // through Sam's personal-edit scope never applies.
+    let mut updated = (*fixture.state.settings.current()).clone();
+    updated.library_actions.enabled = true;
+    updated.library_actions.allowed_users = vec!["sam".into()];
+    fixture.state.settings.set(updated);
+    let edit = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            apply_library_action(
+                State((*fixture.state).clone()),
+                unlocked,
+                fixture.request(
+                    "libraryAction",
+                    "id=shared-1&action=retag&title=Hijacked",
+                    Some(Fixture::sam()),
+                ),
+            )
+        })
+        .await
+        .expect("answered");
+    let body = edit.into_body().collect().await.expect("read").to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answer["subsonic-response"]["status"], "ok", "{answer}");
+    assert!(
+        matches!(
+            answer["subsonic-response"]["libraryAction"]["state"].as_str(),
+            Some("skipped" | "unresolved")
+        ),
+        "{answer}"
+    );
+
+    // A managed member with no personal library still gets Subsonic error 50.
+    let mut guest = member("guest", Preset::Listener, 99);
+    guest.personal_library_id = None;
+    fixture.state.family_store.upsert_member(guest);
+    let guest_caller = FamilyCaller::member("guest", Preset::Listener, Abilities::preset(Preset::Listener));
+    let mut request = Request::builder()
+        .uri("/rest/libraryAction.view?id=shared-1&action=retag&u=guest&t=tok&s=salt&v=1.16.1&c=test&f=json")
+        .body(Body::empty())
+        .expect("a request");
+    request.extensions_mut().insert(guest_caller);
+    let refused = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| apply_library_action(State((*fixture.state).clone()), unlocked, request))
+        .await
+        .expect("answered");
+    let body = refused.into_body().collect().await.expect("read").to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answer["subsonic-response"]["status"], "failed", "{answer}");
+    assert_eq!(answer["subsonic-response"]["error"]["code"], 50, "{answer}");
 }
 
 /// A look by `user` at a library song held as FLAC, whose one copy is FLAC too.
@@ -334,7 +411,7 @@ async fn a_look_at(state: &AppState, user: &str, outside: bool) -> (String, Stri
 
 async fn pick_anyway(fixture: &Fixture, caller: FamilyCaller, search: &str, copy: &str) -> serde_json::Value {
     let response = pick_found_song(
-        State(fixture.state.clone()),
+        State((*fixture.state).clone()),
         fixture.request(
             "pickFoundSong",
             &format!("search={search}&copy={copy}&anyway=true"),
@@ -436,7 +513,7 @@ async fn a_dashboard_pick_by_a_member_who_asks_first_asks_instead() {
         .expect("a request");
 
     let response = pick_found(
-        State(fixture.state.clone()),
+        State((*fixture.state).clone()),
         AdminRun(RunCaller::App {
             user: Some("sam".to_string()),
         }),

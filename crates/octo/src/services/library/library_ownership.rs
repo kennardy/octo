@@ -13,9 +13,12 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tracing::debug;
 
-use super::NavidromeSongPathResolver;
 use super::duplicate_scan_worker::is_lossless_file;
+use super::library_api::LibraryApi;
+use super::navidrome_song_path_resolver::get_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
+use crate::services::library_server::in_process::InProcessLibrary;
+use crate::services::library_server::query::SongItem;
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -75,7 +78,7 @@ pub type ResolveFn = Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Opt
 pub struct OwnershipNavidrome {
     pub identity: NavidromeIdentityService,
     pub http: reqwest::Client,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
 }
 
 /// Whether a song is already in the library, so a heart, an album walk or a play never adds a
@@ -172,6 +175,28 @@ impl LibraryOwnership {
             .await
     }
 
+    /// [`Self::find`], ignoring any copy at `exclude` (such as a Lidarr import offered for
+    /// this download that Navidrome has already scanned). A genuine copy elsewhere is still found.
+    pub async fn find_excluding(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        duration_seconds: Option<i32>,
+        album: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Option<OwnedCopy> {
+        self.find_coded_in(
+            &LibraryScope::Shared,
+            artist,
+            title,
+            duration_seconds,
+            album,
+            &[],
+            exclude,
+        )
+        .await
+    }
+
     /// [`Self::find`] in one scope: the shared library, or the shared library and one member's
     /// own (never another member's). The shared library leaves members' own songs out for as
     /// long as members have libraries of their own; a member's view only while Family is on.
@@ -184,7 +209,7 @@ impl LibraryOwnership {
         duration_seconds: Option<i32>,
         album: Option<&str>,
     ) -> Option<OwnedCopy> {
-        self.find_coded_in(scope, artist, title, duration_seconds, album, &[])
+        self.find_coded_in(scope, artist, title, duration_seconds, album, &[], None)
             .await
     }
 
@@ -200,6 +225,7 @@ impl LibraryOwnership {
             song.duration,
             Some(&song.album),
             &isrcs,
+            None,
         )
         .await
     }
@@ -212,6 +238,7 @@ impl LibraryOwnership {
         duration_seconds: Option<i32>,
         album: Option<&str>,
         isrcs: &[String],
+        exclude: Option<&str>,
     ) -> Option<OwnedCopy> {
         let artist = artist.filter(|a| !dotnet::is_blank(a))?;
         let title = title.filter(|t| !dotnet::is_blank(t))?;
@@ -227,9 +254,17 @@ impl LibraryOwnership {
             (Some(_), LibraryScope::Shared) => "|shared".to_string(),
             (Some(_), LibraryScope::Viewer(user)) => format!("|viewer:{}", to_lower_invariant(user)),
         };
+        let exclude = exclude
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(get_full_path);
+        let exclude_key = exclude
+            .as_deref()
+            .map(|path| format!("|ex:{path}"))
+            .unwrap_or_default();
         let isrcs: Vec<String> = SongIdentity::isrcs(isrcs).into_iter().collect();
         let key = format!(
-            "{}|{}|{}{scope_key}|{}",
+            "{}|{}|{}{scope_key}|{}{exclude_key}",
             SongIdentity::match_key(artist, title),
             duration_seconds.map(|d| d.to_string()).unwrap_or_default(),
             SongIdentity::key(album.unwrap_or_default()),
@@ -239,6 +274,7 @@ impl LibraryOwnership {
             resolver
                 .as_ref()
                 .is_none_or(|resolver| resolver.allows(scope, id, Some(path)))
+                && exclude.as_deref().is_none_or(|ex| get_full_path(path) != ex)
         };
         if let Some((at, copy)) = self.cache.lock().get(&key).cloned()
             && self.now() - at < Self::CACHE_FOR
@@ -272,9 +308,8 @@ impl LibraryOwnership {
                 }
             }
             Ok(self
-                .in_own_downloads(artist, title, album)
-                .await
-                .filter(|copy| in_scope(None, &copy.absolute_path)))
+                .in_own_downloads(artist, title, album, &in_scope, exclude.as_deref())
+                .await)
         }
         .await;
         let copy = found.unwrap_or_else(|e| {
@@ -527,9 +562,17 @@ impl LibraryOwnership {
                 Some(resolve) => resolve(candidate.id.clone()).await?,
                 None => self.resolve_navidrome(&candidate.id).await,
             };
-            let Some(path) = path.filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file())) else {
+            let Some(path) = path else {
                 continue;
             };
+            let stat_path = path.clone();
+            let exists =
+                tokio::task::spawn_blocking(move || std::fs::metadata(&stat_path).is_ok_and(|m| m.is_file()))
+                    .await
+                    .unwrap_or(false);
+            if !exists {
+                continue;
+            }
             if !in_scope(Some(&candidate.id), &path) {
                 continue;
             }
@@ -549,11 +592,23 @@ impl LibraryOwnership {
         navidrome.resolver.resolve(id).await.map(|f| f.absolute_path)
     }
 
-    async fn in_own_downloads(&self, artist: &str, title: &str, album: Option<&str>) -> Option<OwnedCopy> {
+    /// Non-waiting lookup: returns `None` while mappings are still loading or failed, letting a
+    /// subsequent download await the load at point 1 and find any existing file there.
+    async fn in_own_downloads(
+        &self,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        in_scope: &(dyn Fn(Option<&str>, &str) -> bool + Send + Sync),
+        exclude: Option<&str>,
+    ) -> Option<OwnedCopy> {
         let mapping = self
             .library
-            .find_mapping_by_tags(Some(artist), Some(title), album)
+            .find_mapping_by_tags_excluding(Some(artist), Some(title), album, exclude)
             .await?;
+        if !in_scope(None, &mapping.local_path) {
+            return None;
+        }
         let suffix = to_lower_invariant(get_extension(&mapping.local_path).trim_start_matches('.'));
         Some(OwnedCopy {
             navidrome_id: None,
@@ -564,7 +619,23 @@ impl LibraryOwnership {
         })
     }
 
+    /// Octo mode: the library server's search run in this process, over every library, present songs
+    /// only. `None` while `library.db` is not open. Never asks the old Navidrome address.
+    async fn search_own(&self, query: &str, count: u32) -> anyhow::Result<Option<Vec<Candidate>>> {
+        let Some(store) = self.library.own_store() else {
+            return Ok(None);
+        };
+        let songs = InProcessLibrary::new(store)
+            .search_songs(query, usize::try_from(count).unwrap_or(usize::MAX))
+            .await
+            .map_err(|failure| anyhow::anyhow!("{failure}"))?;
+        Ok(Some(songs.into_iter().map(candidate_of).collect()))
+    }
+
     async fn search_navidrome(&self, query: &str, count: u32) -> anyhow::Result<Option<Vec<Candidate>>> {
+        if self.settings.startup_mode().is_octo() {
+            return self.search_own(query, count).await;
+        }
         let Some(navidrome) = &self.navidrome else {
             return Ok(None);
         };
@@ -588,6 +659,21 @@ impl LibraryOwnership {
         let body = response.bytes().await?;
         let doc: Value = serde_json::from_slice(&body)?;
         Ok(Some(read_search(&doc)?))
+    }
+}
+
+/// A song of the in-process search as the ownership check reads a candidate.
+fn candidate_of(song: SongItem) -> Candidate {
+    Candidate {
+        id: song.id,
+        artist: song.artist,
+        title: song.title,
+        album: Some(song.album).filter(|album| !album.is_empty()),
+        duration: i32::try_from(song.duration).ok(),
+        suffix: song.suffix,
+        bit_rate: i32::try_from(song.bit_rate).unwrap_or(0),
+        isrcs: Vec::new(),
+        musicbrainz_id: Some(song.mbz_recording_id).filter(|id| !id.trim().is_empty()),
     }
 }
 
@@ -673,3 +759,7 @@ pub(crate) fn search_from(library: Option<Vec<Candidate>>) -> SearchFn {
 #[cfg(test)]
 #[path = "library_ownership_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "library_ownership_octo_tests.rs"]
+mod octo_tests;

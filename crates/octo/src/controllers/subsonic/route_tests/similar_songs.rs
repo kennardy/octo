@@ -20,6 +20,7 @@ use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
 use super::{TestMetadata, get, get_string, send};
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::{App, build_with};
+use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::sonic::SonicSong;
 
 /// Navidrome, Last.fm and the shim's YouTube Music, on one fake host.
@@ -116,7 +117,12 @@ fn ok(fields: Value) -> String {
 }
 
 fn ytm(id: &str, title: &str, artist: &str, seconds: i32, kind: &str) -> Value {
-    json!({"videoId": id, "title": title, "artists": [artist], "durationSeconds": seconds, "videoType": kind})
+    ytm_credited(id, title, &[artist], seconds, kind)
+}
+
+/// A YouTube Music row whose artists are listed apart, as a duet's are.
+fn ytm_credited(id: &str, title: &str, artists: &[&str], seconds: i32, kind: &str) -> Value {
+    json!({"videoId": id, "title": title, "artists": artists, "durationSeconds": seconds, "videoType": kind})
 }
 
 const ATV: &str = "MUSIC_VIDEO_TYPE_ATV";
@@ -139,6 +145,7 @@ fn you_tube_music(path: &str, query: &HashMap<String, String>) -> Value {
                 ytm("spooky-v", "SPOOKY", "Missigno", 180, UGC),
                 ytm("d1", "DRIFT KING", "Phonk Lord", 150, UGC),
                 ytm("d2", "NIGHT RUN", "Phonk Lord II", 160, UGC),
+                ytm_credited("duet", "Ghost Ride", &["Phonk Lord", "Missigno"], 170, UGC),
             ],
             "teardrop-v" => vec![
                 ytm("g", "Glory Box", "Portishead", 305, ATV),
@@ -362,6 +369,11 @@ impl Respond for Upstream {
             ]}}))
         } else if path.ends_with("/rest/ping") || path.ends_with("/rest/scrobble") {
             Some(json!({}))
+        } else if path.ends_with("/rest/tokenInfo") {
+            query
+                .get("apiKey")
+                .and_then(|key| key.strip_suffix("-key"))
+                .map(|owner| json!({"tokenInfo": {"username": owner}}))
         } else if path.ends_with("/rest/getOpenSubsonicExtensions") {
             Some(json!({"openSubsonic": true, "openSubsonicExtensions": []}))
         } else {
@@ -381,7 +393,8 @@ struct Fixture {
     _server: MockServer,
     dir: TempDir,
     upstream: Upstream,
-    state: AppState,
+    metadata: Option<Arc<TestMetadata>>,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -389,11 +402,106 @@ impl Fixture {
     fn calls(&self) -> Vec<String> {
         self.upstream.calls.lock().clone()
     }
+
+    fn test_metadata(&self) -> &TestMetadata {
+        self.metadata
+            .as_deref()
+            .expect("a fixture built with the test metadata")
+    }
 }
 
 /// The defaults leave every radio source but Last.fm off, so a test switches on the ones it is
 /// about.
 async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
+    let metadata = Arc::new(TestMetadata::answering(|artist, title, _| {
+        vec![Song {
+            id: format!("ext-{artist}-{title}"),
+            artist: artist.into(),
+            title: title.into(),
+            is_local: false,
+            ..Default::default()
+        }]
+    }));
+    fixture_over(change, Some(metadata), None).await
+}
+
+/// [`fixture`] with the real metadata service, which mints and keeps the outside songs' routings
+/// as the app does.
+async fn fixture_minting(change: impl FnOnce(&mut AppSettings)) -> Fixture {
+    fixture_over(change, None, None).await
+}
+
+/// [`fixture`] with a built-in music graph that knows Teardrop well: thirty songs like it, by
+/// Band 1 to Band 30, every third of them in the library (`blend_library_song`).
+async fn fixture_with_graph(change: impl FnOnce(&mut AppSettings)) -> Fixture {
+    use crate::services::radio::open_music_graph_store::test_support::{
+        TestArtistSpec, TestRecordingSpec, TestTagSpec, build_test_octograph_v1,
+    };
+    let bands: Vec<(String, String)> = (1..=30)
+        .map(|i| (format!("Band {i}"), format!("Tune {i}")))
+        .collect();
+    let mut artists = vec![TestArtistSpec {
+        name: "Massive Attack",
+        mbid: None,
+        era_year: 1998,
+        users: 500,
+        similar: &[],
+    }];
+    artists.extend(bands.iter().map(|(band, _)| TestArtistSpec {
+        name: band,
+        mbid: None,
+        era_year: 2000,
+        users: 100,
+        similar: &[],
+    }));
+    let like_teardrop: Vec<(&str, &str, u16)> = bands
+        .iter()
+        .enumerate()
+        .map(|(rank, (band, tune))| (band.as_str(), tune.as_str(), 60_000 - rank as u16 * 1_000))
+        .collect();
+    let mut recordings = vec![TestRecordingSpec {
+        artist: "Massive Attack",
+        title: "Teardrop",
+        release: "Mezzanine",
+        mbid: None,
+        users: 400,
+        similar: &like_teardrop,
+    }];
+    recordings.extend(bands.iter().map(|(band, tune)| TestRecordingSpec {
+        artist: band,
+        title: tune,
+        release: "Blends",
+        mbid: None,
+        users: 50,
+        similar: &[],
+    }));
+    let graph = build_test_octograph_v1(
+        1_765_000_000,
+        &artists,
+        &recordings,
+        &[TestTagSpec {
+            name: "Trip-Hop",
+            artists: &["Massive Attack"],
+            total_masters: 10,
+        }],
+    );
+    let metadata = Arc::new(TestMetadata::answering(|artist, title, _| {
+        vec![Song {
+            id: format!("ext-{artist}-{title}"),
+            artist: artist.into(),
+            title: title.into(),
+            is_local: false,
+            ..Default::default()
+        }]
+    }));
+    fixture_over(change, Some(metadata), Some(graph)).await
+}
+
+async fn fixture_over(
+    change: impl FnOnce(&mut AppSettings),
+    metadata: Option<Arc<TestMetadata>>,
+    graph: Option<Vec<u8>>,
+) -> Fixture {
     let server = MockServer::builder().start().await;
     let upstream = Upstream::default();
     Mock::given(wiremock::matchers::any())
@@ -422,20 +530,19 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
         ..Default::default()
     };
     change(&mut settings);
-    // Every Last.fm pick not in the library comes back as an outside copy named after it.
-    let metadata = Arc::new(TestMetadata::answering(|artist, title, _| {
-        vec![Song {
-            id: format!("ext-{artist}-{title}"),
-            artist: artist.into(),
-            title: title.into(),
-            is_local: false,
-            ..Default::default()
-        }]
-    }));
+    let music_graph_bundled = graph.map(|bytes| {
+        let image = dir.path().join("image");
+        std::fs::create_dir_all(&image).expect("an image folder");
+        let file = image.join(crate::services::radio::open_music_graph_store::GRAPH_FILENAME);
+        std::fs::write(&file, bytes).expect("the built-in graph");
+        file
+    });
     let state = AppState::for_tests_with(
         settings,
         TestServices {
-            metadata: Some(metadata),
+            metadata: metadata
+                .as_ref()
+                .map(|metadata| Arc::clone(metadata) as Arc<dyn IMusicMetadataService>),
             last_fm_base_url: Some(format!("{}/2.0/", server.uri())),
             config_dir: Some(dir.path().to_path_buf()),
             raw_settings: vec![
@@ -445,17 +552,19 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
                     dir.path().to_string_lossy().into_owned(),
                 ),
             ],
+            music_graph_bundled: Some(music_graph_bundled),
             ..Default::default()
         },
     );
     let app = build_with(
-        state.clone(),
+        (*state).clone(),
         crate::controllers::subsonic::routes().merge(crate::controllers::admin::routes()),
     );
     Fixture {
         _server: server,
         dir,
         upstream,
+        metadata,
         state,
         app,
     }
@@ -618,6 +727,39 @@ async fn you_tube_music_joins_the_radio_of_an_upload_last_fm_does_not_know() {
     assert!(!songs.iter().any(|(id, _)| id.contains("SPOOKY")));
     // Two songs like it is a thin answer, so the playlist's own songs still lead.
     assert!(songs[0].0.starts_with("pl-"), "{songs:?}");
+}
+
+#[tokio::test]
+async fn a_you_tube_music_song_with_several_artists_is_served_with_each_of_them() {
+    let f = fixture_minting(|s| s.radio_sources.you_tube_music = true).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=spooky&u=alice&t=token&s=salt&f=json&count=20",
+    )
+    .await;
+    let doc: Value = serde_json::from_str(&body).expect("JSON");
+    let song = doc["subsonic-response"]["similarSongs2"]["song"]
+        .as_array()
+        .and_then(|songs| songs.iter().find(|song| song["title"] == "Ghost Ride"))
+        .expect("the duet")
+        .clone();
+    assert_eq!(song["artist"], "Phonk Lord, Missigno");
+    let artists = song["artists"].as_array().expect("artists");
+    let names: Vec<&str> = artists
+        .iter()
+        .map(|artist| artist["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Phonk Lord", "Missigno"]);
+    assert_ne!(artists[0]["id"], artists[1]["id"]);
+
+    let id = song["id"].as_str().expect("an id");
+    let got = get(
+        &f.app,
+        &format!("/rest/getSong?id={id}&u=alice&t=token&s=salt&f=json"),
+    )
+    .await
+    .json();
+    assert_eq!(got["subsonic-response"]["song"]["artists"], song["artists"]);
 }
 
 #[tokio::test]
@@ -996,6 +1138,94 @@ async fn octos_apps_may_ask_for_100_songs_and_other_apps_get_the_configured_coun
 }
 
 #[tokio::test]
+async fn a_progressive_radio_with_no_own_data_to_lead_is_the_whole_radio_and_no_follow_up() {
+    let f = fixture(|_| {}).await;
+    f.state.song_radio.set_randomizer(seeded_randomizer(7));
+    let one_part = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=teardrop&u=alice&t=token&s=salt&f=json&count=20&octoMix=client",
+    )
+    .await;
+    let two_part = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=teardrop&u=alice&t=token&s=salt&f=json&count=20&octoMix=client&octoProgressive=true",
+    )
+    .await;
+    let doc: Value = serde_json::from_str(&two_part).expect("JSON");
+    assert!(
+        doc["subsonic-response"]["similarSongs2"]
+            .get("octoFollowUp")
+            .is_none()
+    );
+    assert_eq!(songs(&two_part), songs(&one_part));
+}
+
+fn error_code(body: &str) -> Option<i64> {
+    let doc: Value = serde_json::from_str(body).expect("JSON");
+    doc["subsonic-response"]["error"]["code"].as_i64()
+}
+
+fn follow_up_token(body: &str) -> Option<String> {
+    let doc: Value = serde_json::from_str(body).expect("JSON");
+    doc["subsonic-response"]["similarSongs2"]["octoFollowUp"]
+        .as_str()
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn a_follow_up_nobody_started_is_not_found() {
+    let f = fixture(|_| {}).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?octoFollowUp=nothing-here&u=alice&t=token&s=salt&f=json",
+    )
+    .await;
+    assert_eq!(error_code(&body), Some(70), "{body}");
+}
+
+#[tokio::test]
+async fn octos_apps_get_a_radio_in_two_parts_and_only_its_listener_gets_the_rest() {
+    let f = fixture_with_graph(|_| {}).await;
+    f.state.song_radio.set_randomizer(seeded_randomizer(7));
+    let start = |auth: &str| {
+        format!("/rest/getSimilarSongs2?id=teardrop&{auth}&count=30&octoMix=client&octoProgressive=true")
+    };
+    let follow =
+        |auth: &str, token: &str| format!("/rest/getSimilarSongs2?octoFollowUp={token}&{auth}&f=json");
+    let alice = "u=alice&t=token&s=salt";
+
+    let first = get_string(&f.app, &format!("{}&f=json", start(alice))).await;
+    let token = follow_up_token(&first).expect("a follow-up token");
+    let head = songs(&first);
+    assert_eq!(head.len(), 10, "{first}");
+    let xml = get_string(&f.app, &start(alice)).await;
+    assert!(xml.contains("octoFollowUp=\""), "{xml}");
+
+    let rest_body = get_string(&f.app, &follow(alice, &token)).await;
+    let rest = songs(&rest_body);
+    assert!(!rest.is_empty() && head.len() + rest.len() <= 30, "{rest_body}");
+    let sent: std::collections::HashSet<&String> = head.iter().map(|(id, _)| id).collect();
+    assert!(rest.iter().all(|(id, _)| !sent.contains(id)), "{rest:?}");
+    assert_eq!(
+        songs(&get_string(&f.app, &follow(alice, &token)).await),
+        rest,
+        "asked again, the same rest"
+    );
+
+    let bob = get_string(&f.app, &follow("u=bob&t=token&s=salt", &token)).await;
+    assert_eq!(error_code(&bob), Some(70), "{bob}");
+    let refused = get_string(&f.app, &follow("u=mallory&t=token&s=salt", &token)).await;
+    assert_eq!(error_code(&refused), Some(40), "{refused}");
+
+    let keyed = get_string(&f.app, &format!("{}&f=json", start("apiKey=alice-key"))).await;
+    let token = follow_up_token(&keyed).expect("a follow-up token for an API key");
+    let rest_body = get_string(&f.app, &follow("apiKey=alice-key", &token)).await;
+    assert!(!songs(&rest_body).is_empty(), "{rest_body}");
+    let other_key = get_string(&f.app, &follow("apiKey=bob-key", &token)).await;
+    assert_eq!(error_code(&other_key), Some(70), "{other_key}");
+}
+
+#[tokio::test]
 async fn nothing_from_octos_sources_lets_navidrome_answer() {
     let f = fixture(|s| s.last_fm.api_key = String::new()).await;
     assert_eq!(radio_ids(&f, "teardrop").await, ["nd-1"]);
@@ -1102,4 +1332,154 @@ async fn a_scrobble_prewarms_the_queue_only_for_a_caller_navidrome_accepts() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(looked_up(&f), 1, "{:?}", f.calls());
+}
+
+#[tokio::test]
+async fn legacy_request_without_discovery_param_preserves_mix_order() {
+    let f = fixture(|_| {}).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoMix=client",
+    )
+    .await;
+    let ids: Vec<String> = songs(&body).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 30);
+    assert_eq!(ids.iter().filter(|id| id.starts_with("lib-")).count(), 10);
+    assert_eq!(ids.iter().filter(|id| id.starts_with("ext-")).count(), 20);
+}
+
+#[tokio::test]
+async fn octo_discovery_params_clamp_fallback_and_work_without_client_order() {
+    let f = fixture(|_| {}).await;
+
+    let low = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=-5",
+    )
+    .await;
+    let low_ids: Vec<String> = songs(&low).into_iter().map(|(id, _)| id).collect();
+    assert!(!low_ids.is_empty());
+    assert!(
+        low_ids.iter().all(|id| id.starts_with("lib-")),
+        "clamped 0% must return local only: {low_ids:?}"
+    );
+
+    let high = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=150",
+    )
+    .await;
+    let high_ids: Vec<String> = songs(&high).into_iter().map(|(id, _)| id).collect();
+    assert!(!high_ids.is_empty());
+    assert!(
+        high_ids.iter().all(|id| id.starts_with("ext-")),
+        "clamped 100% must return outside only: {high_ids:?}"
+    );
+
+    let override_out = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=0&octoOutsideOnly=true",
+    )
+    .await;
+    let override_ids: Vec<String> = songs(&override_out).into_iter().map(|(id, _)| id).collect();
+    assert!(!override_ids.is_empty());
+    assert!(
+        override_ids.iter().all(|id| id.starts_with("ext-")),
+        "octoOutsideOnly=true must win: {override_ids:?}"
+    );
+
+    let bad = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=abc",
+    )
+    .await;
+    let bad_ids: Vec<String> = songs(&bad).into_iter().map(|(id, _)| id).collect();
+    assert!(bad_ids.iter().any(|id| id.starts_with("lib-")));
+    assert!(bad_ids.iter().any(|id| id.starts_with("ext-")));
+}
+
+#[tokio::test]
+async fn outside_only_never_relays_to_navidrome_when_disabled_or_empty() {
+    let assert_empty_radio = |body: &str, context: &str| {
+        let doc: Value = serde_json::from_str(body).expect("JSON");
+        assert_eq!(doc["subsonic-response"]["status"], "ok", "{context}: {body}");
+        assert!(
+            doc["subsonic-response"]["similarSongs2"]["song"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{context} must return empty: {body}"
+        );
+    };
+
+    let disabled = fixture(|s| s.last_fm.api_key = String::new()).await;
+    for extra in ["&octoOutsideOnly=true", "&octoDiscovery=100"] {
+        let body = get_string(
+            &disabled.app,
+            &format!("/rest/getSimilarSongs2?id=teardrop&u=alice&t=token&s=salt&f=json&count=20{extra}"),
+        )
+        .await;
+        assert_empty_radio(&body, &format!("disabled radio with {extra}"));
+    }
+    assert!(
+        !disabled
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("/rest/getSimilarSongs2?")),
+        "must never relay to Navidrome when outside-only: {:?}",
+        disabled.calls()
+    );
+
+    let empty = fixture(|_| {}).await;
+    for extra in ["&octoOutsideOnly=true", "&octoDiscovery=100"] {
+        let body = get_string(
+            &empty.app,
+            &format!("/rest/getSimilarSongs2?id=hush&u=alice&t=token&s=salt&f=json&count=20{extra}"),
+        )
+        .await;
+        assert_empty_radio(&body, &format!("empty outside-only with {extra}"));
+    }
+    assert!(
+        !empty
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("/rest/getSimilarSongs2?")),
+        "must never relay to Navidrome on empty outside-only: {:?}",
+        empty.calls()
+    );
+}
+
+#[tokio::test]
+async fn discovery_zero_route_returns_local_only_and_skips_prewarm() {
+    let f = fixture(|_| {}).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoMix=client&octoDiscovery=0",
+    )
+    .await;
+    let ids: Vec<String> = songs(&body).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 10);
+    assert!(
+        ids.iter().all(|id| id.starts_with("lib-")),
+        "all songs must be local: {ids:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        f.test_metadata().prewarms.lock().is_empty(),
+        "local-only radio must skip prewarm_you_tube_ids: {:?}",
+        *f.test_metadata().prewarms.lock()
+    );
+
+    let _ = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoMix=client&octoDiscovery=100",
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while f.test_metadata().prewarms.lock().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !f.test_metadata().prewarms.lock().is_empty(),
+        "outside radio must still schedule prewarm_you_tube_ids"
+    );
 }

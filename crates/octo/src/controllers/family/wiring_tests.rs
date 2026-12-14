@@ -53,7 +53,7 @@ fn app_password(user: &str) -> String {
 
 struct Wired {
     app: App,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     nd: FakeNavidrome,
     ntfy: MockServer,
     dir: tempfile::TempDir,
@@ -248,7 +248,7 @@ async fn wired(family_on: bool) -> Wired {
     }
     state.library_index.refresh().await.expect("the index is read");
     let app = build_with(
-        state.clone(),
+        (*state).clone(),
         app_routes(&StaticAssets::load(&StaticRoots::from_env())),
     );
     Wired {
@@ -474,6 +474,7 @@ async fn a_failed_flac_request_asked_again_as_mp3_is_tried_again() {
             library_song_id: None,
             failure: Some("No real FLAC copy found".into()),
             outcome: None,
+            fix: None,
         },
         Utc::now(),
     );
@@ -724,6 +725,7 @@ async fn a_removed_members_waiting_requests_are_canceled_and_cannot_be_approved(
             library_song_id: None,
             failure: None,
             outcome: None,
+            fix: None,
         },
         Utc::now(),
     );
@@ -765,6 +767,7 @@ async fn turning_family_on_over_pool_records_whose_disk_is_missing_marks_nothing
         album: "Album".into(),
         refs: vec!["alex".into()],
         transcoded_from: None,
+        copied_for: Vec::new(),
     });
     let on = w
         .send(

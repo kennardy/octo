@@ -150,12 +150,11 @@ impl TrickleQueue {
         let now = self.now();
         let mut state = self.state.lock();
         let mut added = 0;
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for track in tracks {
-            if seen.contains(&track.key.as_str()) {
+            if !seen.insert(track.key.as_str()) {
                 continue;
             }
-            seen.push(&track.key);
             if track.key.trim().is_empty() {
                 continue;
             }
@@ -177,6 +176,8 @@ impl TrickleQueue {
                     album: track.album.clone(),
                     seconds: track.seconds,
                     isrc: track.isrc.clone(),
+                    video_id: track.video_id.clone(),
+                    video_length_only: track.video_length_only,
                     state: import_track_states::QUEUED.to_string(),
                     queued_utc: now,
                     updated_utc: now,
@@ -348,25 +349,22 @@ impl TrickleQueue {
         self.write(&state);
     }
 
-    /// Gives back the song `take_next` just handed out, while it is still being checked or
-    /// before its download chain started a source: queued again behind the owner's other songs,
-    /// with these words. If `begin_attempt` already counted the turn, that attempt and its
-    /// unstarted `acquisition_key` are rolled back. With `turn_back` the trickle's pacing is as
-    /// it was before, so the next song may start at once (only songs like this one wait); without
-    /// it the turn stays used (every song would wait the same way). Any other song is left as it
-    /// is. For a song that waits on something outside Octo.
+    /// Gives back a running song that waits on something outside Octo: queued again behind the
+    /// owner's other songs, with these words. While it is still being checked, `turn_back` sets
+    /// the trickle's pacing as it was before, so the next song may start at once (only songs like
+    /// this one wait); without it the turn stays used (every song would wait the same way). Once
+    /// its attempt began, the attempt is not counted, the download it asked for no longer speaks
+    /// for it, and its turn stays used whatever `turn_back` says, so it is not taken again on the
+    /// next tick. A song no longer running (finished, skipped, taken back or already put back)
+    /// is left as it is.
     pub fn put_back(&self, owner: &str, key: &str, detail: &str, turn_back: bool) {
         let now = self.now();
         let mut state = self.state.lock();
         let id = key_of(owner, key);
-        let is_checking = state.checking.as_deref() == Some(id.as_str());
-        let is_attempting = state.attempting.as_deref() == Some(id.as_str());
-        if !is_checking && !is_attempting {
-            return;
+        let checked = state.checking.as_deref() == Some(id.as_str());
+        if state.attempting.as_deref() == Some(id.as_str()) {
+            state.attempting = None;
         }
-        state.checking = None;
-        state.attempting = None;
-        let restored = state.start_before.take();
         let Some(job) = state
             .jobs
             .get_mut(&id)
@@ -374,16 +372,20 @@ impl TrickleQueue {
         else {
             return;
         };
-        if is_attempting {
-            job.attempts = (job.attempts - 1).max(0);
-            job.acquisition_key = None;
-        }
         job.state = import_track_states::QUEUED.to_string();
         job.detail = Some(detail.to_string());
         job.queued_utc = now;
         job.updated_utc = now;
-        if turn_back {
-            state.last_start = restored;
+        if !checked {
+            job.attempts = (job.attempts - 1).max(0);
+            job.acquisition_key = None;
+        }
+        if checked {
+            state.checking = None;
+            let restored = state.start_before.take();
+            if turn_back {
+                state.last_start = restored;
+            }
         }
         self.write(&state);
     }

@@ -29,12 +29,14 @@ use super::text_list::{self, TextLine, TextList};
 use super::trickle_queue::TrickleQueue;
 use super::trickle_worker::TrickleWorker;
 use super::tunemymusic::ImportServices;
+use super::youtube_link_reader::{YouTubeLinkException, YouTubeLinkReader};
 use super::{ImportList, ImportTrack, TrickleJob};
 use crate::services::common::acquisition_tracker::{
     AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, key_of,
 };
 use crate::services::family::request_service::{RequestFacts, RequestService};
 use crate::services::family::{LibraryWriteGate, WriteDecision};
+use crate::services::outside_music::{OUTSIDE_OFF, OutsideMusicRefused, outside_saves};
 
 /// What a list saved from a Spotify account says: it is kept and matched, never read again.
 pub const ACCOUNT_LIST_NOTE: &str = "Octo does not read Spotify accounts, so this list stays as it was. Export it with TuneMyMusic and import the file to bring it up to date, or remove it.";
@@ -53,6 +55,7 @@ pub struct ImportService {
     matcher: Arc<ImportMatcher>,
     playlists: ImportPlaylists,
     links: Arc<SpotifyLinkReader>,
+    youtube_links: Option<Arc<YouTubeLinkReader>>,
     settings: Arc<SettingsStore>,
     tracker: Option<Arc<AcquisitionTracker>>,
 
@@ -111,6 +114,7 @@ pub struct ImportParts {
     pub matcher: Arc<ImportMatcher>,
     pub playlists: ImportPlaylists,
     pub links: Arc<SpotifyLinkReader>,
+    pub youtube_links: Option<Arc<YouTubeLinkReader>>,
     pub settings: Arc<SettingsStore>,
     pub tracker: Option<Arc<AcquisitionTracker>>,
 }
@@ -137,6 +141,7 @@ impl ImportService {
             matcher: parts.matcher,
             playlists: parts.playlists,
             links: parts.links,
+            youtube_links: parts.youtube_links,
             settings: parts.settings,
             tracker: parts.tracker,
             gates: Mutex::new(HashMap::new()),
@@ -202,10 +207,41 @@ impl ImportService {
         *self.clock.lock() = clock;
     }
 
+    /// Attaches Octo's own `library.db` so `ServerMode::Octo` matches imported tracks directly
+    /// against SQLite with zero Navidrome HTTP calls.
+    pub fn attach_own_library(
+        &self,
+        own: Arc<crate::services::own_library::service::OwnLibraryService>,
+        settings: Arc<SettingsStore>,
+    ) {
+        self.matcher.attach_own_library(own, settings);
+    }
+
+    /// Enqueues unmatched tracks from a migration into the background trickle queue for `owner`,
+    /// returning how many new acquisition jobs were added after deduplication. Refused, with
+    /// nothing queued, while this server does not save songs found online.
+    pub fn enqueue_migration_tracks(
+        &self,
+        owner: &str,
+        tracks: &[ImportTrack],
+    ) -> Result<usize, OutsideMusicRefused> {
+        if owner.trim().is_empty() || tracks.is_empty() {
+            return Ok(0);
+        }
+        outside_saves(&self.settings.current())?;
+        Ok(self.queue.add(owner, tracks.iter()).max(0) as usize)
+    }
+
     /// The trickle this service hands songs to (tests).
     #[cfg(test)]
     pub(crate) fn trickle(&self) -> Arc<TrickleWorker> {
         self.trickle.clone()
+    }
+
+    /// The persistent list store (tests).
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Arc<ImportStore> {
+        &self.store
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -270,6 +306,9 @@ impl ImportService {
 
     /// Toggle only the virtual playlist: never starts the trickle or writes to Navidrome.
     pub fn set_streaming(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
+        if on && !self.settings.current().subsonic.outside_music.shows_outside() {
+            return ImportActionResult::failed(OUTSIDE_OFF);
+        }
         if !self
             .store
             .update(user, id, |list| list.stream_without_downloading = on)
@@ -281,6 +320,43 @@ impl ImportService {
         } else {
             "The streaming playlist is no longer shown in Octo."
         })
+    }
+
+    /// Re-read a public link list on the schedule even while neither keeping a Navidrome playlist
+    /// nor downloading missing songs.
+    pub fn set_auto_refresh(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
+        let Some(list) = self.store.get(user, id) else {
+            return ImportActionResult::failed("There is no such list.");
+        };
+        if on && (!import_sources::can_refresh(&list.source) || list.source_ref.is_none()) {
+            return ImportActionResult::failed(
+                "Only lists imported from a public link can check for updates automatically.",
+            );
+        }
+        self.store.update(user, id, |l| l.auto_refresh = on);
+        let hours = self.settings.current().imports.refresh_hours;
+        if on {
+            if hours <= 0 {
+                return ImportActionResult::ok(
+                    "Automatic updates are on for this list, though scheduled checks are currently turned off in Import settings.",
+                );
+            }
+            return ImportActionResult::ok(format!(
+                "Octo will check this link for updates every {hours} {}.",
+                if hours == 1 { "hour" } else { "hours" }
+            ));
+        }
+        if list.keep_playlist || list.get_missing {
+            if hours <= 0 {
+                return ImportActionResult::ok(
+                    "This list no longer updates by itself, and scheduled checks are currently turned off in Import settings.",
+                );
+            }
+            return ImportActionResult::ok(
+                "This list no longer updates by itself. It still updates on the schedule while Keep as playlist or Get missing songs stays on.",
+            );
+        }
+        ImportActionResult::ok("Stopped checking this link automatically.")
     }
 
     pub fn streaming_lists(&self, user: &str) -> Vec<ImportList> {
@@ -344,6 +420,7 @@ impl ImportService {
             trickle: self.trickle_view(user, &jobs),
             library_problem: self.matcher.problem(),
             approval: self.approval_for(user),
+            refresh_hours: self.settings.current().imports.refresh_hours,
         }
     }
 
@@ -448,69 +525,161 @@ impl ImportService {
     // Adding lists
     // =========================================================================================
 
-    /// A public playlist or album, by its link. No sign-in needed. `Err` when the link could not
-    /// be read for a reason other than Spotify's own refusal.
+    /// A public Spotify or YouTube / YouTube Music playlist (or Spotify album), by its link. No
+    /// sign-in needed. `Err` when the link could not be read for a reason other than a clear
+    /// refusal from the source.
     pub async fn add_link(&self, user: &str, link: &str) -> anyhow::Result<ImportActionResult> {
-        let Some((kind, id)) = SpotifyLinkReader::parse(Some(link)) else {
-            return Ok(ImportActionResult::failed(
-                "That is not a link to a Spotify playlist or album.",
-            ));
-        };
-        let gate = self.gate(user);
-        let _held = gate.lock().await;
-        let read = match self.links.read(link).await {
-            Ok(read) => read,
-            Err(e) => {
-                return match e.downcast_ref::<SpotifyException>() {
-                    Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
-                    None => Err(e),
-                };
+        self.add_link_with_lane(user, link, false).await
+    }
+
+    async fn add_link_with_lane(
+        &self,
+        user: &str,
+        link: &str,
+        background: bool,
+    ) -> anyhow::Result<ImportActionResult> {
+        if let Some((kind, id)) = SpotifyLinkReader::parse(Some(link)) {
+            // Read the remote page before locking the per-user gate so a slow network read never
+            // blocks other actions for this user.
+            let read = match self.links.read(link).await {
+                Ok(read) => read,
+                Err(e) => {
+                    return match e.downcast_ref::<SpotifyException>() {
+                        Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
+                        None => Err(e),
+                    };
+                }
+            };
+            let gate = self.gate(user);
+            let _held = gate.lock().await;
+            let list_id = format!("link-{kind}-{id}");
+            if let Some(full) = self.room_for(user, &[(list_id.clone(), read.tracks.len())]) {
+                return Ok(ImportActionResult::failed(full));
             }
-        };
-        let list_id = format!("link-{kind}-{id}");
-        if let Some(full) = self.room_for(user, &[(list_id.clone(), read.tracks.len())]) {
-            return Ok(ImportActionResult::failed(full));
-        }
-        let count = read.tracks.len();
-        let editable_imports = self.settings.current().subsonic.editable_imports;
-        self.store.save(ImportList {
-            id: list_id.clone(),
-            owner: user.to_string(),
-            name: read.name.clone(),
-            source: import_sources::LINK.to_string(),
-            source_ref: Some(format!("https://open.spotify.com/{kind}/{id}")),
-            image_url: read.image_url.clone(),
-            total: count as i32,
-            tracks: read.tracks,
-            read_utc: self.now(),
-            stream_without_downloading: !editable_imports,
-            partial: read.capped.then(|| {
-                format!(
-                    "A link shows only the first {} songs. Export the list with TuneMyMusic and import the file for the whole list.",
-                    SpotifyLinkReader::EMBED_CAP
-                )
-            }),
-            ..Default::default()
-        });
-        self.forget_unheld_answers();
-        self.match_and_follow(user).await;
-        if editable_imports
-            && self
-                .store
-                .get(user, &list_id)
-                .is_some_and(|l| l.playlist_id.is_none())
-        {
-            let adopted = self.adopt_editable_unlocked(user, &list_id).await;
-            if !adopted.ok {
-                self.store
-                    .update(user, &list_id, |l| l.stream_without_downloading = true);
+            let count = read.tracks.len();
+            let editable_imports = self.settings.current().subsonic.editable_imports;
+            self.store.save(ImportList {
+                id: list_id.clone(),
+                owner: user.to_string(),
+                name: read.name.clone(),
+                source: import_sources::LINK.to_string(),
+                source_ref: Some(format!("https://open.spotify.com/{kind}/{id}")),
+                image_url: read.image_url.clone(),
+                total: count as i32,
+                tracks: read.tracks,
+                read_utc: self.now(),
+                stream_without_downloading: !editable_imports,
+                partial: read.capped.then(|| {
+                    format!(
+                        "A link shows only the first {} songs. Export the list with TuneMyMusic and import the file for the whole list.",
+                        SpotifyLinkReader::EMBED_CAP
+                    )
+                }),
+                ..Default::default()
+            });
+            self.forget_unheld_answers();
+            self.match_and_follow(user).await;
+            if editable_imports
+                && self
+                    .store
+                    .get(user, &list_id)
+                    .is_some_and(|l| l.playlist_id.is_none())
+            {
+                let adopted = self.adopt_editable_unlocked(user, &list_id).await;
+                if !adopted.ok {
+                    self.store
+                        .update(user, &list_id, |l| l.stream_without_downloading = true);
+                }
             }
+            return Ok(
+                ImportActionResult::ok(format!("Added {}, {count} songs.", read.name))
+                    .with_list(Some(list_id))
+                    .with_count(count as i32),
+            );
         }
-        Ok(
-            ImportActionResult::ok(format!("Added {}, {count} songs.", read.name))
-                .with_list(Some(list_id))
-                .with_count(count as i32),
-        )
+
+        if let Some(parsed) = YouTubeLinkReader::parse(Some(link)) {
+            let Some(youtube) = &self.youtube_links else {
+                return Ok(ImportActionResult::failed(
+                    "The YouTube shim is not configured, so Octo cannot read YouTube playlists by link.",
+                ));
+            };
+            // Read from yt-dlp-shim before taking the per-user gate.
+            let read = match youtube.read_with_lane(link, background).await {
+                Ok(read) => read,
+                Err(e) => {
+                    return match e.downcast_ref::<YouTubeLinkException>() {
+                        Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
+                        None => Err(e),
+                    };
+                }
+            };
+            let gate = self.gate(user);
+            let _held = gate.lock().await;
+            let list_id = format!("link-youtube-{}", parsed.id);
+            if let Some(full) = self.room_for(user, &[(list_id.clone(), read.tracks.len())]) {
+                return Ok(ImportActionResult::failed(full));
+            }
+            let count = read.tracks.len();
+            let editable_imports = self.settings.current().subsonic.editable_imports;
+            let mut notes = Vec::new();
+            if read.capped {
+                if read.total > count {
+                    notes.push(format!(
+                        "Read the first {count} of {} songs before reaching the limit.",
+                        read.total
+                    ));
+                } else {
+                    notes.push(format!("Read the first {count} songs before reaching the limit."));
+                }
+            }
+            if read.skipped > 0 {
+                notes.push(format!(
+                    "{} unavailable {} could not be read.",
+                    read.skipped,
+                    if read.skipped == 1 { "video" } else { "videos" }
+                ));
+            }
+            let partial = (!notes.is_empty()).then(|| notes.join(" "));
+            self.store.save(ImportList {
+                id: list_id.clone(),
+                owner: user.to_string(),
+                name: read.name.clone(),
+                source: import_sources::LINK.to_string(),
+                source_ref: Some(read.canonical_url),
+                by: read.by,
+                image_url: read.image_url,
+                total: count as i32,
+                tracks: read.tracks,
+                read_utc: self.now(),
+                stream_without_downloading: !editable_imports,
+                partial,
+                ..Default::default()
+            });
+            self.forget_unheld_answers();
+            self.match_and_follow(user).await;
+            if editable_imports
+                && self
+                    .store
+                    .get(user, &list_id)
+                    .is_some_and(|l| l.playlist_id.is_none())
+            {
+                let adopted = self.adopt_editable_unlocked(user, &list_id).await;
+                if !adopted.ok {
+                    self.store
+                        .update(user, &list_id, |l| l.stream_without_downloading = true);
+                }
+            }
+            return Ok(
+                ImportActionResult::ok(format!("Added {}, {count} songs.", read.name))
+                    .with_list(Some(list_id))
+                    .with_count(count as i32),
+            );
+        }
+
+        Ok(ImportActionResult::failed(
+            "That is not a link to a Spotify or YouTube playlist.",
+        ))
     }
 
     /// The lists in an exported file: CSV, Spotify's data export (JSON), its zip, or a plain list
@@ -777,6 +946,9 @@ impl ImportService {
     /// who add songs at once, and a list an approver said yes to), become one request for the
     /// list, or nothing (an account that only saves songs).
     fn list_write(&self, user: &str, list: &ImportList) -> ListWrite {
+        if let Err(refused) = outside_saves(&self.settings.current()) {
+            return ListWrite::Refuse(refused.words().to_string());
+        }
         let Some(family) = self.family.get() else {
             return ListWrite::Fetch;
         };
@@ -931,6 +1103,9 @@ impl ImportService {
     // ---- The trickle -------------------------------------------------------------------------
 
     pub fn pause(&self, user: &str, paused: bool) -> ImportActionResult {
+        if !paused && let Err(refused) = outside_saves(&self.settings.current()) {
+            return ImportActionResult::failed(refused.words());
+        }
         self.queue.set_paused(user, paused);
         ImportActionResult::ok(if paused {
             "Paused. A song already running finishes."
@@ -939,7 +1114,19 @@ impl ImportService {
         })
     }
 
+    /// Every import song no source had, for every owner (Wanted and Needs attention list them).
+    pub fn not_found_all(&self) -> Vec<TrickleJob> {
+        self.queue
+            .snapshot(None)
+            .into_iter()
+            .filter(|job| job.state == import_track_states::NOT_FOUND)
+            .collect()
+    }
+
     pub fn retry(&self, user: &str, keys: Option<&[String]>) -> ImportActionResult {
+        if let Err(refused) = outside_saves(&self.settings.current()) {
+            return ImportActionResult::failed(refused.words());
+        }
         let chosen: Vec<String> = match keys.filter(|k| !k.is_empty()) {
             Some(keys) => keys.to_vec(),
             None => self
@@ -1278,7 +1465,7 @@ impl ImportService {
             .all()
             .into_iter()
             .filter(|list| {
-                (list.keep_playlist || list.get_missing)
+                (list.keep_playlist || list.get_missing || list.auto_refresh)
                     && !list.gone
                     && list.read_utc < stale
                     && list.source == import_sources::LINK
@@ -1287,12 +1474,31 @@ impl ImportService {
             .collect();
         for list in &followed {
             let link = list.source_ref.clone().unwrap_or_default();
-            let read = self.add_link(&list.owner, &link).await?;
-            // A link that no longer reads is tried again next time round, not every pass.
-            if !read.ok {
-                debug!("Could not read {link} again: {}", read.message);
-                let now = self.now();
-                self.store.update(&list.owner, &list.id, |l| l.read_utc = now);
+            match self.add_link_with_lane(&list.owner, &link, true).await {
+                Ok(read) if read.ok => {}
+                Ok(read) => {
+                    // A link that no longer reads is tried again next time round, not every pass.
+                    // Surface a clear note when a playlist became private or disappeared.
+                    debug!("Could not read {link} again: {}", read.message);
+                    let now = self.now();
+                    let note = (read.message.contains("private")
+                        || read.message.contains("no public")
+                        || read.message.contains("not configured")
+                        || read.message.contains("no playable")
+                        || read.message.contains("does not support"))
+                    .then(|| read.message.clone());
+                    self.store.update(&list.owner, &list.id, |l| {
+                        l.read_utc = now;
+                        if let Some(note) = note {
+                            l.partial = Some(note);
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!("Could not refresh link {link}: {e}");
+                    let now = self.now();
+                    self.store.update(&list.owner, &list.id, |l| l.read_utc = now);
+                }
             }
         }
         Ok(())
@@ -1365,6 +1571,7 @@ fn summary(list: &ImportList, jobs: &IndexMap<String, TrickleJob>) -> ListSummar
         },
         gone: list.gone,
         can_refresh: import_sources::can_refresh(&list.source),
+        auto_refresh: list.auto_refresh,
         read_utc: list.read_utc,
         matched_utc: list.matched_utc,
     }

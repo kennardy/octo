@@ -42,6 +42,12 @@ fn assets() -> StaticAssets {
         vec![0x89, b'P', b'N', b'G', 1, 2, 3],
         modified(),
     ));
+    a.push(StaticAsset::new(
+        "/player/index.html".into(),
+        "text/html",
+        b"<!doctype html><title>Octo Player</title>".to_vec(),
+        modified(),
+    ));
     // As the host does once it is listening.
     a.warm_all();
     a
@@ -69,12 +75,10 @@ fn dummy_routes() -> RouteSet {
         )
 }
 
-fn app() -> App {
+fn app() -> octo_gate_ticket::Guarded<App> {
     let a = assets();
-    build_with(
-        AppState::for_tests(AppSettings::default()),
-        app_routes(&a).merge(dummy_routes()),
-    )
+    AppState::for_tests(AppSettings::default())
+        .map(|state| build_with(state, app_routes(&a).merge(dummy_routes())))
 }
 
 struct Reply {
@@ -156,7 +160,7 @@ async fn cors_a_request_with_origin_gets_allow_origin_and_the_exposed_headers() 
     assert_eq!(r.header("access-control-allow-origin"), Some("*"));
     assert_eq!(
         r.header("access-control-expose-headers"),
-        Some("X-Content-Duration,X-Total-Count,X-Nd-Authorization")
+        Some("X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization")
     );
     assert!(r.header("vary").is_none(), "no Vary");
 
@@ -564,7 +568,7 @@ async fn static_files_answer_only_get_and_head() {
 
 #[tokio::test]
 async fn the_real_admin_ui_is_served_with_content_hash_etags() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let roots = StaticRoots::resolve(None, None, None, Some(&repo));
     let assets = StaticAssets::load(&roots);
     assets.warm_all();
@@ -601,7 +605,8 @@ async fn the_real_admin_ui_is_served_with_content_hash_etags() {
     ] {
         assert_eq!(assets.get(url).map(|a| a.etag()), Some(etag.as_str()), "{url}");
     }
-    let app = build(AppState::for_tests(AppSettings::default()), &assets, 0);
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = build((*_guarded_state).clone(), &assets, 0);
     for (url, ty) in [
         ("/admin/index.html", "text/html"),
         ("/admin/admin.js", "text/javascript"),
@@ -623,6 +628,29 @@ async fn the_real_admin_ui_is_served_with_content_hash_etags() {
     )
     .await;
     assert_eq!(r.header("content-encoding"), Some("br"));
+}
+
+#[tokio::test]
+async fn the_web_ui_tests_are_never_served() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in [
+        "wwwroot/admin/tests/launchpad.test.mjs",
+        "wwwroot/player/tests/player.test.mjs",
+    ] {
+        assert!(repo.join(file).is_file(), "{file} is in the repo");
+    }
+    let assets = StaticAssets::load(&StaticRoots::resolve(None, None, None, Some(&repo)));
+    let state = AppState::for_tests(AppSettings::default());
+    let app = build((*state).clone(), &assets, 0);
+    for url in ["/admin/tests/launchpad.test.mjs", "/player/tests/player.test.mjs"] {
+        assert!(assets.get(url).is_none(), "{url} is loaded");
+        let r = send_to(&app, Method::GET, url, &[]).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{url}");
+    }
+    for url in ["/admin/index.html", "/admin/admin.js", "/player/index.html"] {
+        let r = send_to(&app, Method::GET, url, &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}");
+    }
 }
 
 /// Every place in a web file that pulls in a stylesheet, a font or a script from another host:
@@ -704,7 +732,7 @@ fn the_web_pages_load_nothing_from_another_host() {
         assert!(outside_loads(sample, script).is_empty(), "{sample}");
     }
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/wwwroot");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wwwroot");
     let mut dirs = vec![root.clone()];
     let mut checked = 0;
     let mut found = Vec::new();
@@ -721,6 +749,11 @@ fn the_web_pages_load_nothing_from_another_host() {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !["html", "htm", "css", "js", "mjs"].contains(&ext.as_str()) {
+                continue;
+            }
+            // Only what the server serves; its tests are never served.
+            let rel = path.strip_prefix(&root).expect("under the web root");
+            if crate::http::static_files::is_web_test_file(rel) {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("a web file reads as text");
@@ -748,15 +781,30 @@ fn the_web_pages_load_nothing_from_another_host() {
 async fn admin_redirects_to_the_dashboard_page() {
     for uri in ["/admin", "/admin/", "/ADMIN/"] {
         let r = get_(uri, &[]).await;
-        assert_eq!(r.status, StatusCode::FOUND, "{uri}");
-        assert_eq!(r.header("location"), Some("/admin/index.html"));
-        assert_eq!(r.header("content-length"), Some("0"));
-        assert!(r.body.is_empty());
+        assert_eq!(r.status, StatusCode::OK, "{uri}");
+        assert_eq!(r.header("content-type"), Some("text/html"), "{uri}");
+        assert_eq!(r.body, b"<!doctype html><p>hi</p>", "{uri}");
+
+        let head = send(Method::HEAD, uri, &[]).await;
+        assert_eq!(head.status, StatusCode::OK, "HEAD {uri}");
+        assert_eq!(head.header("content-type"), Some("text/html"), "HEAD {uri}");
+        assert!(head.body.is_empty(), "HEAD {uri}");
     }
-    for method in [Method::HEAD, Method::POST] {
-        let r = send(method.clone(), "/admin", &[]).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} /admin");
+    let r = send(Method::POST, "/admin", &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "POST /admin");
+
+    for uri in ["/dashboard", "/dashboard/", "/DASHBOARD/"] {
+        for method in [Method::GET, Method::HEAD] {
+            let r = send(method.clone(), uri, &[]).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{method} {uri}");
+            assert_eq!(r.header("location"), Some("/admin/"), "{method} {uri}");
+            assert_eq!(r.header("content-length"), Some("0"), "{method} {uri}");
+            assert!(r.body.is_empty(), "{method} {uri}");
+            assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"), "{method} {uri}");
+        }
     }
+    let r = send(Method::POST, "/dashboard", &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "POST /dashboard");
 }
 
 /// #80: the bare address sends to Navidrome's web app, relative, so a
@@ -775,11 +823,40 @@ async fn root_redirects_to_the_web_app() {
 }
 
 #[tokio::test]
+async fn octo_mode_root_redirects_to_player_and_serves_web_player() {
+    let a = assets();
+    let mut settings = AppSettings::default();
+    settings.server.mode = octo_core::settings::ServerMode::Octo;
+    let app = AppState::for_tests(settings).map(|state| build_with(state, app_routes(&a)));
+
+    for method in [Method::GET, Method::HEAD] {
+        let r = send_to(&app, method.clone(), "/", &[]).await;
+        assert_eq!(r.status, StatusCode::FOUND, "{method} /");
+        assert_eq!(r.header("location"), Some("player/"), "{method} /");
+    }
+
+    for uri in ["/player", "/player/", "/PLAYER/"] {
+        let r = send_to(&app, Method::GET, uri, &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{uri}");
+        assert_eq!(r.header("content-type"), Some("text/html"));
+        assert!(r.text().contains("Octo Player"), "{uri}");
+    }
+
+    let head = send_to(&app, Method::HEAD, "/player/", &[]).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.body.is_empty());
+
+    let missing = send_to(&app, Method::GET, "/player/nope.js", &[]).await;
+    assert_problem_404(&missing, "/player/nope.js");
+}
+
+#[tokio::test]
 async fn octo_owned_paths_are_problem_404s() {
     for uri in [
         "/favicon.ico",
         "/admin/nope.js",
         "/administrator",
+        "/dashboard/nope",
         "/api/admin/unknown",
         "/assets/nope.png",
         "/Assets/nope.png",
@@ -946,4 +1023,218 @@ fn every_rest_route_has_a_family_class() {
         .filter(|name| octo_core::family::endpoints::rest_class(name).is_none())
         .collect();
     assert!(missing.is_empty(), "no family class: {missing:?}");
+}
+
+async fn send_on_port(
+    app: &App,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    port: Option<u16>,
+) -> Reply {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let mut req = builder.body(Body::empty()).expect("request");
+    if let Some(port) = port {
+        req.extensions_mut()
+            .insert(crate::middleware::admin_port_split::LocalPort(port));
+    }
+    let res = app.clone().oneshot(req).await.expect("infallible");
+    let (parts, body) = res.into_parts();
+    let body = body.collect().await.expect("body").to_bytes().to_vec();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    }
+}
+
+#[tokio::test]
+async fn double_slash_admin_and_dashboard_paths_do_not_bypass_headers_or_routing() {
+    use crate::middleware::path_canon::collapse_slashes;
+
+    let origin = [("Origin", "http://evil.example")];
+    for uri in ["///admin", "///dashboard", "/api//admin/settings"] {
+        let doubled = get_(uri, &origin).await;
+        let single = get_(&collapse_slashes(uri), &origin).await;
+        assert_eq!(doubled.status, single.status, "{uri} answers as its one spelling");
+        assert_eq!(doubled.header("location"), single.header("location"), "{uri}");
+        assert_eq!(
+            doubled.header("x-frame-options"),
+            single.header("x-frame-options"),
+            "{uri}"
+        );
+        assert_eq!(doubled.has_cors(), single.has_cors(), "{uri}");
+    }
+
+    let api_get = get_("/api//admin/settings", &origin).await;
+    assert!(!api_get.has_cors());
+    assert_eq!(api_get.header("cache-control"), Some("no-store"));
+
+    let api_post = send(Method::POST, "/api//admin/settings", &origin).await;
+    assert_eq!(api_post.status, StatusCode::FORBIDDEN);
+    assert!(!api_post.has_cors());
+    assert_eq!(api_post.header("x-frame-options"), Some("SAMEORIGIN"));
+}
+
+#[tokio::test]
+async fn double_slash_admin_and_dashboard_paths_are_refused_on_split_public_port() {
+    use crate::middleware::path_canon::collapse_slashes;
+
+    let a = assets();
+    let app = AppState::for_tests(AppSettings::default())
+        .map(|state| build_with_port(state, app_routes(&a).merge(dummy_routes()), 5275));
+
+    for uri in ["///admin", "///dashboard", "/api//admin/settings"] {
+        let public = send_on_port(&app, Method::GET, uri, &[], Some(8080)).await;
+        assert_eq!(public.status, StatusCode::NOT_FOUND, "public port {uri}");
+        let doubled = send_on_port(&app, Method::GET, uri, &[], None).await;
+        let single = send_on_port(&app, Method::GET, &collapse_slashes(uri), &[], None).await;
+        assert_eq!(doubled.status, single.status, "{uri} answers as its one spelling");
+        assert_eq!(doubled.header("location"), single.header("location"), "{uri}");
+    }
+
+    let root = send_on_port(&app, Method::GET, "/", &[], Some(5275)).await;
+    assert_eq!(root.status, StatusCode::FOUND);
+    assert_eq!(root.header("location"), Some("/admin/"));
+
+    let triple_slash = send_on_port(&app, Method::GET, "///", &[], Some(5275)).await;
+    assert_eq!(triple_slash.status, root.status);
+    assert_eq!(triple_slash.header("location"), root.header("location"));
+}
+
+/// Octo's real web files, with the dashboard on `admin_port` (0 when it shares the main port).
+fn real_files_app(admin_port: u16) -> octo_gate_ticket::Guarded<App> {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let assets = StaticAssets::load(&StaticRoots::resolve(None, None, None, Some(&repo)));
+    AppState::for_tests(AppSettings::default()).map(|state| build(state, &assets, admin_port))
+}
+
+const DASHBOARD_PAGES: [&str; 9] = [
+    "/admin",
+    "/admin/",
+    "/admin/index.html",
+    "/Admin",
+    "///admin",
+    "//admin//index.html",
+    "/dashboard",
+    "/dashboard/",
+    "///dashboard",
+];
+
+#[tokio::test]
+async fn opening_the_dashboard_on_the_main_port_says_it_has_its_own() {
+    let app = real_files_app(5275);
+    let mut page = String::new();
+    for local_port in [Some(8080), None] {
+        for uri in DASHBOARD_PAGES {
+            let r = send_on_port(&app, Method::GET, uri, &[], local_port).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(
+                r.header("content-type"),
+                Some("text/html; charset=utf-8"),
+                "{uri}"
+            );
+            assert_eq!(r.header("cache-control"), Some("no-store"), "{uri}");
+            assert_eq!(
+                r.header("content-security-policy"),
+                Some("frame-ancestors 'self'"),
+                "{uri}"
+            );
+            assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"), "{uri}");
+            page = r.text();
+            assert!(page.contains("The dashboard has its own port"), "{uri}: {page}");
+            assert!(
+                !format!("{page}{:?}", r.headers).contains("5275"),
+                "{uri}: {page}"
+            );
+
+            let head = send_on_port(&app, Method::HEAD, uri, &[], local_port).await;
+            assert_eq!(head.status, r.status, "HEAD {uri}");
+            assert_eq!(head.headers, r.headers, "HEAD {uri}");
+            assert!(head.body.is_empty(), "HEAD {uri}");
+        }
+    }
+
+    let mut loaded = 0;
+    for attribute in ["href=\"", "src=\""] {
+        for rest in page.split(attribute).skip(1) {
+            let url = rest.split('"').next().expect("a closed attribute");
+            let r = send_on_port(&app, Method::GET, url, &[], Some(8080)).await;
+            assert_eq!(r.status, StatusCode::OK, "{url}");
+            loaded += 1;
+        }
+    }
+    assert_eq!(loaded, 8, "{page}");
+}
+
+#[tokio::test]
+async fn every_file_of_the_sign_in_look_answers_on_both_ports() {
+    let split = real_files_app(5275);
+    let shared = real_files_app(0);
+    for (file, content_type) in [
+        ("signin.css", "text/css"),
+        ("signin-light.css", "text/css"),
+        ("signin.js", "text/javascript"),
+        ("grain.png", "image/png"),
+        ("octopus-backlit.svg", "image/svg+xml"),
+    ] {
+        let uri = format!("/brand/{file}");
+        for (app, port) in [(&split, 8080), (&split, 5275), (&shared, 8080)] {
+            let r = send_on_port(app, Method::GET, &uri, &[], Some(port)).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri} on {port}");
+            assert_eq!(r.header("content-type"), Some(content_type), "{uri} on {port}");
+            assert!(r.body.len() < 60 * 1024, "{uri} is {} bytes", r.body.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_main_port_still_refuses_every_other_dashboard_address_with_a_bare_404() {
+    let app = real_files_app(5275);
+    for (method, uri) in [
+        (Method::GET, "/admin/admin.js"),
+        (Method::GET, "/admin/nope"),
+        (Method::GET, "/dashboard/admin.css"),
+        (Method::POST, "/admin"),
+        (Method::POST, "/dashboard/"),
+        (Method::GET, "/api/admin"),
+        (Method::GET, "/api/admin/status"),
+        (Method::HEAD, "/api/admin/status"),
+        (Method::GET, "/api//admin/settings"),
+        (Method::POST, "/api/admin/settings"),
+    ] {
+        let r = send_on_port(&app, method.clone(), uri, &[], Some(8080)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert!(r.headers.is_empty(), "{method} {uri}: {:?}", r.headers);
+        assert!(r.body.is_empty(), "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn the_dashboard_itself_opens_on_its_own_port_and_where_there_is_no_split() {
+    let split = real_files_app(5275);
+    let shared = real_files_app(0);
+    for (app, local_port) in [(&split, Some(5275)), (&shared, Some(8080)), (&shared, None)] {
+        for uri in ["/admin", "/admin/", "/admin/index.html", "///admin"] {
+            for method in [Method::GET, Method::HEAD] {
+                let r = send_on_port(app, method.clone(), uri, &[], local_port).await;
+                assert_eq!(r.status, StatusCode::OK, "{method} {uri} {local_port:?}");
+                assert!(
+                    !r.text().contains("The dashboard has its own port"),
+                    "{method} {uri} {local_port:?}"
+                );
+            }
+        }
+        for uri in ["/dashboard", "/dashboard/", "///dashboard"] {
+            let r = send_on_port(app, Method::GET, uri, &[], local_port).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{uri} {local_port:?}");
+            assert_eq!(r.header("location"), Some("/admin/"), "{uri} {local_port:?}");
+        }
+    }
+    let wrong = send_on_port(&split, Method::GET, "/player/", &[], Some(5275)).await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    assert!(wrong.headers.is_empty() && wrong.body.is_empty());
 }

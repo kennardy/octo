@@ -13,17 +13,23 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a scan notice; the index reads Navidrome over HTTP"
+)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::family_store::FamilyStore;
+use super::family_store::{FamilyStore, Member, SharedLibraries};
+use crate::services::common::MusicFolder;
 use crate::services::library::navidrome_song_list::{combine, each_song, full_path};
 use crate::services::library::navidrome_song_walk::{READER_RETRY_AFTER_DEEP, WalkStep};
 use crate::services::local::ILocalLibraryService;
+use crate::services::own_library::service::{OwnLibraryService, REQUEST_OPEN_WAIT};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One song as the index keeps it (about 80 bytes plus its strings).
@@ -54,6 +60,27 @@ pub struct PlacedFile {
     pub size: u64,
 }
 
+/// How long an unindexed placed file stays remembered before pruning.
+const PLACED_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Maximum number of unindexed placed files kept in memory.
+const MAX_PLACED: usize = 4_096;
+
+struct PlacedEntry {
+    file: PlacedFile,
+    placed_at: Instant,
+}
+
+fn prune_placed(placed: &mut Vec<PlacedEntry>, now: Instant) {
+    placed.retain(|entry| now.saturating_duration_since(entry.placed_at) < PLACED_TTL);
+    if placed.len() > MAX_PLACED {
+        let excess = placed.len() - MAX_PLACED;
+        placed.drain(..excess);
+    }
+}
+
+/// The longest wait between two tries of a first read.
+const FIRST_READ_LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// How often and how patiently the index is read again.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexTiming {
@@ -68,6 +95,9 @@ pub struct IndexTiming {
     /// After a read that read pages and then failed, the timer, the scan notices and a wait for
     /// a file to show leave Navidrome alone this long. A direct `refresh` never waits.
     pub deep_retry: Duration,
+    /// While the index has never been read, try again after this long, then twice as long each
+    /// time, up to [`FIRST_READ_LONGEST_WAIT`].
+    pub first_retry: Duration,
 }
 
 impl Default for IndexTiming {
@@ -78,14 +108,23 @@ impl Default for IndexTiming {
             poll: Duration::from_secs(3),
             max_wait: Duration::from_secs(10 * 60),
             deep_retry: READER_RETRY_AFTER_DEEP.to_std().unwrap_or_default(),
+            first_retry: Duration::from_millis(500),
         }
     }
 }
 
 #[derive(Default)]
-struct Songs {
+pub(crate) struct Songs {
     by_id: HashMap<String, Arc<IndexedSong>>,
     by_path: HashMap<String, Arc<IndexedSong>>,
+    /// Octo's libraries added for admins only, read with the songs.
+    admins_only: Vec<i64>,
+}
+
+impl Songs {
+    pub(crate) fn song(&self, id: &str) -> Option<&IndexedSong> {
+        self.by_id.get(id).map(Arc::as_ref)
+    }
 }
 
 /// Every song's library, read from Navidrome as the admin and kept in memory.
@@ -93,18 +132,25 @@ pub struct LibraryIndex {
     identity: NavidromeIdentityService,
     http: reqwest::Client,
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     songs: RwLock<Arc<Songs>>,
-    placed: Mutex<Vec<PlacedFile>>,
+    placed: Mutex<Vec<PlacedEntry>>,
     refreshed: Mutex<Option<DateTime<Utc>>>,
     /// When the last read failed after reading pages; cleared by a read that succeeds.
     deep_failed: Mutex<Option<Instant>>,
     /// When a read was last tried, whether or not it succeeded.
     tried: Mutex<Option<DateTime<Utc>>>,
     reading: tokio::sync::Mutex<()>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the index reads Navidrome over HTTP"
+    )]
     scan_notice: Arc<Notify>,
     timing: IndexTiming,
     /// Whether to keep reading while Family is off (members still have libraries of their own).
     keep_reading: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Octo's own library store, used directly in Octo mode instead of Navidrome HTTP walks.
+    own_library: RwLock<Option<Arc<OwnLibraryService>>>,
 }
 
 /// One song's JSON from `/api/song`, as the index keeps it.
@@ -186,16 +232,22 @@ fn genres_of(song: &Value) -> Vec<String> {
 }
 
 impl LibraryIndex {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the index reads Navidrome over HTTP"
+    )]
     pub fn new(
         identity: NavidromeIdentityService,
         http: reqwest::Client,
         settings: Arc<SettingsStore>,
         scan_notice: Arc<Notify>,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, identity.clone());
         LibraryIndex {
             identity,
             http,
             settings,
+            music_folder,
             songs: RwLock::new(Arc::new(Songs::default())),
             placed: Mutex::new(Vec::new()),
             refreshed: Mutex::new(None),
@@ -205,7 +257,19 @@ impl LibraryIndex {
             scan_notice,
             timing: IndexTiming::default(),
             keep_reading: RwLock::new(None),
+            own_library: RwLock::new(None),
         }
+    }
+
+    /// Attaches Octo's own library store so Octo mode reads `library.db` directly.
+    pub fn attach_own_library(&self, own: Arc<OwnLibraryService>) {
+        *self.own_library.write() = Some(own);
+    }
+
+    /// Uses the app's shared music folder instead of the one constructed in [`Self::new`].
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
+        self
     }
 
     /// The same index read on another schedule (tests).
@@ -227,14 +291,21 @@ impl LibraryIndex {
     }
 
     /// What the library service notifies when Octo starts a scan.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the index reads Navidrome over HTTP"
+    )]
     pub fn scan_notice(&self) -> Arc<Notify> {
         Arc::clone(&self.scan_notice)
     }
 
-    /// Reads every song from Navidrome now (one read at a time; a second caller waits for the
-    /// first and reads again). Answers how many songs the index holds.
+    /// Reads every song from the active library backend now (one read at a time; a second caller
+    /// waits for the first and reads again). Answers how many songs the index holds.
     pub async fn refresh(&self) -> anyhow::Result<usize> {
         let _reading = self.reading.lock().await;
+        if self.settings.startup_mode().mode() == ServerMode::Octo {
+            return self.refresh_from_own_library().await;
+        }
         let base = self.settings.current().subsonic.url.clone().unwrap_or_default();
         if base.trim().is_empty() {
             anyhow::bail!("Navidrome's address is not set");
@@ -269,9 +340,146 @@ impl LibraryIndex {
         }
         *self.deep_failed.lock() = None;
         let count = songs.by_id.len();
-        self.placed
-            .lock()
-            .retain(|placed| !songs.by_path.contains_key(&placed.path));
+        {
+            let mut placed = self.placed.lock();
+            placed.retain(|entry| !songs.by_path.contains_key(&entry.file.path));
+            prune_placed(&mut placed, Instant::now());
+        }
+        *self.songs.write() = Arc::new(songs);
+        *self.refreshed.lock() = Some(Utc::now());
+        Ok(count)
+    }
+
+    async fn refresh_from_own_library(&self) -> anyhow::Result<usize> {
+        *self.tried.lock() = Some(Utc::now());
+        let own = self.own_library.read().clone();
+        let Some(own) = own else {
+            anyhow::bail!("Octo's library store is not open yet");
+        };
+        let store = own
+            .opened_store(REQUEST_OPEN_WAIT)
+            .await
+            .map_err(|refusal| anyhow::anyhow!(refusal.words()))?;
+        let (rows, admins_only) = store
+            .read(|conn| {
+                let admins_only = conn
+                    .prepare("SELECT lib FROM library WHERE admins_only = 1")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+                let mut stmt = conn.prepare(
+                    "SELECT s.id, s.album_id, s.artist_id, s.album_artist_id, s.lib,
+                            s.explicit_status, l.root, COALESCE(s.rel_path, s.last_rel_path),
+                            s.size, s.genre, s.duration
+                     FROM song s
+                     JOIN library l ON l.lib = s.lib
+                     WHERE s.missing_since IS NULL
+                       AND s.outside_root = 0
+                       AND s.rel_path IS NOT NULL",
+                )?;
+                let list = stmt
+                    .query_map([], |row| {
+                        let id: String = row.get(0)?;
+                        let album_id: String = row.get(1)?;
+                        let artist_id: String = row.get(2)?;
+                        let album_artist_id: String = row.get(3)?;
+                        let lib: i64 = row.get(4)?;
+                        let explicit_status =
+                            super::audio_gate::ExplicitMark::normalize_status(&row.get::<_, String>(5)?)
+                                .to_string();
+                        let root: Vec<u8> = row.get(6)?;
+                        let rel: Vec<u8> = row.get(7)?;
+                        let size: i64 = row.get(8)?;
+                        let genre: String = row.get(9)?;
+                        let duration: f64 = row.get(10)?;
+                        Ok((
+                            id,
+                            album_id,
+                            artist_id,
+                            album_artist_id,
+                            lib,
+                            explicit_status,
+                            String::from_utf8_lossy(&root).into_owned(),
+                            String::from_utf8_lossy(&rel).into_owned(),
+                            size,
+                            genre,
+                            duration,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((list, admins_only))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not read library.db for Family index: {e}"))?;
+
+        let mut songs = Songs {
+            admins_only,
+            ..Songs::default()
+        };
+        for (
+            id,
+            album_id,
+            artist_id,
+            album_artist_id,
+            lib,
+            explicit_status,
+            root_str,
+            rel_str,
+            size,
+            genre,
+            duration,
+        ) in rows
+        {
+            if id.is_empty() {
+                continue;
+            }
+            let relative = rel_str
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            let full = if !root_str.is_empty() {
+                full_path(&combine(&root_str, &relative))
+            } else {
+                relative
+            };
+            let mut artist_ids = Vec::new();
+            for aid in [artist_id, album_artist_id] {
+                if !aid.is_empty() && !artist_ids.contains(&aid) {
+                    artist_ids.push(aid);
+                }
+            }
+            let genres = if genre.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![genre.trim().to_string()]
+            };
+            let song = Arc::new(IndexedSong {
+                id,
+                album_id,
+                artist_ids,
+                library_id: Some(lib),
+                explicit_status,
+                path: full,
+                size: u64::try_from(size.max(0)).unwrap_or(0),
+                genres,
+                duration: if duration.is_finite() && duration > 0.0 {
+                    duration.round().min(f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                },
+            });
+            songs.by_path.insert(song.path.clone(), Arc::clone(&song));
+            songs.by_id.insert(song.id.clone(), song);
+        }
+        *self.deep_failed.lock() = None;
+        let count = songs.by_id.len();
+        {
+            let mut placed = self.placed.lock();
+            placed.retain(|entry| !songs.by_path.contains_key(&entry.file.path));
+            prune_placed(&mut placed, Instant::now());
+        }
         *self.songs.write() = Arc::new(songs);
         *self.refreshed.lock() = Some(Utc::now());
         Ok(count)
@@ -309,6 +517,14 @@ impl LibraryIndex {
         self.len() == 0
     }
 
+    pub(crate) fn snapshot(&self) -> Arc<Songs> {
+        Arc::clone(&*self.songs.read())
+    }
+
+    pub fn song_arc(&self, id: &str) -> Option<Arc<IndexedSong>> {
+        self.songs.read().by_id.get(id).cloned()
+    }
+
     pub fn song(&self, id: &str) -> Option<IndexedSong> {
         self.songs.read().by_id.get(id).map(|song| (**song).clone())
     }
@@ -316,6 +532,16 @@ impl LibraryIndex {
     /// The library a song is in, when the index knows the song.
     pub fn library_of(&self, id: &str) -> Option<i64> {
         self.songs.read().by_id.get(id).and_then(|song| song.library_id)
+    }
+
+    /// Whether `member` sees the shared library `library`. One Octo cannot name is seen only by
+    /// a member who sees every shared library, and one added for admins only by a member it was
+    /// given to by name.
+    pub fn member_sees(&self, member: &Member, library: Option<i64>) -> bool {
+        match &member.shared_libraries {
+            SharedLibraries::All => library.is_none_or(|id| !self.songs.read().admins_only.contains(&id)),
+            SharedLibraries::Ids(ids) => library.is_some_and(|id| ids.contains(&id)),
+        }
     }
 
     /// The library whose songs sit under `folder` (any one of them tells); None when the index
@@ -335,7 +561,7 @@ impl LibraryIndex {
 
     /// The members folder, without a trailing slash.
     pub fn members_path(&self) -> String {
-        super::members_place::resolve(&self.settings, &self.identity)
+        super::members_place::resolve(&self.settings, &self.music_folder)
     }
 
     /// The song whose file is at this full path.
@@ -382,21 +608,26 @@ impl LibraryIndex {
             .placed
             .lock()
             .iter()
-            .filter(|placed| placed.library_id == library_id)
-            .map(|placed| placed.size)
+            .filter(|entry| entry.file.library_id == library_id)
+            .map(|entry| entry.file.size)
             .sum();
         indexed + placed
     }
 
     /// A file Octo just placed in a library, known before Navidrome's next scan is read.
     pub fn note_placed(&self, library_id: i64, path: &str, size: u64) {
+        let now = Instant::now();
         let mut placed = self.placed.lock();
-        placed.retain(|p| p.path != path);
-        placed.push(PlacedFile {
-            library_id,
-            path: path.to_string(),
-            size,
+        placed.retain(|entry| entry.file.path != path);
+        placed.push(PlacedEntry {
+            file: PlacedFile {
+                library_id,
+                path: path.to_string(),
+                size,
+            },
+            placed_at: now,
         });
+        prune_placed(&mut placed, now);
     }
 
     /// The library of a file Octo placed since the last read.
@@ -404,8 +635,15 @@ impl LibraryIndex {
         self.placed
             .lock()
             .iter()
-            .find(|placed| placed.path == path)
-            .map(|placed| placed.library_id)
+            .find(|entry| entry.file.path == path)
+            .map(|entry| entry.file.library_id)
+    }
+
+    /// Forgets any unindexed placed files recorded for a deleted library.
+    pub fn forget_library(&self, library_id: i64) {
+        self.placed
+            .lock()
+            .retain(|entry| entry.file.library_id != library_id);
     }
 
     /// Reads the index now, every [`IndexTiming::every`], and after each scan Octo starts
@@ -415,22 +653,43 @@ impl LibraryIndex {
         token: CancellationToken,
         library: Arc<dyn ILocalLibraryService>,
     ) -> anyhow::Result<()> {
-        self.refresh_logged().await;
+        self.read_first(&token).await;
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + self.timing.every, self.timing.every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
-                _ = ticker.tick() => self.refresh_logged().await,
-                () = self.scan_notice.notified() => {
-                    self.wait_for_scan(&token, library.as_ref()).await;
-                    if token.is_cancelled() {
-                        return Ok(());
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    _ = ticker.tick() => self.refresh_logged().await,
+                    () = self.scan_notice.notified() => {
+                        self.wait_for_scan(&token, library.as_ref()).await;
+                        if token.is_cancelled() {
+                            return Ok(());
+                        }
+                        self.refresh_logged().await;
                     }
-                    self.refresh_logged().await;
+                    () = token.cancelled() => return Ok(()),
                 }
-                () = token.cancelled() => return Ok(()),
             }
+        }
+    }
+
+    /// Reads the index until it has been read once. A member's own songs stay closed until then,
+    /// so a library still opening, or Navidrome not up yet, is asked again soon.
+    async fn read_first(&self, token: &CancellationToken) {
+        let mut wait = self.timing.first_retry;
+        self.refresh_logged().await;
+        while self.wanted() && !self.is_ready() {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = token.cancelled() => return,
+            }
+            self.refresh_logged().await;
+            wait = (wait * 2).min(FIRST_READ_LONGEST_WAIT);
         }
     }
 
@@ -558,6 +817,11 @@ impl ScopeResolver {
         }
     }
 
+    /// Every member's own library id and canonical username.
+    pub fn personal_libraries(&self) -> Vec<(i64, String)> {
+        self.store.personal_libraries()
+    }
+
     /// Every member's own library id.
     pub fn personal_library_ids(&self) -> Vec<i64> {
         self.store
@@ -599,6 +863,19 @@ impl ScopeView {
     /// Whether songs are told apart in this view.
     pub fn apart(&self) -> bool {
         self.apart
+    }
+
+    /// The member whose own library holds this song row, checking `library_id` first, then the
+    /// index / placed-path map / members folder path. Returns `None` for shared songs, `Some("")`
+    /// for pool/kept internal files, and `Some(username)` for a member's own song.
+    pub fn owner_of_row(&self, library_id: Option<i64>, song_id: &str, full: &str) -> Option<String> {
+        if !self.apart {
+            return None;
+        }
+        if let Some(owner) = library_id.and_then(|id| self.owners.get(&id)) {
+            return Some(owner.clone());
+        }
+        self.owner_of(Some(song_id), Some(full))
     }
 
     /// The member whose own library holds this song, from the index, a file Octo just placed,
@@ -653,11 +930,14 @@ fn path_owner_under(members: &str, full: &str) -> Option<String> {
 /// A scope over no Navidrome for tests: Family on or off, and members with their own library
 /// ids. Songs are told apart by path (`/members/<user>/...`) alone.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) fn scope_for_tests(family_on: bool, members: &[(&str, i64)]) -> ScopeResolver {
     use octo_core::family::abilities::Preset;
     use octo_core::settings::AppSettings;
-
-    use super::family_store::{Member, SharedLibraries};
 
     let mut app = AppSettings::default();
     app.family.enabled = family_on;
@@ -701,6 +981,12 @@ pub fn row_full_path(library_path: Option<&str>, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
+
     use super::*;
     use crate::services::family::navidrome_admin::tests::{admin_for, navidrome};
     use crate::services::local::test_support::FakeLocalLibrary;
@@ -708,8 +994,6 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use crate::services::family::family_store::{Member, SharedLibraries};
 
     fn song(id: &str, library: i64, library_path: &str, rel: &str, explicit: &str, size: u64) -> Value {
         json!({
@@ -849,6 +1133,7 @@ mod tests {
             poll: Duration::from_millis(10),
             max_wait: Duration::from_secs(2),
             deep_retry: Duration::from_secs(900),
+            first_retry: Duration::from_millis(10),
         }
     }
 
@@ -890,6 +1175,48 @@ mod tests {
         index.scan_notice().notify_one();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(song_reads(&server).await, 2, "read again after the scan");
+        token.cancel();
+        running.await.expect("joins").expect("stops cleanly");
+    }
+
+    #[tokio::test]
+    async fn a_first_read_that_fails_is_tried_again_soon_and_then_left_to_the_timer() {
+        let server = navidrome().await;
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(3)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_songs(&server, json!([])).await;
+        let (index, settings) = index_for(&server.uri());
+        turn_family(&settings, true);
+        let index = Arc::new(
+            Arc::into_inner(index)
+                .expect("one owner")
+                .with_timing(IndexTiming {
+                    every: Duration::from_secs(3600),
+                    ..fast()
+                }),
+        );
+        let token = CancellationToken::new();
+        let library: Arc<dyn ILocalLibraryService> = Arc::new(FakeLocalLibrary::default());
+        let running = tokio::spawn(Arc::clone(&index).run(token.clone(), library));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !index.is_ready() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("read without waiting for the timer");
+        let reads = song_reads(&server).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            song_reads(&server).await,
+            reads,
+            "nothing is read again before the timer"
+        );
         token.cancel();
         running.await.expect("joins").expect("stops cleanly");
     }
@@ -1194,5 +1521,53 @@ mod tests {
             row_full_path(None, "/members/alex/1.flac"),
             "/members/alex/1.flac"
         );
+    }
+
+    #[test]
+    fn placed_entries_are_pruned_by_ttl_capped_and_forgotten_by_library() {
+        let start = Instant::now();
+        let mut entries = vec![
+            PlacedEntry {
+                file: PlacedFile {
+                    library_id: 1,
+                    path: "/music/old.flac".into(),
+                    size: 10,
+                },
+                placed_at: start,
+            },
+            PlacedEntry {
+                file: PlacedFile {
+                    library_id: 1,
+                    path: "/music/fresh.flac".into(),
+                    size: 20,
+                },
+                placed_at: start + Duration::from_secs(3600),
+            },
+        ];
+        // Advancing forward past PLACED_TTL expires the first entry while keeping the newer one.
+        prune_placed(&mut entries, start + PLACED_TTL + Duration::from_secs(1));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file.path, "/music/fresh.flac");
+
+        // Excess entries above MAX_PLACED drop oldest from the front.
+        let scope = scope_for_tests(true, &[("alex", 10), ("sam", 20)]);
+        let index = scope.index();
+        for i in 0..(MAX_PLACED + 25) {
+            let lib = if i % 2 == 0 { 10 } else { 20 };
+            index.note_placed(lib, &format!("/members/file-{i}.flac"), 1);
+        }
+        assert_eq!(index.placed.lock().len(), MAX_PLACED);
+        assert_eq!(index.placed_library_of("/members/file-0.flac"), None);
+        assert!(
+            index
+                .placed_library_of(&format!("/members/file-{}.flac", MAX_PLACED + 24))
+                .is_some()
+        );
+
+        // forget_library drops only that library's placed rows.
+        index.forget_library(10);
+        let remaining = index.placed.lock();
+        assert!(!remaining.is_empty());
+        assert!(remaining.iter().all(|entry| entry.file.library_id == 20));
     }
 }

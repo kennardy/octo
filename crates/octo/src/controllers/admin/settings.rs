@@ -14,9 +14,10 @@ use octo_core::common::dotnet::{is_blank, ordinal_ignore_case_key, utf16_len};
 use octo_core::common::layout::Layout;
 use octo_core::json::dom::Node;
 use octo_core::settings::{
-    AnimatedArtMode, FamilySettings, FolderStructure, GenreMatchMode, JsonObject, LastFmUserSession,
-    LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, PrefetchScope, PrefetchSettings,
-    SettingsWriteError, SpotiflacSettings, SubsonicSettings,
+    AnimatedArtMode, ArtistInfoSettings, BackupSettings, FamilySettings, FolderStructure, GateSettings,
+    GenreMatchMode, JsonObject, LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings,
+    LyricsSaveTo, OutsideMusic, OwnLibrarySettings, PrefetchScope, PrefetchSettings, RadioSourceSettings,
+    ServerMode, SettingsWriteError, SpotiflacSettings, SubsonicSettings,
 };
 use std::collections::HashSet;
 use tracing::{error, info, warn};
@@ -244,6 +245,7 @@ pub fn render(
             ),
             ("UseLocalStaging", Node::Bool(subsonic.use_local_staging)),
             ("ExplicitFilter", name(subsonic.explicit_filter)),
+            ("OutsideMusic", name(subsonic.outside_music)),
             ("CacheDurationHours", n_num(subsonic.cache_duration_hours)),
             (
                 "EnableExternalPlaylists",
@@ -259,11 +261,19 @@ pub fn render(
             n_str(&raw("Library:DownloadPath").unwrap_or_else(|| "/music".to_string())),
         )]),
     );
-    // Listed so the form pre-fills it and the config-sources table reads its value.
-    doc.insert(
-        "Server".into(),
-        n_obj([("PublicUrl", n_str(&current.server.public_url))]),
-    );
+    // Listed so the form pre-fills it and the config-sources table reads its value. PUT
+    // raw-config writes this document wholesale, so a section missing from the GET is a section
+    // the next plain Save deletes.
+    let mut server_fields = vec![("PublicUrl", n_str(&current.server.public_url))];
+    let mode_in_file = file
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Server"))
+        .and_then(|(_, v)| v.get_ignore_case("Mode"))
+        .is_some();
+    if current.server.mode != ServerMode::Navidrome || mode_in_file {
+        server_fields.push(("Mode", name(current.server.mode)));
+    }
+    doc.insert("Server".into(), n_obj(server_fields));
     // The Updates section as configured now; read when asked, so a save shows at once.
     doc.insert(
         "Updates".into(),
@@ -330,6 +340,10 @@ pub fn render(
                 "AcoustIdUserApiKey",
                 n_str(&mask_secret(Some(&soulseek.acoust_id_user_api_key))),
             ),
+            (
+                "PreferHigherResolution",
+                Node::Bool(soulseek.prefer_higher_resolution),
+            ),
         ]),
     );
     doc.insert(
@@ -369,6 +383,25 @@ pub fn render(
             ("ListenBrainzWeight", n_num(radio.listen_brainz_weight)),
             ("SoundsAlikeWeight", n_num(radio.sounds_alike_weight)),
             ("LearnFromListening", Node::Bool(radio.learn_from_listening)),
+            ("OpenMusicGraph", Node::Bool(radio.open_music_graph)),
+            ("OpenMusicGraphWeight", n_num(radio.open_music_graph_weight)),
+            (
+                "OpenMusicGraphSchedule",
+                n_str(radio.effective_open_music_graph_schedule()),
+            ),
+            (
+                "OpenMusicGraphQuietStart",
+                n_num(RadioSourceSettings::effective_quiet_hour(
+                    radio.open_music_graph_quiet_start,
+                )),
+            ),
+            (
+                "OpenMusicGraphQuietEnd",
+                n_num(RadioSourceSettings::effective_quiet_hour(
+                    radio.open_music_graph_quiet_end,
+                )),
+            ),
+            ("OpenMusicGraphUrl", n_str(&radio.open_music_graph_url)),
         ]),
     );
     let discovery_stations = if raw_config {
@@ -660,6 +693,10 @@ pub fn render(
                 "SubmitExternalPlays",
                 Node::Bool(listen_brainz.submit_external_plays),
             ),
+            (
+                "SubmitLibraryPlays",
+                Node::Bool(listen_brainz.submit_library_plays),
+            ),
             ("UserTokens", mask_tokens(&listen_brainz.user_tokens)),
         ]),
     );
@@ -755,6 +792,69 @@ pub fn render(
                 ("Enabled", Node::Bool(listening.enabled)),
                 ("KeepDays", n_num(listening.effective_keep_days() as i32)),
             ]),
+        );
+    }
+    // Octo's own library is off by default, and listed like Prefetch: once changed or saved.
+    let own = &current.own_library;
+    if *own != OwnLibrarySettings::default() || file.keys().any(|key| key.eq_ignore_ascii_case("OwnLibrary"))
+    {
+        doc.insert(
+            "OwnLibrary".into(),
+            n_obj([
+                ("Enabled", Node::Bool(own.enabled)),
+                ("ScanThreads", n_num(own.scan_threads)),
+                ("QuickScanMinutes", n_num(own.quick_scan_minutes)),
+                ("Watch", Node::Bool(own.watch)),
+                ("ProofRetrySeconds", n_num(own.proof_retry_seconds)),
+                ("WatcherWaitMs", n_num(own.watcher_wait_ms)),
+                ("WatcherCapMs", n_num(own.watcher_cap_ms)),
+                ("RacyWindowMs", n_num(own.racy_window_ms)),
+                ("WatchdogMs", n_num(own.watchdog_ms)),
+                ("ParseDeadlineMs", n_num(own.parse_deadline_ms)),
+                ("AutoImportPlaylists", Node::Bool(own.auto_import_playlists)),
+                ("PlaylistsPath", n_str(&own.playlists_path)),
+                (
+                    "DefaultPlaylistPublicVisibility",
+                    Node::Bool(own.default_playlist_public_visibility),
+                ),
+            ]),
+        );
+    }
+    let gate = &current.gate;
+    if *gate != GateSettings::default() || file.keys().any(|key| key.eq_ignore_ascii_case("Gate")) {
+        doc.insert(
+            "Gate".into(),
+            n_obj([
+                ("PlacementCheckMs", n_num(gate.placement_check_ms)),
+                ("GateProbeStartMs", n_num(gate.gate_probe_start_ms)),
+                ("GateProbeCapMs", n_num(gate.gate_probe_cap_ms)),
+                ("PlayStreakMax", n_num(gate.play_streak_max)),
+                ("ActionPatienceMs", n_num(gate.action_patience_ms)),
+                ("PromiseSaveMs", n_num(gate.promise_save_ms)),
+                ("JournalTickMs", n_num(gate.journal_tick_ms)),
+                ("ConfigWatchdogMs", n_num(gate.config_watchdog_ms)),
+                ("PanicNoteWaitMs", n_num(gate.panic_note_wait_ms)),
+            ]),
+        );
+    }
+    let backup = &current.backup;
+    if *backup != BackupSettings::default() || file.keys().any(|key| key.eq_ignore_ascii_case("Backup")) {
+        doc.insert(
+            "Backup".into(),
+            n_obj([
+                ("SnapshotEnabled", Node::Bool(backup.snapshot_enabled)),
+                ("SnapshotIntervalHours", n_num(backup.snapshot_interval_hours)),
+                ("KeepSnapshots", n_num(backup.keep_snapshots)),
+            ]),
+        );
+    }
+    let artist_info = &current.artist_info;
+    if *artist_info != ArtistInfoSettings::default()
+        || file.keys().any(|key| key.eq_ignore_ascii_case("ArtistInfo"))
+    {
+        doc.insert(
+            "ArtistInfo".into(),
+            n_obj([("PictureBudgetMB", n_num(artist_info.picture_budget_mb))]),
         );
     }
     doc
@@ -1156,6 +1256,19 @@ pub fn validate_spotiflac_token(patch: &JsonObject) -> Option<&'static str> {
     SpotiflacSettings::token_problem(token.trim())
 }
 
+pub fn validate_outside_music(patch: &JsonObject) -> Option<String> {
+    let subsonic = child(patch, "Subsonic")?;
+    let key = key_of(subsonic, "OutsideMusic")?;
+    let text = match subsonic.get(&key)? {
+        Node::String(text) => text.clone(),
+        Node::Number(number) => number.clone(),
+        _ => String::new(),
+    };
+    OutsideMusic::from_setting(&text)
+        .is_none()
+        .then(|| format!("Outside music must be Off, Stream only or Stream and save, not \"{text}\"."))
+}
+
 /// The Prefetch section a save sends: a scope Octo knows, whole numbers in range for the limits
 /// (each is also clamped at read time), and a folder of its own: never the config folder, the
 /// music folder or any folder inside them, where clearing it would delete what is theirs.
@@ -1217,6 +1330,133 @@ pub fn validate_prefetch(
     Ok(None)
 }
 
+/// Checks `OwnLibrary` numeric bounds before saving, so out-of-range values fail loudly instead
+/// of being written to `settings.json` and silently clamped when read.
+pub fn validate_own_library(patch: &JsonObject) -> Result<Option<String>, AppError> {
+    for (name, low, high) in [
+        ("ScanThreads", 1, 6),
+        ("QuickScanMinutes", 0, 1_440),
+        ("ProofRetrySeconds", 5, 600),
+    ] {
+        if let Some(key) = key_of(patch, name)
+            && let Some(value) = get_int(patch.get(&key))?
+            && !(low..=high).contains(&value)
+        {
+            return Ok(Some(format!("{name} must be from {low} to {high}.")));
+        }
+    }
+    if let Some(key) = key_of(patch, "PlaylistsPath")
+        && let Some(Node::String(value)) = patch.get(&key)
+        && !crate::services::playlist_files::glob::valid(value)
+    {
+        return Ok(Some(
+            "PlaylistsPath has a pattern Octo can't read: check its brackets and braces.".to_string(),
+        ));
+    }
+    Ok(None)
+}
+
+/// Checks `Backup` numeric bounds before saving, so out-of-range values fail loudly instead
+/// of being written to `settings.json` and silently clamped when read.
+pub fn validate_backup(patch: &JsonObject) -> Result<Option<String>, AppError> {
+    for (name, low, high) in [
+        (
+            "SnapshotIntervalHours",
+            BackupSettings::MIN_INTERVAL_HOURS,
+            BackupSettings::MAX_INTERVAL_HOURS,
+        ),
+        (
+            "KeepSnapshots",
+            BackupSettings::MIN_KEEP_SNAPSHOTS,
+            BackupSettings::MAX_KEEP_SNAPSHOTS,
+        ),
+    ] {
+        if let Some(key) = key_of(patch, name)
+            && let Some(value) = get_int(patch.get(&key))?
+            && !(low..=high).contains(&value)
+        {
+            return Ok(Some(format!("{name} must be from {low} to {high}.")));
+        }
+    }
+    Ok(None)
+}
+
+pub fn validate_radio_sources(patch: &JsonObject) -> Result<Option<String>, AppError> {
+    if let Some(key) = key_of(patch, "OpenMusicGraphWeight")
+        && let Some(node) = patch.get(&key)
+        && !matches!(node, Node::Null)
+    {
+        let valid = match node {
+            Node::Number(text) => text
+                .parse::<f64>()
+                .ok()
+                .is_some_and(|w| w.is_finite() && (0.0..=3.0).contains(&w)),
+            _ => false,
+        };
+        if !valid {
+            return Ok(Some(
+                "Octo Music Graph weight must be a number from 0 to 3.".to_string(),
+            ));
+        }
+    }
+    if let Some(key) = key_of(patch, "OpenMusicGraphSchedule")
+        && let Some(node) = patch.get(&key)
+        && !matches!(node, Node::Null)
+    {
+        let valid = match node {
+            Node::String(schedule) => {
+                let trimmed = schedule.trim();
+                ["off", "daily", "weekly", "monthly"]
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(trimmed))
+            }
+            _ => false,
+        };
+        if !valid {
+            return Ok(Some(
+                "Automatic update schedule must be off, daily, weekly, or monthly.".to_string(),
+            ));
+        }
+    }
+    for (name, label) in [
+        ("OpenMusicGraphQuietStart", "Quiet hours start"),
+        ("OpenMusicGraphQuietEnd", "Quiet hours end"),
+    ] {
+        if let Some(key) = key_of(patch, name)
+            && let Some(node) = patch.get(&key)
+            && !matches!(node, Node::Null)
+        {
+            let valid = match node {
+                Node::Number(text) => text
+                    .parse::<i32>()
+                    .ok()
+                    .is_some_and(|hour| (0..=23).contains(&hour)),
+                _ => false,
+            };
+            if !valid {
+                return Ok(Some(format!("{label} must be from 0 to 23.")));
+            }
+        }
+    }
+    if let Some(key) = key_of(patch, "OpenMusicGraphUrl")
+        && let Some(node) = patch.get(&key)
+        && !matches!(node, Node::Null)
+    {
+        let Node::String(raw_url) = node else {
+            return Ok(Some(
+                "Catalog update address must be blank or a valid web address.".to_string(),
+            ));
+        };
+        if !is_blank(raw_url)
+            && let Err(message) =
+                crate::services::radio::open_music_graph_radio_source::validate_graph_url(raw_url)
+        {
+            return Ok(Some(message));
+        }
+    }
+    Ok(None)
+}
+
 /// A path with its `.` and `..` parts worked out, without reading the disk.
 fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     let mut out = std::path::PathBuf::new();
@@ -1232,18 +1472,15 @@ fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-/// The folders a Prefetch folder may not be or sit in: the config folder, and the music folder
-/// Octo downloads into (as configured, and as Navidrome's detected one).
+/// The folders a Prefetch folder may not be or sit in: the config folder, the active music folder
+/// Octo downloads into right now, and any music folder saved for the next restart.
 fn taken_folders(state: &AppState) -> Vec<std::path::PathBuf> {
     let mut taken = Vec::new();
     if let Some(config) = state.settings_writer.file_path().parent() {
         taken.push(config.to_path_buf());
     }
-    let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
-    for music in [
-        configured.clone(),
-        state.navidrome_identity.effective_download_path(&configured),
-    ] {
+    let saved = state.settings.raw("Library:DownloadPath").unwrap_or_default();
+    for music in [state.music_folder.current_string(), saved] {
         if !is_blank(&music) {
             taken.push(std::path::PathBuf::from(music));
         }
@@ -1363,10 +1600,28 @@ pub async fn save_settings(
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, &message));
     }
+    if let Some(own_patch) = child(&patch, "OwnLibrary")
+        && let Some(message) = validate_own_library(own_patch)?
+    {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
+    if let Some(backup_patch) = child(&patch, "Backup")
+        && let Some(message) = validate_backup(backup_patch)?
+    {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
+    if let Some(radio_patch) = child(&patch, "RadioSources")
+        && let Some(message) = validate_radio_sources(radio_patch)?
+    {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
     if let Some(spotiflac_patch) = child(&patch, "Spotiflac")
         && let Some(message) = validate_spotiflac_token(spotiflac_patch)
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, message));
+    }
+    if let Some(message) = validate_outside_music(&patch) {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
     }
     if let Some((field, message)) = layout_refusal(&patch, &current.subsonic) {
         let mut answer = JsonObject::new();
@@ -1484,8 +1739,34 @@ pub async fn save_settings(
     // written, and one equal to the environment's leaves the file, so the environment decides it.
     let on_disk = state.settings_writer.load();
     let in_force = effective_document(&state, false);
+    let (saving_lb_token, posted_lb_library_plays) = inspect_listen_brainz_token_save(&patch);
     let mut remove_paths =
         leave_values_to_their_source(&mut patch, &on_disk, &in_force, &current, &state.settings);
+    // When saving a ListenBrainz token for the first time (while settings.json lacks
+    // SubmitLibraryPlays and the environment does not set it), write SubmitLibraryPlays explicitly
+    // so the file records the listener's choice rather than depending on defaults or markers alone.
+    if saving_lb_token
+        && super::settings_file::leaf(&on_disk, "ListenBrainz:SubmitLibraryPlays").is_none()
+        && state
+            .settings
+            .env_value("ListenBrainz:SubmitLibraryPlays")
+            .is_none()
+    {
+        let explicit =
+            posted_lb_library_plays.unwrap_or(Node::Bool(current.listen_brainz.submit_library_plays));
+        let section_key = patch
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("ListenBrainz"))
+            .cloned()
+            .unwrap_or_else(|| "ListenBrainz".to_string());
+        if let Some(Node::Object(section)) = patch.get_mut(&section_key)
+            && !section
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("SubmitLibraryPlays"))
+        {
+            section.insert("SubmitLibraryPlays".into(), explicit);
+        }
+    }
     if mornye.remove_placement {
         remove_paths.push("Spotiflac:Placement".to_string());
     }
@@ -1502,6 +1783,9 @@ pub async fn save_settings(
             // here means whatever comes after the answer sees the save. A file that does not read
             // back keeps the last good settings, and the reader logs why.
             let _ = state.settings.reload_now();
+            if saving_lb_token {
+                state.listen_brainz.clear_all_troubles();
+            }
             let keys: Vec<&str> = patch.keys().map(String::as_str).collect();
             info!(
                 "{} saved settings: {}",
@@ -1547,6 +1831,35 @@ const SERVER_COMPUTED_KEYS: &[&str] = &[
 
 /// The stored heart download list's sources by number, as the settings bind them.
 const HEART_SOURCE_NAMES: [&str; 3] = ["Soulseek", "YouTube", "Lidarr"];
+
+/// Returns `(saving_token, posted_submit_library_plays)` for an incoming admin settings patch.
+fn inspect_listen_brainz_token_save(patch: &JsonObject) -> (bool, Option<Node>) {
+    let Some(Node::Object(section)) = patch
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ListenBrainz"))
+        .map(|(_, v)| v)
+    else {
+        return (false, None);
+    };
+    let has_token = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Token"))
+        .and_then(|(_, v)| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_user_token = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("UserTokens"))
+        .and_then(|(_, v)| v.as_object())
+        .is_some_and(|map| {
+            map.values()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    let posted_library_plays = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SubmitLibraryPlays"))
+        .map(|(_, v)| v.clone());
+    (has_token || has_user_token, posted_library_plays)
+}
 
 /// Leaves each posted value that changes nothing to where it comes from, so a card save never
 /// pins one. Per posted `Section.Key` (credentials and the keys the server works out are left
@@ -1711,6 +2024,26 @@ mod tests {
     }
 
     #[test]
+    fn outside_music_saves_only_what_the_settings_can_read() {
+        for (body, refused) in [
+            (r#"{"Subsonic":{"OutsideMusic":"Sideways"}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":"3"}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":true}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":"Stream only"}}"#, false),
+            (r#"{"subsonic":{"outsidemusic":"Off"}}"#, false),
+            (r#"{"Subsonic":{"OutsideMusic":2}}"#, false),
+            (r#"{"Subsonic":{"Url":"http://nd"}}"#, false),
+        ] {
+            let message = validate_outside_music(&obj(body));
+            assert_eq!(message.is_some(), refused, "{body}: {message:?}");
+        }
+        assert_eq!(
+            validate_outside_music(&obj(r#"{"Subsonic":{"OutsideMusic":"Sideways"}}"#)).as_deref(),
+            Some("Outside music must be Off, Stream only or Stream and save, not \"Sideways\".")
+        );
+    }
+
+    #[test]
     fn validate_prefetch_refuses_a_folder_in_the_config_or_music_folder() {
         let taken = [
             std::path::PathBuf::from("/app/config"),
@@ -1754,6 +2087,47 @@ mod tests {
     }
 
     #[test]
+    fn taken_folders_includes_active_and_pending_music_folders() {
+        let config_dir = tempfile::tempdir().expect("config temp dir");
+        let active_dir = tempfile::tempdir().expect("active music temp dir");
+        let pending_dir = tempfile::tempdir().expect("pending music temp dir");
+        let active = active_dir.path().to_string_lossy().into_owned();
+        let pending = pending_dir.path().to_string_lossy().into_owned();
+        let state = AppState::for_tests_with(
+            octo_core::settings::AppSettings {
+                subsonic: SubsonicSettings {
+                    auto_detect_download_path: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            crate::app::TestServices {
+                config_dir: Some(config_dir.path().to_path_buf()),
+                raw_settings: vec![("Library:DownloadPath".into(), active.clone())],
+                ..Default::default()
+            },
+        );
+        state.settings.set_raw("Library:DownloadPath", Some(&pending));
+
+        let taken = taken_folders(&state);
+        assert!(taken.contains(&active_dir.path().to_path_buf()), "{taken:?}");
+        assert!(taken.contains(&pending_dir.path().to_path_buf()), "{taken:?}");
+
+        for inside in [active_dir.path().join("ahead"), pending_dir.path().join("ahead")] {
+            let folder_json = serde_json::to_string(&inside.to_string_lossy()).expect("json string");
+            let patch = obj(&format!(r#"{{"Folder":{folder_json}}}"#));
+            let refused = validate_prefetch(&patch, &taken, None).unwrap();
+            assert!(
+                refused
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("Folder must be a folder of its own")),
+                "{}: {refused:?}",
+                inside.display()
+            );
+        }
+    }
+
+    #[test]
     fn validate_prefetch_takes_known_scopes_and_limits_in_range() {
         assert_eq!(
             validate_prefetch_alone(&obj(r#"{"Scope":"All","Count":10,"AtOnce":1,"CacheGb":2000}"#)).unwrap(),
@@ -1781,6 +2155,210 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn validate_own_library_rejects_out_of_range_values_and_accepts_bounds() {
+        assert_eq!(
+            validate_own_library(&obj(
+                r#"{"ScanThreads":1,"QuickScanMinutes":0,"ProofRetrySeconds":5}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_own_library(&obj(
+                r#"{"ScanThreads":6,"QuickScanMinutes":1440,"ProofRetrySeconds":600}"#
+            ))
+            .unwrap(),
+            None
+        );
+        for (bad, message) in [
+            (r#"{"ScanThreads":0}"#, "ScanThreads must be from 1 to 6."),
+            (r#"{"ScanThreads":16}"#, "ScanThreads must be from 1 to 6."),
+            (
+                r#"{"QuickScanMinutes":-1}"#,
+                "QuickScanMinutes must be from 0 to 1440.",
+            ),
+            (
+                r#"{"QuickScanMinutes":1441}"#,
+                "QuickScanMinutes must be from 0 to 1440.",
+            ),
+            (
+                r#"{"ProofRetrySeconds":1}"#,
+                "ProofRetrySeconds must be from 5 to 600.",
+            ),
+            (
+                r#"{"ProofRetrySeconds":601}"#,
+                "ProofRetrySeconds must be from 5 to 600.",
+            ),
+        ] {
+            assert_eq!(
+                validate_own_library(&obj(bad)).unwrap().as_deref(),
+                Some(message),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_backup_rejects_out_of_range_values_and_accepts_bounds() {
+        assert_eq!(
+            validate_backup(&obj(r#"{"SnapshotIntervalHours":1,"KeepSnapshots":1}"#)).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_backup(&obj(r#"{"SnapshotIntervalHours":168,"KeepSnapshots":90}"#)).unwrap(),
+            None
+        );
+        for (bad, message) in [
+            (
+                r#"{"SnapshotIntervalHours":0}"#,
+                "SnapshotIntervalHours must be from 1 to 168.",
+            ),
+            (
+                r#"{"SnapshotIntervalHours":169}"#,
+                "SnapshotIntervalHours must be from 1 to 168.",
+            ),
+            (r#"{"KeepSnapshots":0}"#, "KeepSnapshots must be from 1 to 90."),
+            (r#"{"KeepSnapshots":91}"#, "KeepSnapshots must be from 1 to 90."),
+        ] {
+            assert_eq!(
+                validate_backup(&obj(bad)).unwrap().as_deref(),
+                Some(message),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_radio_sources_checks_open_music_graph_schedule_quiet_hours_weight_and_url() {
+        assert_eq!(
+            validate_radio_sources(&obj(
+                r#"{"OpenMusicGraphWeight":1.5,"OpenMusicGraphSchedule":"weekly","OpenMusicGraphQuietStart":0,"OpenMusicGraphQuietEnd":23,"OpenMusicGraphUrl":"https://graph.example.org/v1.octograph"}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(
+                r#"{"OpenMusicGraphWeight":0,"OpenMusicGraphSchedule":"OFF","OpenMusicGraphUrl":""}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphWeight":3.0,"OpenMusicGraphUrl":null}"#)).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphWeight":null}"#)).unwrap(),
+            None
+        );
+
+        for bad_weight in [
+            r#"{"OpenMusicGraphWeight":-0.1}"#,
+            r#"{"OpenMusicGraphWeight":3.1}"#,
+            r#"{"OpenMusicGraphWeight":"1.5"}"#,
+            r#"{"OpenMusicGraphWeight":true}"#,
+            r#"{"OpenMusicGraphWeight":1e500}"#,
+        ] {
+            assert_eq!(
+                validate_radio_sources(&obj(bad_weight)).unwrap().as_deref(),
+                Some("Octo Music Graph weight must be a number from 0 to 3."),
+                "{bad_weight}"
+            );
+        }
+
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphSchedule":"hourly"}"#))
+                .unwrap()
+                .as_deref(),
+            Some("Automatic update schedule must be off, daily, weekly, or monthly.")
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphQuietStart":-1}"#))
+                .unwrap()
+                .as_deref(),
+            Some("Quiet hours start must be from 0 to 23.")
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphQuietEnd":24}"#))
+                .unwrap()
+                .as_deref(),
+            Some("Quiet hours end must be from 0 to 23.")
+        );
+
+        for bad_url in [
+            r#"{"OpenMusicGraphUrl":"ftp://example.org/graph.octograph"}"#,
+            r#"{"OpenMusicGraphUrl":"file:///etc/passwd"}"#,
+            r#"{"OpenMusicGraphUrl":"not-a-url"}"#,
+            r#"{"OpenMusicGraphUrl":"http://169.254.169.254/latest/meta-data/"}"#,
+            r#"{"OpenMusicGraphUrl":"http://metadata.google.internal/computeMetadata/v1/"}"#,
+            r#"{"OpenMusicGraphUrl":"http://[fd00:ec2::254]/latest/meta-data/"}"#,
+            r#"{"OpenMusicGraphUrl":"http://0.0.0.0/graph.octograph"}"#,
+            r#"{"OpenMusicGraphUrl":"http://user:pass@example.org/graph.octograph"}"#,
+        ] {
+            let msg = validate_radio_sources(&obj(bad_url))
+                .unwrap()
+                .expect("bad url rejected");
+            let lower = msg.to_ascii_lowercase();
+            assert!(!lower.contains("openmusicgraph"), "{bad_url}: {msg}");
+            assert!(!lower.contains("http"), "{bad_url}: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_and_post_settings_normalize_and_validate_open_music_graph() {
+        use super::super::test_app::{admin_write, app, get};
+        use axum::http::Method;
+
+        let mut settings = octo_core::settings::AppSettings::default();
+        settings.radio_sources.open_music_graph_schedule = "  DAILY ".to_string();
+        settings.radio_sources.open_music_graph_quiet_start = 99;
+        settings.radio_sources.open_music_graph_quiet_end = 24;
+        let state = AppState::for_tests(settings);
+        let router = app((*state).clone());
+
+        let reply = get(&router, "/api/admin/settings").await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        let doc = reply.json();
+        let radio = &doc["RadioSources"];
+        assert_eq!(radio["OpenMusicGraphSchedule"], "daily");
+        assert_eq!(radio["OpenMusicGraphQuietStart"], 23);
+        assert_eq!(radio["OpenMusicGraphQuietEnd"], 23);
+
+        let mut invalid_sched = octo_core::settings::AppSettings::default();
+        invalid_sched.radio_sources.open_music_graph_schedule = "hourly".to_string();
+        let state2 = AppState::for_tests(invalid_sched);
+        let reply2 = get(&app((*state2).clone()), "/api/admin/settings").await;
+        assert_eq!(reply2.json()["RadioSources"]["OpenMusicGraphSchedule"], "weekly");
+
+        let bad_weight = admin_write(
+            &router,
+            Method::POST,
+            "/api/admin/settings",
+            Some(r#"{"RadioSources":{"OpenMusicGraphWeight":4.5}}"#),
+        )
+        .await;
+        assert_eq!(bad_weight.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_weight.json()["error"],
+            "Octo Music Graph weight must be a number from 0 to 3."
+        );
+
+        let bad_url = admin_write(
+            &router,
+            Method::POST,
+            "/api/admin/settings",
+            Some(r#"{"RadioSources":{"OpenMusicGraphUrl":"http://169.254.169.254/latest/meta-data/"}}"#),
+        )
+        .await;
+        assert_eq!(bad_url.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_url.json()["error"],
+            "That catalog update address is not allowed."
+        );
     }
 
     #[test]
@@ -1976,7 +2554,8 @@ mod tests {
         settings.subsonic.folder_template = albums.to_string();
         settings.subsonic.folder_template_singles = singles.to_string();
         settings.subsonic.folder_template_compilations = compilations.to_string();
-        let reply = get(&app(AppState::for_tests(settings)), "/api/admin/settings").await;
+        let state = AppState::for_tests(settings);
+        let reply = get(&app((*state).clone()), "/api/admin/settings").await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         let document = reply.json();
         let subsonic = &document["Subsonic"];
@@ -2007,10 +2586,11 @@ mod tests {
         let store = SettingsStore::from_env(vec![("Admin__SignIn".into(), "off".into())], Some(path));
 
         let mut state = AppState::for_tests(octo_core::settings::AppSettings::default());
-        Arc::get_mut(&mut state.inner)
+        state
+            .services_mut()
             .expect("nothing else holds the test state yet")
             .settings = Arc::new(store);
-        let reply = get(&app(state), "/api/admin/settings").await;
+        let reply = get(&app((*state).clone()), "/api/admin/settings").await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         let document = reply.json();
         let line = document["_meta"]["LayoutCapsProblem"]

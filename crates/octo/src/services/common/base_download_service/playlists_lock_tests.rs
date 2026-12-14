@@ -2,6 +2,12 @@
 //! moved songs in the playlists take the same lock, so neither writes over the other's change to
 //! a playlist file.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,7 +151,7 @@ fn track(path: &str, artist: &str, album: &str, title: &str, number: u32) {
     file.set_performers(&[artist.to_string()]);
     file.set_album_artists(&[artist.to_string()]);
     file.set_track(number);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     std::fs::File::options()
         .write(true)
         .open(path)

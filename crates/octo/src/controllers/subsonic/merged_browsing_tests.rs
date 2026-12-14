@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
 use octo_core::settings::AppSettings;
@@ -39,10 +40,15 @@ fn xml(body: &str) -> ResponseTemplate {
 struct FakeDeezer {
     /// Every path the catalog was asked for.
     calls: Arc<Mutex<Vec<String>>>,
+    /// While set, the catalog answers nothing until it is cleared.
+    held: Arc<AtomicBool>,
 }
 
 impl Respond for FakeDeezer {
     fn respond(&self, request: &MockRequest) -> ResponseTemplate {
+        while self.held.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let path = request.url.path().to_string();
         let query = query_of(request);
         let q = query.get("q").cloned().unwrap_or_default();
@@ -59,12 +65,32 @@ impl Respond for FakeDeezer {
                 r#"{"data":[{"id":30,"title":"Nightcore","record_type":"album","nb_tracks":3,"artist":{"name":"Nightcore"}}]}"#,
             );
         }
+        if path.starts_with("/search/album") && q.contains("Numbering Album") {
+            return json(
+                r#"{"data":[{"id":50,"title":"Numbering Album","record_type":"album","nb_tracks":8,"artist":{"name":"Test Artist"}}]}"#,
+            );
+        }
         if path.starts_with("/search/album") && q.contains("Multidisc Album") {
             return json(
                 r#"{"data":[{"id":40,"title":"Multidisc Album","record_type":"album","nb_tracks":8,"artist":{"name":"Test Artist"}}]}"#,
             );
         }
         match path.as_str() {
+            "/album/50" => json(
+                r#"{"id":50,"title":"Numbering Album","release_date":"2001-01-01","artist":{"name":"Test Artist"}}"#,
+            ),
+            "/album/50/tracks" => json(
+                r#"{"total":8,"data":[
+                  {"title":"Alpha","duration":100,"track_position":1,"disk_number":1},
+                  {"title":"Beta","duration":100,"track_position":2,"disk_number":1},
+                  {"title":"Gamma","duration":100,"track_position":3,"disk_number":1},
+                  {"title":"Delta","duration":100,"track_position":4,"disk_number":1},
+                  {"title":"Theme","duration":100,"track_position":5,"disk_number":1},
+                  {"title":"Theme","duration":100,"track_position":7,"disk_number":1},
+                  {"title":"Echo","duration":100,"track_position":1,"disk_number":2},
+                  {"title":"Mismatch","duration":100,"track_position":2,"disk_number":2}
+                ]}"#,
+            ),
             "/album/40" => json(
                 r#"{"id":40,"title":"Multidisc Album","release_date":"2001-01-01","artist":{"name":"Test Artist"}}"#,
             ),
@@ -193,6 +219,21 @@ impl Respond for FakeNavidrome {
         {
             return multidisc_library_album(id);
         }
+        if path.ends_with("/rest/getAlbum") && query.get("id").map(String::as_str) == Some("al-num") {
+            return json(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","album":{
+                  "id":"al-num","name":"Numbering Album","artist":"Test Artist","songCount":7,
+                  "song":[
+                    {"id":"n-alpha","title":"Alpha","track":1,"duration":100},
+                    {"id":"n-beta","title":"Beta","track":9,"duration":100},
+                    {"id":"n-gamma","title":"Gamma","duration":100},
+                    {"id":"n-zeta","title":"Zeta","track":0,"duration":100},
+                    {"id":"n-mis","title":"Mismatch","discNumber":1,"duration":100},
+                    {"id":"n-theme","title":"Theme","track":null,"duration":100},
+                    {"id":"n-echo","title":"Echo","duration":100}
+                  ]}}}"#,
+            );
+        }
         if path.ends_with("/rest/getAlbum") && query.get("id").map(String::as_str) == Some("al-nc") {
             return json(
                 r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","album":{
@@ -251,7 +292,7 @@ impl Respond for FakeNavidrome {
 
 /// The app over the fake Navidrome, its catalog over the fake Deezer.
 struct Merged {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     deezer: FakeDeezer,
     navidrome: FakeNavidrome,
     _servers: (MockServer, MockServer, Option<MockServer>),
@@ -318,6 +359,40 @@ impl Merged {
         reply.json()
     }
 
+    /// `getAlbum`'s answer once its fill-in has come, asking again while the page says it is
+    /// still coming, as the web player does.
+    async fn album_json(&self, uri: &str) -> Value {
+        let mut answer = self.json(uri).await;
+        for _ in 0..500 {
+            if answer["subsonic-response"]["album"]["octoFillInPending"] != true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            answer = self.json(uri).await;
+        }
+        answer
+    }
+
+    /// `getAlbum`'s reply in either format once its fill-in has come, asking again while the
+    /// page says it is still coming.
+    async fn album_reply(&self, uri: &str) -> Reply {
+        let mut reply = self.get(uri).await;
+        for _ in 0..500 {
+            if !reply.text().contains("octoFillInPending") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            reply = self.get(uri).await;
+        }
+        reply
+    }
+
+    async fn album_xml(&self, uri: &str) -> XElement {
+        let reply = self.album_reply(uri).await;
+        XElement::parse(&reply.text())
+            .unwrap_or_else(|e| panic!("{uri} is not XML ({e:?}): {}", reply.text()))
+    }
+
     async fn xml(&self, uri: &str) -> XElement {
         let reply = self.get(uri).await;
         XElement::parse(&reply.text())
@@ -350,11 +425,13 @@ async fn get_album_xml_carries_the_same_merged_songs_as_json() {
     let fixture = Merged::new().await;
 
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
         .await;
     let json_songs = names(&json["subsonic-response"]["album"]["song"], "title");
 
-    let response = fixture.get(&format!("/rest/getAlbum.view?{AUTH}&id=al-1")).await;
+    let response = fixture
+        .album_reply(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
     assert_eq!(response.media_type().as_deref(), Some("application/xml"));
     let xml = XElement::parse(&response.text()).expect("XML");
     let album = child(&xml, "album");
@@ -372,10 +449,38 @@ async fn get_album_xml_carries_the_same_merged_songs_as_json() {
 }
 
 #[tokio::test]
+async fn get_album_waits_for_a_catalog_that_answers_late() {
+    let fixture = Merged::new().await;
+    let uri = format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1");
+    fixture.deezer.held.store(true, Ordering::SeqCst);
+
+    let early = fixture.json(&uri).await;
+    assert_eq!(early["subsonic-response"]["album"]["octoFillInPending"], true);
+    assert_eq!(
+        early["subsonic-response"]["album"]["song"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    fixture.deezer.held.store(false, Ordering::SeqCst);
+    let full = fixture.album_json(&uri).await;
+    assert_eq!(
+        names(&full["subsonic-response"]["album"]["song"], "title"),
+        ["One", "Two", "Three", "Four"]
+    );
+    let xml = fixture
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
+    assert_eq!(children(child(&xml, "album"), "song").len(), 4);
+}
+
+#[tokio::test]
 async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
     let fixture = Merged::new().await;
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-md-full"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-md-full"))
         .await;
     let album = &json["subsonic-response"]["album"];
     assert_eq!(
@@ -414,7 +519,7 @@ async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
 async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
     let fixture = Merged::new().await;
     let uri = format!("/rest/getAlbum.view?{AUTH}&id=al-md-partial");
-    let json = fixture.json(&format!("{uri}&f=json")).await;
+    let json = fixture.album_json(&format!("{uri}&f=json")).await;
     let album = &json["subsonic-response"]["album"];
     let songs = album["song"].as_array().unwrap();
     let ids = names(&album["song"], "id");
@@ -434,7 +539,7 @@ async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
     assert_eq!(songs[5]["discNumber"], 2);
     assert_eq!(songs[5]["track"], 1);
 
-    let xml = fixture.xml(&uri).await;
+    let xml = fixture.album_xml(&uri).await;
     let album = child(&xml, "album");
     let songs = children(album, "song");
     let xml_ids: Vec<_> = songs.iter().map(|song| song.attribute("id").unwrap()).collect();
@@ -445,12 +550,92 @@ async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
     assert_eq!(album.attribute("duration"), Some("800"));
 }
 
+async fn numbering_songs(fixture: &Merged) -> HashMap<String, Value> {
+    let json = fixture
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
+        .await;
+    json["subsonic-response"]["album"]["song"]
+        .as_array()
+        .expect("songs")
+        .iter()
+        .map(|song| (song["id"].as_str().unwrap_or_default().to_string(), song.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn get_album_numbers_an_owned_song_without_a_track_as_the_album_does_in_json_and_xml() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert_eq!(songs["n-gamma"]["track"], 3);
+    assert_eq!(songs["n-gamma"]["isExternal"], false);
+    assert_eq!(songs["n-theme"]["track"], 5);
+    assert_eq!(songs["n-echo"]["track"], 1);
+    assert_eq!(songs["n-echo"]["discNumber"], 2);
+
+    let xml = fixture
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-num"))
+        .await;
+    let rows = children(child(&xml, "album"), "song");
+    let row = |id: &str| {
+        *rows
+            .iter()
+            .find(|song| song.attribute("id") == Some(id))
+            .unwrap_or_else(|| panic!("no {id}"))
+    };
+    assert_eq!(row("n-gamma").attribute("track"), Some("3"));
+    assert_eq!(row("n-echo").attribute("track"), Some("1"));
+    assert_eq!(row("n-echo").attribute("discNumber"), Some("2"));
+    let ids: Vec<_> = rows.iter().map(|song| song.attribute("id").unwrap()).collect();
+    assert_eq!(ids[..2], ["n-alpha", "n-gamma"]);
+    assert_eq!(ids[3..], ["n-theme", "n-beta", "n-zeta", "n-mis", "n-echo"]);
+}
+
+#[tokio::test]
+async fn get_album_keeps_the_number_an_owned_song_has_when_the_catalog_disagrees() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert_eq!(songs["n-beta"]["track"], 9);
+    assert_eq!(songs["n-alpha"]["track"], 1);
+}
+
+#[tokio::test]
+async fn get_album_puts_an_unpaired_unnumbered_song_after_the_numbered_ones_of_its_disc() {
+    let fixture = Merged::new().await;
+    let json = fixture
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
+        .await;
+    let ids = names(&json["subsonic-response"]["album"]["song"], "id");
+    assert_eq!(ids[0], "n-alpha");
+    assert_eq!(ids[1], "n-gamma");
+    assert_eq!(ids[3], "n-theme");
+    assert_eq!(ids[4], "n-beta");
+    assert_eq!(ids[5..7], ["n-zeta", "n-mis"]);
+    assert_eq!(ids[7], "n-echo");
+    assert_eq!(ids.len(), 8);
+}
+
+#[tokio::test]
+async fn get_album_gives_no_number_from_the_wrong_disc() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert!(songs["n-mis"].get("track").is_none());
+    assert_eq!(songs["n-mis"]["discNumber"], 1);
+}
+
+#[tokio::test]
+async fn get_album_numbers_a_recording_the_album_lists_twice_by_its_first_position() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert_eq!(songs["n-theme"]["track"], 5);
+    assert_eq!(songs.values().filter(|song| song["title"] == "Theme").count(), 1);
+}
+
 #[tokio::test]
 async fn get_album_leaves_an_album_alone_when_the_catalog_album_only_shares_its_name() {
     let fixture = Merged::new().await;
 
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-nc"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-nc"))
         .await;
     let album = &json["subsonic-response"]["album"];
 
@@ -475,7 +660,7 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     let fixture = Merged::new().await;
 
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
         .await;
     let songs: HashMap<String, Value> = json["subsonic-response"]["album"]["song"]
         .as_array()
@@ -514,7 +699,7 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     // An app that hides songs without a size (Amperfy) is given one for each outside song,
     // and the library's sizes are left as they are.
     let amperfy = fixture
-        .xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1&c=Amperfy"))
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1&c=Amperfy"))
         .await;
     for song in children(child(&amperfy, "album"), "song") {
         match song.attribute("title") {
@@ -528,7 +713,9 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     }
 
     // XML says the same.
-    let xml = fixture.xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1")).await;
+    let xml = fixture
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
     let rows: HashMap<String, &XElement> = children(child(&xml, "album"), "song")
         .into_iter()
         .map(|s| (s.attribute("title").unwrap_or_default().to_string(), s))
@@ -561,7 +748,9 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
 async fn get_album_xml_writes_lists_and_objects_the_open_subsonic_way() {
     let fixture = Merged::new().await;
 
-    let xml = fixture.xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1")).await;
+    let xml = fixture
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
     let album = child(&xml, "album");
     let songs = children(album, "song");
     let one = songs

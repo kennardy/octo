@@ -37,7 +37,12 @@ use octo_core::common::{Clock, SongIdentity};
 use octo_core::models::domain::Song;
 use parking_lot::{Mutex, RwLock};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
-use tokio::sync::{Mutex as TokioMutex, Notify, OwnedMutexGuard};
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
+use tokio::sync::Notify;
+use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -55,8 +60,8 @@ use crate::services::common::acquisition_tracker::{AcquisitionEnd, AcquisitionTr
 use crate::services::family::family_playlist_store::FamilyPlaylistStore;
 use crate::services::family::library_index::ScopeResolver;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::navidrome_playlist_api::{PlaylistInfo, SongFacts, TrackFacts};
-use crate::services::library::{NavidromePlaylistApi, NavidromeSongPathResolver};
 use crate::services::local::{DownloadHistoryService, ILocalLibraryService, ParsedExternalId};
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -227,7 +232,7 @@ pub trait HeldNavidrome: Send + Sync {
 
 /// Navidrome's native API as the admin.
 pub struct AdminNavidrome {
-    pub api: Arc<NavidromePlaylistApi>,
+    pub api: Arc<dyn LibraryApi>,
 }
 
 #[async_trait]
@@ -324,7 +329,7 @@ pub trait HeldLibrary: Send + Sync {
 /// The real library seam.
 pub struct AppHeldLibrary {
     pub local: Arc<dyn ILocalLibraryService>,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub scope: ScopeResolver,
     pub metadata: Arc<dyn IMusicMetadataService>,
     pub history: Arc<DownloadHistoryService>,
@@ -333,6 +338,8 @@ pub struct AppHeldLibrary {
 #[async_trait]
 impl HeldLibrary for AppHeldLibrary {
     async fn own_version_path(&self, owner: &str, provider: &str, external_id: &str) -> Option<String> {
+        // Non-waiting mappings read: while mappings are loading or failed, returns None at once so
+        // the binder falls back and tries again on the next sync.
         self.local
             .get_local_path_for_external_song_as(Some(owner), provider, external_id)
             .await
@@ -344,6 +351,8 @@ impl HeldLibrary for AppHeldLibrary {
 
     async fn downloaded_from(&self, library_id: &str) -> Option<(String, String)> {
         let path = self.scope.index().song(library_id).map(|song| song.path);
+        // Non-waiting mappings read: while mappings are loading or failed, returns empty and falls
+        // through to download history.
         let mapped = self.local.get_mappings().await.into_iter().find(|mapping| {
             mapping.local_subsonic_id.as_deref() == Some(library_id)
                 || path.as_deref().is_some_and(|path| mapping.local_path == path)
@@ -657,6 +666,10 @@ pub(crate) enum Park {
 
 /// A parked point: told when a task reaches it, and the signal it waits for.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 type ParkSlot = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
@@ -695,6 +708,10 @@ pub struct HeldPlaylists {
     last_gone_sweep: Mutex<Option<DateTime<Utc>>>,
     /// Whether an unreadable `gone/kept-since.json` was warned about.
     kept_since_warned: std::sync::atomic::AtomicBool,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     flush_wanted: Notify,
     binder: Binder,
     #[cfg(test)]
@@ -1143,6 +1160,11 @@ impl HeldPlaylists {
             gone_running: Mutex::new(HashSet::new()),
             last_gone_sweep: Mutex::new(None),
             kept_since_warned: std::sync::atomic::AtomicBool::new(false),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             flush_wanted: Notify::new(),
             binder: Binder::default(),
             #[cfg(test)]
@@ -2754,9 +2776,15 @@ impl HeldPlaylists {
             self.attach_pass(None, listing).await;
         }
         loop {
-            tokio::select! {
-                () = stopping.cancelled() => break,
-                () = self.flush_wanted.notified() => {}
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's own wake, awaited at its top holding nothing"
+            )]
+            {
+                tokio::select! {
+                    () = stopping.cancelled() => break,
+                    () = self.flush_wanted.notified() => {}
+                }
             }
             self.flush().await;
         }
@@ -3020,6 +3048,11 @@ impl HeldPlaylists {
 impl HeldPlaylists {
     /// Parks the next task that reaches `at`: the first channel resolves once it is there, and it
     /// goes on when the second is sent to (or dropped).
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     pub(crate) fn park_at(
         &self,
         at: Park,

@@ -16,14 +16,14 @@ use crate::services::library::library_action_journal::{DeniedSource, action_name
 use crate::services::library::library_action_quarantine::QuarantinedSidecar;
 use crate::services::library::library_action_test_support::slash_root;
 use crate::services::library::{
-    LibraryActionEntry, LibraryActionJournal, LibraryActionState, NoticeQueue, NoticeState, PathSource,
-    QuarantineManifest,
+    LibraryActionEntry, LibraryActionJournal, NoticeQueue, NoticeState, PathSource, QuarantineManifest,
+    StoredActionState,
 };
 
 /// The dashboard over a temporary music folder, library actions on (or rehearsing), and the
 /// admin on the allowed list or not; the dashboard's policy gives the same answers either way.
 struct Dashboard {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     root: PathBuf,
     _dir: tempfile::TempDir,
@@ -53,7 +53,7 @@ impl Dashboard {
             },
         );
         Dashboard {
-            app: app(state.clone()),
+            app: app((*state).clone()),
             state,
             root,
             _dir: dir,
@@ -117,7 +117,7 @@ fn trashed(root: &Path, id: &str, with_lyrics: bool) -> (LibraryActionEntry, Pat
         source_path: Some(slash_root(&original)),
         quarantine_path: Some(slash_root(&trashed)),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Removed.".to_string()),
         dry_run: false,
         via: None,
@@ -127,6 +127,7 @@ fn trashed(root: &Path, id: &str, with_lyrics: bool) -> (LibraryActionEntry, Pat
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     };
     (entry, original, trashed)
 }
@@ -226,7 +227,7 @@ fn mp3_titled(path: &Path, title: &str, album: &str) {
     file.set_title(Some(title));
     file.set_album(Some(album));
     file.set_album_artists(&["Massive Attack".to_string()]);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn title_of(path: &Path) -> Option<String> {
@@ -287,7 +288,7 @@ fn replaced_by(
         source_path: Some(slash_root(&song)),
         quarantine_path: Some(slash_root(&old)),
         resolution: Some(PathSource::NativeApi),
-        state: LibraryActionState::Applied,
+        state: StoredActionState::Applied,
         detail: Some("Replaced with nd.mp3.".to_string()),
         dry_run: false,
         via: None,
@@ -297,6 +298,7 @@ fn replaced_by(
         copy: false,
         download_allowed: false,
         denied_source: None,
+        ..Default::default()
     };
     (entry, song, old)
 }

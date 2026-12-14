@@ -17,7 +17,7 @@ const UPGRADE_QUEUE: &str = "services/library/upgrade_queue.rs";
 const VIEW_FILE: &str = "subsonic_response_builder/library_actions.rs";
 
 /// The files that resolve a run's policy (`for_run(`).
-const RESOLVERS: [&str; 24] = [
+const RESOLVERS: [&str; 26] = [
     "controllers/admin/health.rs",
     "controllers/admin/health_versions.rs",
     "controllers/admin/trash.rs",
@@ -39,6 +39,8 @@ const RESOLVERS: [&str; 24] = [
     "services/library/quality_upgrade_worker.rs",
     "services/library/duplicate_scan_worker.rs",
     "services/library/notice_playlist_worker.rs",
+    "services/library/song_fix_service.rs",
+    "services/manage/attention/app_host.rs",
     "services/common/base_download_service/mod.rs",
     "services/lidarr/lidarr_heart_acquisition_service.rs",
     "services/health/keep_marks.rs",

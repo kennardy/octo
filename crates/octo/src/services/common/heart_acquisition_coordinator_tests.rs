@@ -656,21 +656,27 @@ async fn only_one_played_song_waits_and_a_skipped_one_can_be_asked_for_again() {
 #[tokio::test]
 async fn a_heart_goes_before_a_waiting_play_and_upgrades_one_it_joins() {
     let queue = new_queue();
-    with_tracker(
+    let coordinator = with_tracker(
         play_settings(true, false, Vec::new()),
         queue.clone(),
         Arc::new(FakeLidarr::default()),
         None,
-    )
-    .queue_play("soulseek", "played", None, None, None);
+    );
+    coordinator.queue_play("soulseek", "played", None, None, None);
     let _ = queue.enqueue(
         "soulseek", "hearted", true, false, true, None, true, None, false, None,
     );
-    assert_eq!(next_queued(&queue).await.expect("queued").external_id, "hearted");
+    let first = next_queued(&queue).await.expect("queued");
+    assert_eq!(first.external_id, "played");
+    queue.release(&first);
+    let second = next_queued(&queue).await.expect("queued");
+    assert_eq!(second.external_id, "hearted");
+    queue.release(&second);
 
+    coordinator.queue_play("soulseek", "played-joined", None, None, None);
     let _ = queue.enqueue(
         "soulseek",
-        "played",
+        "played-joined",
         true,
         false,
         true,
@@ -734,16 +740,23 @@ async fn a_dropped_play_never_strands_a_heart() {
     );
     let heart = heart.lock().clone().expect("the heart was queued");
 
-    // The heart has its own request, queued and taken first, not a released play's.
+    // The play for A dispatches first; once released, the heart for B dispatches cleanly on its
+    // own request rather than being stranded by the skipped play.
+    let first = next_queued(&queue).await.expect("queued");
+    assert_eq!(first.external_id, "A");
+    queue.release(&first);
+
     let next = next_queued(&queue).await.expect("queued");
-    if next.external_id == "B" {
-        queue.release(&next);
-        next.completion.try_set_result("/music/b.flac");
-    }
-    let path = tokio::time::timeout(Duration::from_secs(2), heart.wait())
-        .await
-        .expect("in time")
-        .expect("downloaded");
+    assert_eq!(next.external_id, "B");
+    queue.release(&next);
+    next.completion.try_set_result("/music/b.flac");
+    let path = tokio::time::timeout(
+        Duration::from_secs(2),
+        heart.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("in time")
+    .expect("downloaded");
     assert_eq!(path, "/music/b.flac");
     assert!(next.is_star);
 }
@@ -1018,6 +1031,16 @@ impl crate::services::prefetch::PrefetchedFiles for AllReady {
         None
     }
 
+    fn take_with_pass(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::path::Path,
+        _: &crate::services::gate::PassSet,
+    ) -> Result<Option<crate::services::prefetch::Taken>, crate::services::gate::GatedFsError> {
+        Ok(None)
+    }
+
     fn kept(
         &self,
         _: &str,
@@ -1071,6 +1094,39 @@ async fn a_heart_on_a_song_downloaded_ahead_is_kept_at_once_without_the_source_c
     let outcome = acquisition.await.expect("joined").expect("ran");
     assert_eq!(outcome, TrackOutcome::Landed("/music/kept.flac".into()));
     assert!(lidarr.track_calls.lock().is_empty(), "never handed to Lidarr");
+}
+
+#[tokio::test]
+async fn wanted_sees_an_album_chain_that_runs_for_its_person_with_no_claim_on_the_download_list() {
+    use crate::services::manage::wanted::WantedWorld as _;
+    let state = crate::app::AppState::for_tests(AppSettings::default());
+    let world = crate::services::manage::wanted_live::LiveWorld::new(&state);
+    assert!(
+        !state
+            .acquisition_tracker
+            .claims_album("soulseek", "wanted-album", "sam"),
+        "the download list holds no claim of the album, as after its rows were pruned"
+    );
+    assert!(
+        !world.album_running("sam", "soulseek", "wanted-album"),
+        "no chain runs yet"
+    );
+    let run = state
+        .heart_acquisition_coordinator
+        .album_run("soulseek", "wanted-album", ["Sam"]);
+    assert!(
+        world.album_running("sam", "soulseek", "wanted-album"),
+        "a chain listed for the person runs for them"
+    );
+    assert!(
+        !world.album_running("alex", "soulseek", "wanted-album"),
+        "and for nobody else"
+    );
+    drop(run);
+    assert!(
+        !world.album_running("sam", "soulseek", "wanted-album"),
+        "the chain's end ends the walk"
+    );
 }
 
 /// Mornye's step in the walk, and what a play asks.

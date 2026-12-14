@@ -26,6 +26,28 @@ pub(crate) fn refused_address() -> String {
     address.to_string()
 }
 
+/// Lets this process open as many files as the system allows it. One process runs a test per
+/// processor, each with its own servers, stores and runtime, and the 1,024 a shell usually gives is
+/// too few for that on a machine with many processors.
+pub(crate) fn open_as_many_files_as_allowed() {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        static RAISED: std::sync::Once = std::sync::Once::new();
+        RAISED.call_once(|| {
+            let maximum = getrlimit(Resource::Nofile).maximum;
+            let _ = setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: maximum,
+                    maximum,
+                },
+            );
+        });
+    }
+}
+
 /// How a route's needle is compared with the request URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matching {
@@ -228,21 +250,6 @@ impl<S: Subscriber> Layer<S> for CaptureLayer {
         event.record(&mut visitor);
         self.lines.lock().push((*event.metadata().level(), visitor.0));
     }
-}
-
-/// Whether ffmpeg is on the PATH, asked once, as `FfmpegFactAttribute` did. A test that needs it
-/// returns early with a printed reason when it is missing.
-pub fn ffmpeg_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-version"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    })
 }
 
 /// Runs `ffmpeg -y -nostdin -hide_banner -v error <arguments>` in `dir`, panicking with ffmpeg's

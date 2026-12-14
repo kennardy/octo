@@ -3,6 +3,12 @@
 //! chain checks, held runs and resumes that hold runs, and every shared or re-hearted case left as
 //! today leaves it.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -1328,6 +1334,7 @@ async fn a_kept_recheck_the_heart_started_keeps_its_cleanup_waiting_and_its_hold
         kept: Some(kept),
         ..Parts::default()
     });
+    t.stops_off();
     let run = star_run(&t, "alice");
     let chain = heart_chain(&t, "alice");
     library.wait_entered(1).await;
@@ -1826,36 +1833,35 @@ async fn a_star_that_arrived_after_the_unstar_keeps_her_heart_as_it_is() {
 }
 
 #[tokio::test]
-async fn a_star_after_the_unstar_on_a_shared_record_leaves_what_todays_unstar_leaves() {
-    let mut seen = Vec::new();
-    for with_take_back in [true, false] {
-        let t = take_back_rig_with(Parts::default());
-        t.gates.hold("alice", WaitingFor::AcoustId);
-        t.gates.hold("bob", WaitingFor::AcoustId);
-        t.hold_for(&["alice", "bob"]);
-        adds(&t, "alice");
-        let arrival = t.coordinator.arrive_unstar(&songs());
-        let star = star_run(&t, "alice");
-        assert_eq!(
-            ended(heart_chain(&t, "alice")).await,
-            TrackOutcome::Held(WaitingFor::AcoustId)
-        );
-        until(|| t.coordinator.resuming.lock().is_empty()).await;
-        drop(star);
+async fn a_star_after_the_unstar_on_a_shared_record_keeps_her_heart_as_it_is() {
+    let t = take_back_rig_with(Parts::default());
+    t.gates.hold("alice", WaitingFor::AcoustId);
+    t.gates.hold("bob", WaitingFor::AcoustId);
+    t.hold_for(&["alice", "bob"]);
+    adds(&t, "alice");
+    let arrival = t.coordinator.arrive_unstar(&songs());
+    let star = star_run(&t, "alice");
+    assert_eq!(
+        ended(heart_chain(&t, "alice")).await,
+        TrackOutcome::Held(WaitingFor::AcoustId)
+    );
+    until(|| t.coordinator.resuming.lock().is_empty()).await;
+    drop(star);
+    let before = projection(&t);
 
-        if with_take_back {
-            let taken = t
-                .coordinator
-                .take_back_songs(&songs(), &songs(), "alice", &arrival);
-            assert!(taken.acted.is_empty() && taken.skipped.is_empty() && taken.reached.is_empty());
-            t.stars.release_song(P, SONG, "alice");
-        } else {
-            unstar_as_today(&t, "alice");
-        }
-        assert_eq!(t.marked("alice"), None);
-        seen.push(projection(&t));
-    }
-    assert_eq!(seen[0], seen[1]);
+    let taken = t
+        .coordinator
+        .take_back_songs(&songs(), &songs(), "alice", &arrival);
+    assert_eq!(taken.skipped, [KEY]);
+    assert_eq!(taken.reached, [KEY]);
+    assert!(taken.acted.is_empty());
+    assert_eq!(
+        projection(&t),
+        before,
+        "her re-heart on a shared hold keeps her favorite, hold and bob's hold as they were"
+    );
+    assert_eq!(t.marked("alice"), None);
+    assert!(t.lidarr.unhearted.lock().is_empty());
 }
 
 #[tokio::test]

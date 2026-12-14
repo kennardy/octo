@@ -14,6 +14,7 @@ use octo_core::common::Clock;
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+#[allow(clippy::disallowed_types, reason = "worker wakes at loop top holding nothing")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -23,9 +24,10 @@ use super::preview_copies::{Copying, PreviewCopies};
 use crate::services::family::family_playlists::{self, Serve};
 use crate::services::family::hooks::caller_for;
 use crate::services::family::{FamilyPlaylistStore, FamilyStore};
+use crate::services::gate::{GatedFsError, UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::{ImportService, import_streaming};
-use crate::services::library::NavidromePlaylistApi;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::{ChartPlaylistService, GeneratedPlaylistService};
 use crate::services::listening::ListeningLog;
 use crate::services::local::ILocalLibraryService;
@@ -84,12 +86,17 @@ impl Default for Picks {
 /// Every listener's picks, in `keep-ready.json`.
 pub struct KeepReadyStore {
     path: Option<PathBuf>,
+    _unrooted: Option<UnrootedGuard<'static>>,
     users: Mutex<BTreeMap<String, Picks>>,
 }
 
 impl KeepReadyStore {
     /// `path`: the file, or none to keep the picks in memory only.
     pub fn new(path: Option<PathBuf>) -> Self {
+        let _unrooted = path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(|parent| UNROOTED.allow(parent));
         let users = path
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
@@ -97,6 +104,7 @@ impl KeepReadyStore {
             .unwrap_or_default();
         KeepReadyStore {
             path,
+            _unrooted,
             users: Mutex::new(users),
         }
     }
@@ -117,7 +125,10 @@ impl KeepReadyStore {
         match serde_json::to_vec_pretty(&*users) {
             Ok(json) => {
                 let temp = path.with_extension("json.tmp");
-                if let Err(e) = std::fs::write(&temp, json).and_then(|()| std::fs::rename(&temp, path)) {
+                if let Err(e) = gated_fs::unrooted_write(&temp, json)
+                    .and_then(|()| gated_fs::unrooted_rename(&temp, path))
+                    .map_err(GatedFsError::into_io_error)
+                {
                     warn!("Could not save the playlists kept ready: {e}");
                 }
             }
@@ -306,6 +317,7 @@ pub struct KeepReadyService {
     flac: Arc<dyn KeepFlac>,
     copies: Arc<PreviewCopies>,
     clock: Clock,
+    #[allow(clippy::disallowed_types, reason = "worker wakes at loop top holding nothing")]
     wake: Notify,
     pass_lock: tokio::sync::Mutex<()>,
 }
@@ -319,6 +331,12 @@ impl KeepReadyService {
         copies: Arc<PreviewCopies>,
         clock: Clock,
     ) -> Arc<Self> {
+        #[allow(
+            clippy::disallowed_types,
+            clippy::disallowed_methods,
+            reason = "worker wakes at loop top holding nothing"
+        )]
+        let wake = Notify::new();
         Arc::new(KeepReadyService {
             settings,
             store,
@@ -326,7 +344,7 @@ impl KeepReadyService {
             flac,
             copies,
             clock,
-            wake: Notify::new(),
+            wake,
             pass_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -454,7 +472,11 @@ impl KeepReadyService {
     /// saved once.
     pub async fn pass(&self) {
         let _one = self.pass_lock.lock().await;
-        let settings = self.settings.current().prefetch.clone();
+        let current = self.settings.current();
+        if !current.subsonic.outside_music.shows_outside() {
+            return;
+        }
+        let settings = current.prefetch.clone();
         if !settings.enabled {
             return;
         }
@@ -562,9 +584,14 @@ impl KeepReadyService {
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         while !stopping.is_cancelled() {
             self.pass().await;
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "worker wakes at loop top holding nothing"
+            )]
+            let woken = self.wake.notified();
             tokio::select! {
                 _ = stopping.cancelled() => break,
-                _ = self.wake.notified() => {}
+                _ = woken => {}
                 _ = tokio::time::sleep(EVERY) => {}
             }
         }
@@ -596,7 +623,7 @@ pub struct AppKeepReadySources {
     /// The playlists that hold songs found online, once they have started.
     pub held: HeldSlot,
     /// Navidrome's playlists as the admin, for the held playlists' names.
-    pub playlists: Arc<NavidromePlaylistApi>,
+    pub playlists: Arc<dyn LibraryApi>,
 }
 
 #[async_trait]

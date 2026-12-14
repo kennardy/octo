@@ -19,6 +19,7 @@ use octo_core::models::radio::{LastFmRadioPlay, LastFmRadioStation, LastFmRadioT
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -72,6 +73,7 @@ const STREAMED_KEPT: usize = 512;
 #[derive(Default)]
 pub struct StreamSlots {
     playing: Mutex<usize>,
+    #[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
     freed: Notify,
 }
 
@@ -80,6 +82,10 @@ impl StreamSlots {
     /// dropped.
     pub async fn take(&self, cap: impl Fn() -> usize) -> StreamSlot<'_> {
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a slot freed on a drop inside work that never checks"
+            )]
             let freed = self.freed.notified();
             {
                 let mut playing = self.playing.lock();
@@ -439,7 +445,10 @@ impl LastFmRadioStreamService {
     pub fn resolve(&self, session: &LastFmRadioStreamSession) -> Option<LastFmRadioStation> {
         let settings = self.shared.settings.current();
         let last_fm = &settings.last_fm;
-        if !last_fm.enable_radio || !last_fm.expose_radio_as_streams {
+        if !last_fm.enable_radio
+            || !last_fm.expose_radio_as_streams
+            || !settings.subsonic.outside_music.shows_outside()
+        {
             return None;
         }
         let station = self
@@ -627,6 +636,7 @@ impl LastFmRadioStreamService {
                             .resolver
                             .resolve(
                                 &prepared.track.artist,
+                                &[],
                                 &prepared.track.title,
                                 prepared.track.duration,
                                 prepared.track.catalog_seconds.zip(prepared.track.catalog_from),
@@ -836,6 +846,7 @@ impl LastFmRadioStreamService {
             .into_iter()
             .filter(|station| {
                 !station.tracks.is_empty()
+                    && settings.subsonic.outside_music.shows_outside()
                     && if station.personalized {
                         settings.last_fm.enable_personalized_stations
                     } else {
@@ -1263,6 +1274,7 @@ impl LastFmRadioStreamService {
             .resolver
             .resolve(
                 &track.artist,
+                &[],
                 &track.title,
                 track.duration,
                 track.catalog_seconds.zip(track.catalog_from),
@@ -1377,9 +1389,6 @@ impl LastFmRadioStreamService {
             // otherwise vanish from the listener's history. Not awaited: the stream is mid-song
             // and a listen is a record, not a step.
             if let Some(listen_brainz) = &self.shared.listen_brainz {
-                let listen_brainz = Arc::clone(listen_brainz);
-                let username = session.username.clone();
-                let track = track.clone();
                 let duration = track.duration.or(song.duration);
                 // The proof's ids only while the video this stream played is the proven one.
                 let streamed = self.shared.streamed.lock().get(cache_key).cloned();
@@ -1387,19 +1396,15 @@ impl LastFmRadioStreamService {
                     let id = song.external_id.as_deref().unwrap_or(&song.id);
                     self.shared.registry.proven_for_stream(id, &video)
                 });
-                tokio::spawn(async move {
-                    listen_brainz
-                        .submit_proven_listen(
-                            &username,
-                            &track.artist,
-                            &track.title,
-                            track.album.as_deref(),
-                            duration,
-                            Utc::now(),
-                            proven.as_ref(),
-                        )
-                        .await
-                });
+                listen_brainz.enqueue_listen(
+                    &session.username,
+                    &track.artist,
+                    &track.title,
+                    track.album.as_deref(),
+                    duration,
+                    Utc::now(),
+                    proven,
+                );
             }
             // Last.fm dates a scrobble from when the song started, and this one just ended. The
             // station picked it, not the listener, and Last.fm is told as much.

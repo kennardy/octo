@@ -21,7 +21,7 @@ use tracing::{debug, info};
 
 use super::acquisition_tracker::{self, AcquisitionEnd, AcquisitionTracker, LibraryLookup};
 use crate::services::family::{MemberCopies, MemberCredentials};
-use crate::services::library::NavidromeSongPathResolver;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::subsonic::{CredentialCheck, NavidromeIdentityService, SubsonicProxyService};
 
 /// Calls Navidrome as the user: an endpoint ("rest/star") and its parameters, answering the
@@ -50,7 +50,7 @@ pub struct StarNavidrome {
     /// A background `SubsonicProxyService` (no request of its own).
     pub proxy: SubsonicProxyService,
     pub identity: NavidromeIdentityService,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
 }
 
 #[derive(Clone)]
@@ -188,7 +188,10 @@ impl StarOnArrival {
     }
 
     pub fn is_octo_app(client: Option<&str>) -> bool {
-        client.is_some_and(|c| eq_ignore_case(c.trim(), Self::OCTO_APP_CLIENT))
+        client.is_some_and(|c| {
+            let trimmed = c.trim();
+            eq_ignore_case(trimmed, Self::OCTO_APP_CLIENT) || eq_ignore_case(trimmed, "OctoWeb")
+        })
     }
 
     /// How many sign-ins are held.

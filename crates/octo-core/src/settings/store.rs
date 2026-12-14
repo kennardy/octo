@@ -19,16 +19,18 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use super::AppSettings;
+use super::server::{ServerMode, StartupMode};
 use super::text::lower_invariant;
 use crate::common::layout::caps_to_remember;
 use crate::config::{ConfigNode, ConfigTree};
 use crate::json::dom::Node;
 
-/// `octo/appsettings.json`, compiled in, so the binary needs no file beside it.
-pub const APPSETTINGS_JSON: &str = include_str!("../../../../octo/appsettings.json");
+/// `crates/octo-core/appsettings.json`, compiled in, so the binary needs no file beside it.
+pub const APPSETTINGS_JSON: &str = include_str!("../../appsettings.json");
 
-/// `octo/appsettings.Development.json`, layered over it when the environment is Development.
-pub const APPSETTINGS_DEVELOPMENT_JSON: &str = include_str!("../../../../octo/appsettings.Development.json");
+/// `crates/octo-core/appsettings.Development.json`, layered over it when the environment is
+/// Development.
+pub const APPSETTINGS_DEVELOPMENT_JSON: &str = include_str!("../../appsettings.Development.json");
 
 /// Where settings.json lives in the container.
 pub const DEFAULT_SETTINGS_PATH: &str = "/app/config/settings.json";
@@ -39,6 +41,11 @@ pub const SETTINGS_PATH_ENV: &str = "OCTO_SETTINGS_PATH";
 /// The file beside settings.json that remembers the folder caps of every template the settings
 /// have held (`SubsonicSettings::layout_caps`), so they outlive an edit and a restart.
 pub const LAYOUT_CAPS_FILE: &str = "layout-caps.json";
+
+/// Marker file beside settings.json written once when this version first loads settings, so the
+/// one-time `ListenBrainz.SubmitLibraryPlays` upgrade migration never runs again on fresh or
+/// already-migrated installs.
+pub const LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE: &str = ".listenbrainz-library-plays-migrated";
 
 /// How long a burst of file changes must settle before the file is read again.
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -84,7 +91,8 @@ struct Inner {
     /// for the life of the process.
     base: ConfigTree,
     /// The environment variables alone, `__` read as `:`: what [`SettingsStore::env_value`]
-    /// answers from.
+    /// answers from, and from which [`SettingsStore::env_overridden_keys`] reports which settings
+    /// keys come from environment variables instead of `settings.json`.
     env_layer: ConfigTree,
     /// The `DOTNET_` and `ASPNETCORE_` variables, from which the defaults read the host keys.
     host_env: Vec<(String, String)>,
@@ -110,6 +118,10 @@ struct Inner {
     layout_caps: Mutex<RememberedCaps>,
     /// The file watcher, kept alive for as long as the store is.
     watcher: Mutex<Option<Box<dyn notify::Watcher + Send>>>,
+    /// The mode this process runs in, once fixed at start.
+    startup: std::sync::OnceLock<ServerMode>,
+    /// The keeper's account name, set at start in Octo mode.
+    keeper: Mutex<Option<String>>,
 }
 
 impl SettingsStore {
@@ -141,6 +153,21 @@ impl SettingsStore {
         });
         let base = base_layers(&env);
 
+        // One-time upgrade migration: preserve existing ListenBrainz installs that previously left
+        // library plays to Navidrome. Gated on a marker beside settings.json written on the first
+        // load whether or not anything changed, so fresh installs never migrate on later restarts.
+        let env_sets_library_plays = base.get("ListenBrainz:SubmitLibraryPlays").is_some();
+        let env_has_lb_token = base
+            .get("ListenBrainz:Token")
+            .is_some_and(|s| !s.trim().is_empty())
+            || base.iter().any(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                lower.starts_with("listenbrainz:usertokens:") && v.is_some_and(|s| !s.trim().is_empty())
+            });
+        let lb_migrated = settings_path.as_deref().is_some_and(|path| {
+            migrate_listen_brainz_library_plays(path, env_sets_library_plays, env_has_lb_token)
+        });
+
         // A settings.json that does not parse does not stop Octo: it keeps running on the
         // other layers, and picks the file up once it is fixed.
         let file_layer = match &settings_path {
@@ -164,8 +191,12 @@ impl SettingsStore {
             unsaved: None,
         });
         let mut settings = bind_logged(&tree);
+        if lb_migrated && tree.get("ListenBrainz:SubmitLibraryPlays").is_none() {
+            settings.listen_brainz.submit_library_plays = false;
+        }
         remember_layout_caps(&layout_caps, layout_caps_path.as_deref(), &mut settings);
         let settings = Arc::new(settings);
+        #[allow(clippy::disallowed_methods, reason = "a settings broadcast")]
         let (tx, _) = watch::channel(settings.clone());
 
         SettingsStore {
@@ -177,6 +208,8 @@ impl SettingsStore {
                 defaults: std::sync::OnceLock::new(),
                 bound_from_config: true,
                 use_polling,
+                startup: std::sync::OnceLock::new(),
+                keeper: Mutex::new(None),
                 tree: ArcSwap::from_pointee(tree),
                 current: ArcSwap::new(settings),
                 tx,
@@ -203,6 +236,7 @@ impl SettingsStore {
 
     fn for_tests_over(settings: AppSettings, base: ConfigTree, env: &[(String, String)]) -> SettingsStore {
         let settings = Arc::new(settings);
+        #[allow(clippy::disallowed_methods, reason = "a settings broadcast")]
         let (tx, _) = watch::channel(settings.clone());
         SettingsStore {
             inner: Arc::new(Inner {
@@ -213,6 +247,8 @@ impl SettingsStore {
                 defaults: std::sync::OnceLock::new(),
                 bound_from_config: false,
                 use_polling: false,
+                startup: std::sync::OnceLock::new(),
+                keeper: Mutex::new(None),
                 tree: ArcSwap::from_pointee(ConfigTree::new()),
                 current: ArcSwap::new(settings),
                 tx,
@@ -222,6 +258,46 @@ impl SettingsStore {
                 layout_caps: Mutex::new(RememberedCaps::default()),
                 watcher: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Fixes the mode this process runs in to the one saved now; later calls keep the first.
+    pub fn fix_startup_mode(&self) -> StartupMode {
+        StartupMode::new(*self.inner.startup.get_or_init(|| self.current().server.mode))
+    }
+
+    /// The mode this process runs in: fixed at start by [`Self::fix_startup_mode`]; until then
+    /// (a test store) the saved mode.
+    pub fn startup_mode(&self) -> StartupMode {
+        StartupMode::new(
+            self.inner
+                .startup
+                .get()
+                .copied()
+                .unwrap_or_else(|| self.current().server.mode),
+        )
+    }
+
+    /// The saved mode when it differs from the one this process runs in: it applies at the
+    /// next restart.
+    pub fn pending_mode(&self) -> Option<ServerMode> {
+        let started = *self.inner.startup.get()?;
+        let saved = self.current().server.mode;
+        (saved != started).then_some(saved)
+    }
+
+    /// Records the keeper's account name (Octo mode).
+    pub fn set_keeper_name(&self, keeper: Option<String>) {
+        *self.inner.keeper.lock() = keeper;
+    }
+
+    /// Whose marks Octo's library workers read and keep: the keeper in Octo mode, the Navidrome
+    /// admin named in the settings otherwise.
+    pub fn marks_admin(&self) -> Option<String> {
+        if self.startup_mode().is_octo() {
+            self.inner.keeper.lock().clone()
+        } else {
+            self.current().subsonic.admin_username.clone()
         }
     }
 
@@ -250,6 +326,38 @@ impl SettingsStore {
     /// settings.json's path; None for a test store.
     pub fn settings_path(&self) -> Option<&Path> {
         self.inner.settings_path.as_deref()
+    }
+
+    /// Octo settings keys (`Section:Key`) supplied via environment variables. Returns only key
+    /// names (never values) sorted deterministically, so backups can warn when a server relies on
+    /// `.env` or container environment overrides that are not stored in `settings.json`.
+    pub fn env_overridden_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (path, value) in self.inner.env_layer.iter() {
+            let Some(value) = value else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                continue;
+            }
+            let Some((section, rest)) = path.split_once(':') else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let canonical_section = AppSettings::SECTIONS
+                .iter()
+                .copied()
+                .chain(["Library", "YouTube"])
+                .find(|known| known.eq_ignore_ascii_case(section));
+            if let Some(canonical_section) = canonical_section {
+                keys.push(format!("{canonical_section}:{rest}"));
+            }
+        }
+        keys.sort_by_key(|k| k.to_ascii_lowercase());
+        keys.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        keys
     }
 
     /// The value the environment sets at a `Section:Key` path, ignoring case: a string, or for a
@@ -311,6 +419,11 @@ impl SettingsStore {
     }
 
     /// The receiver sees every new snapshot: on every reload, changed or not, and every `set`.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings broadcast"
+    )]
     pub fn subscribe(&self) -> watch::Receiver<Arc<AppSettings>> {
         self.inner.tx.subscribe()
     }
@@ -559,6 +672,122 @@ fn save_layout_caps(known: &mut RememberedCaps, path: &Path) {
             known.unsaved = Some(error);
         }
     }
+}
+
+fn listen_brainz_migration_marker_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_file_name(LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE)
+}
+
+fn marker_parent_dir(marker: &Path) -> &Path {
+    match marker.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+fn write_migration_marker(marker: &Path) {
+    let dir = marker_parent_dir(marker);
+    if !dir.is_dir() {
+        return;
+    }
+    let temporary = marker.with_extension("tmp");
+    if std::fs::write(&temporary, "1\n").is_ok() && std::fs::rename(&temporary, marker).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+/// One-time upgrade migration for `ListenBrainz.SubmitLibraryPlays`.
+///
+/// Existing installs configured before `ListenBrainz.SubmitLibraryPlays` existed were told to
+/// link ListenBrainz in Navidrome for library plays. On the first load by this version (when the
+/// marker file beside `settings.json` is absent), if `settings.json` already exists and either
+/// `settings.json` or the environment holds a ListenBrainz token or per-user token without an
+/// explicit `SubmitLibraryPlays` key (and no env/base layer sets it), write
+/// `SubmitLibraryPlays: false` into `settings.json` once and write the marker. Fresh/empty
+/// installs leave `settings.json` untouched and write the marker so linking ListenBrainz later
+/// never triggers this migration on restart.
+fn migrate_listen_brainz_library_plays(
+    path: &Path,
+    env_sets_library_plays: bool,
+    env_has_token: bool,
+) -> bool {
+    let marker = listen_brainz_migration_marker_path(path);
+    if marker.exists() {
+        return false;
+    }
+    if env_sets_library_plays || !path.is_file() {
+        write_migration_marker(&marker);
+        return false;
+    }
+    let writer = crate::settings::SettingsFileWriter::new(path);
+    let mut needed = false;
+    let updated = writer.update(|root| {
+        let section_key = root
+            .keys()
+            .find(|k| super::text::eq_ignore_case(k, "ListenBrainz"))
+            .cloned();
+        let section_key = match section_key {
+            Some(key) => key,
+            None if env_has_token => {
+                root.insert("ListenBrainz".into(), Node::object());
+                "ListenBrainz".to_string()
+            }
+            None => return false,
+        };
+        let Some(Node::Object(section)) = root.get_mut(&section_key) else {
+            return false;
+        };
+        if section
+            .keys()
+            .any(|k| super::text::eq_ignore_case(k, "SubmitLibraryPlays"))
+        {
+            return false;
+        }
+        let has_token = section
+            .iter()
+            .find(|(k, _)| super::text::eq_ignore_case(k, "Token"))
+            .and_then(|(_, v)| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_user_token = section
+            .iter()
+            .find(|(k, _)| super::text::eq_ignore_case(k, "UserTokens"))
+            .and_then(|(_, v)| v.as_object())
+            .is_some_and(|map| {
+                map.values()
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+        if !has_token && !has_user_token && !env_has_token {
+            return false;
+        }
+        needed = true;
+        section.insert("SubmitLibraryPlays".into(), Node::Bool(false));
+        true
+    });
+    match updated {
+        Ok(true) => {
+            info!(
+                "Preserved ListenBrainz.SubmitLibraryPlays = false in {} for existing ListenBrainz setup",
+                path.display()
+            );
+            write_migration_marker(&marker);
+        }
+        Ok(false) => {
+            write_migration_marker(&marker);
+        }
+        Err(crate::settings::SettingsWriteError::Corrupt(e)) => {
+            warn!(
+                "Deferred ListenBrainz.SubmitLibraryPlays migration for unreadable {}: {e}",
+                path.display()
+            );
+        }
+        Err(e) => {
+            warn!(
+                "Could not persist ListenBrainz.SubmitLibraryPlays = false in {}: {e}",
+                path.display()
+            );
+        }
+    }
+    needed
 }
 
 /// The process environment, with names and values that are not UTF-8 read lossily.

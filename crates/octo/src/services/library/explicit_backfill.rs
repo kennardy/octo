@@ -32,8 +32,10 @@ use octo_core::tagging::explicit_advisory;
 use octo_core::tagging::explicit_lookup::{
     self, ExplicitFinding, ExplicitOutcome, IExplicitCatalog, LibrarySongFacts,
 };
+use octo_media::tags::TagError;
+#[cfg(test)]
+use octo_media::tags::TagFile;
 use octo_media::tags::tag_writer_extras::{self, TagFields};
-use octo_media::tags::{TagError, TagFile};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -47,9 +49,15 @@ pub use super::explicit_backfill_store::{
 };
 use super::library_tag_edits::{self, TagEditEntry, TagEditJournal, tag_edit_kinds};
 use super::library_walk;
-use super::library_write_gate::LibraryWriteGate;
+use super::library_write_gate::{LibraryJob, LibraryWriteGate};
 use super::navidrome_song_list::{self, NavidromeSongEntry};
 use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
+use crate::services::common::MusicFolder;
+use crate::services::gate::library_read::open_tags;
+use crate::services::gate::tag_commit::GatedTagCommitter;
+use crate::services::gate::{
+    GateCancel, GateParts, Locks, Park, PassSet, PlacementGate, PointOneOutcome, TargetSet, Unlocked,
+};
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -214,12 +222,18 @@ pub struct ExplicitBackfill {
     store: Arc<ExplicitBackfillStore>,
     journal: Arc<TagEditJournal>,
     catalog: Arc<dyn IExplicitCatalog>,
-    /// `Library:DownloadPath` and the Navidrome address, read at use.
+    /// The Navidrome address and library action settings, read at use.
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     services: ExplicitBackfillServices,
     cancel_requested: AtomicBool,
+    cancel_token: Mutex<CancellationToken>,
     pending: AtomicBool,
     sender: mpsc::Sender<ExplicitBackfillRequest>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<ExplicitBackfillRequest>>,
     list_songs: Option<ListSongs>,
     pace: Duration,
@@ -251,16 +265,26 @@ impl ExplicitBackfill {
         settings: Arc<SettingsStore>,
         services: ExplicitBackfillServices,
     ) -> Self {
+        let music_folder = match &services.identity {
+            Some(identity) => MusicFolder::with_identity(&settings, (**identity).clone()),
+            None => MusicFolder::new(&settings),
+        };
         // Capacity 1, and a request past it is dropped: `pending` keeps a second one from ever
         // being written while one waits.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(1);
         Self {
             store,
             journal,
             catalog,
             settings,
+            music_folder,
             services,
             cancel_requested: AtomicBool::new(false),
+            cancel_token: Mutex::new(CancellationToken::new()),
             pending: AtomicBool::new(false),
             sender,
             receiver: tokio::sync::Mutex::new(receiver),
@@ -311,6 +335,12 @@ impl ExplicitBackfill {
     /// The gate shared with the other jobs that write the music folder.
     pub fn with_write_gate(mut self, gate: LibraryWriteGate) -> Self {
         self.write_gate = gate;
+        self
+    }
+
+    /// Uses `music_folder` as Octo's shared music root.
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
         self
     }
 
@@ -367,28 +397,173 @@ impl ExplicitBackfill {
 
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
+        self.cancel_token.lock().cancel();
     }
 
     fn cancelled(&self) -> bool {
         self.cancel_requested.load(Ordering::SeqCst)
     }
 
-    /// The music folder the run walks when Navidrome cannot list it.
-    pub fn music_path(&self) -> String {
-        let fallback = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        match &self.services.identity {
-            Some(identity) => identity.effective_download_path(&fallback),
-            None => fallback,
+    fn gate_parts(&self) -> (GateParts, bool) {
+        if let Some(parts) = self.write_gate.gate_parts() {
+            return (parts, true);
         }
+        let locks = Locks::with_write_lock(self.write_gate.gated_lock());
+        let parts = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            self.music_folder.clone(),
+            locks,
+            CancellationToken::new(),
+        );
+        (parts, false)
+    }
+
+    fn job_cancel(&self, stopping: &CancellationToken) -> GateCancel {
+        let run_cancel = self.cancel_token.lock().clone();
+        GateCancel::none()
+            .with_run(stopping.clone())
+            .with_wait_stop(run_cancel)
+    }
+
+    async fn wait_for_music_root(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        cancel: &GateCancel,
+        stopping: &CancellationToken,
+    ) -> Result<PassSet, Failure> {
+        match gate.point_one(unlocked, TargetSet::music_root(), cancel).await {
+            PointOneOutcome::Pass(pass) => Ok(pass.into_passes()),
+            PointOneOutcome::Closed(wait) => {
+                self.store.update(|run| run.reason = Some(wait.line.clone()));
+                let park = Park::new(wait.target, wait.ticket);
+                let waited = gate.wait_park(unlocked, &park, cancel).await;
+                drop(park);
+                if waited.is_err() {
+                    return Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    });
+                }
+                match gate.await_free(unlocked, TargetSet::music_root(), cancel).await {
+                    Ok(passes) => Ok(passes),
+                    Err(_) => Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    }),
+                }
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(if stopping.is_cancelled() {
+                Failure::Stopped
+            } else {
+                Failure::Cancelled
+            }),
+        }
+    }
+
+    /// The music root's passes for a run that writes, taken before the job holds the write gate.
+    /// A wired gate waits while the root is closed; an unwired one answers None then, and each
+    /// write says the folder is not available.
+    async fn music_root_passes(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        wired: bool,
+        cancel: &GateCancel,
+        stopping: &CancellationToken,
+    ) -> Result<Option<PassSet>, Failure> {
+        if wired {
+            return self
+                .wait_for_music_root(unlocked, gate, cancel, stopping)
+                .await
+                .map(Some);
+        }
+        match gate.point_one(unlocked, TargetSet::music_root(), cancel).await {
+            PointOneOutcome::Pass(pass) => Ok(Some(pass.into_passes())),
+            PointOneOutcome::Closed(_) => Ok(None),
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(if stopping.is_cancelled() {
+                Failure::Stopped
+            } else {
+                Failure::Cancelled
+            }),
+        }
+    }
+
+    /// Checks the music root holding no write lock after a tag-write failure.
+    ///
+    /// Returns `Ok(true)` when the root went down and recovered (retry the file once),
+    /// `Ok(false)` when the root passed healthy (record the error without looping), or
+    /// `Err(Failure)` when stopped or cancelled while parked.
+    async fn check_after_write_error(
+        &self,
+        job: &mut LibraryJob<'_>,
+        gate: &Arc<PlacementGate>,
+        passes: &mut Option<PassSet>,
+        cancel: &GateCancel,
+        stopping: &CancellationToken,
+    ) -> Result<bool, Failure> {
+        let mut paused = job.pause_for_check();
+        match gate
+            .point_one(paused.unlocked(), TargetSet::music_root(), cancel)
+            .await
+        {
+            PointOneOutcome::Pass(pass) => {
+                *passes = Some(pass.into_passes());
+                paused.resume().await;
+                Ok(false)
+            }
+            PointOneOutcome::Closed(wait) => {
+                self.store.update(|run| run.reason = Some(wait.line.clone()));
+                let park = Park::new(wait.target, wait.ticket);
+                let aborted = gate.wait_park(paused.unlocked(), &park, cancel).await.is_err();
+                drop(park);
+                if aborted {
+                    return Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    });
+                }
+                match gate
+                    .await_free(paused.unlocked(), TargetSet::music_root(), cancel)
+                    .await
+                {
+                    Ok(fresh) => {
+                        *passes = Some(fresh);
+                        paused.resume().await;
+                        self.store.update(|run| run.reason = None);
+                        Ok(true)
+                    }
+                    Err(_) => Err(if stopping.is_cancelled() {
+                        Failure::Stopped
+                    } else {
+                        Failure::Cancelled
+                    }),
+                }
+            }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(if stopping.is_cancelled() {
+                Failure::Stopped
+            } else {
+                Failure::Cancelled
+            }),
+        }
+    }
+
+    /// The active music folder the run walks when Navidrome cannot list it.
+    pub fn music_path(&self) -> String {
+        self.music_folder.current_string()
     }
 
     /// The worker loop: one request at a time until the host stops.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         let mut queue = self.receiver.lock().await;
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a worker's inbox, received at the loop's top holding nothing"
+            )]
             let request = tokio::select! {
                 request = queue.recv() => request,
                 () = stopping.cancelled() => break,
@@ -427,36 +602,87 @@ impl ExplicitBackfill {
         request: &ExplicitBackfillRequest,
         stopping: &CancellationToken,
     ) -> Result<(), Stopped> {
-        let _job = match request.mode {
-            ExplicitBackfillMode::Preview => None,
-            _ => match self.write_gate.begin_job(Self::JOB_NAME).await {
-                Ok(job) => Some(job),
-                Err(holder) => {
-                    let busy = LibraryWriteGate::busy_message(&holder);
-                    warn!("Explicit marking did not start: {busy}");
-                    self.store.update(|run| run.reason = Some(busy));
-                    return Ok(());
+        *self.cancel_token.lock() = CancellationToken::new();
+        let (gate_parts, wired) = self.gate_parts();
+        let cancel = self.job_cancel(stopping);
+        let gate_for_root = Arc::clone(&gate_parts.gate);
+        let gate_for_body = &gate_parts.gate;
+        let cancel_ref = &cancel;
+        gate_for_root
+            .run_root(|mut unlocked| async move {
+                let mut passes = None;
+                if request.mode != ExplicitBackfillMode::Preview {
+                    match self
+                        .music_root_passes(&mut unlocked, gate_for_body, wired, cancel_ref, stopping)
+                        .await
+                    {
+                        Ok(found) => passes = found,
+                        Err(Failure::Stopped) => return Err(Stopped),
+                        Err(Failure::Cancelled) => {
+                            self.store.update(|run| {
+                                run.status = ExplicitBackfillStatus::Cancelled;
+                                run.finished_utc = Some(Utc::now());
+                                run.reason = Some("Stopped from the dashboard.".to_string());
+                            });
+                            return Ok(());
+                        }
+                        Err(Failure::Error(_)) => return Ok(()),
+                    }
                 }
-            },
-        };
-        let outcome = match request.mode {
-            ExplicitBackfillMode::Preview => self.preview(stopping).await,
-            ExplicitBackfillMode::Apply => self.apply(&request.username, stopping).await,
-            ExplicitBackfillMode::Undo => self.undo(stopping).await,
-        };
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(Failure::Stopped) => Err(Stopped),
-            Err(Failure::Error(failure)) => {
-                error!("Explicit marking failed: {failure:#}");
-                self.store.update(|run| {
-                    run.status = ExplicitBackfillStatus::Failed;
-                    run.reason = Some(failure.to_string());
-                    run.finished_utc = Some(Utc::now());
-                });
-                Ok(())
-            }
-        }
+                let mut job = match request.mode {
+                    ExplicitBackfillMode::Preview => None,
+                    _ => match self.write_gate.begin_job(&mut unlocked, Self::JOB_NAME).await {
+                        Ok(job) => Some(job),
+                        Err(holder) => {
+                            let busy = LibraryWriteGate::busy_message(&holder);
+                            warn!("Explicit marking did not start: {busy}");
+                            self.store.update(|run| run.reason = Some(busy));
+                            return Ok(());
+                        }
+                    },
+                };
+                let wired_gate = wired.then_some(gate_for_body);
+                let outcome = match request.mode {
+                    ExplicitBackfillMode::Preview => self.preview(stopping).await,
+                    ExplicitBackfillMode::Apply => {
+                        self.apply(
+                            &request.username,
+                            stopping,
+                            job.as_mut(),
+                            wired_gate,
+                            &mut passes,
+                            cancel_ref,
+                        )
+                        .await
+                    }
+                    ExplicitBackfillMode::Undo => {
+                        self.undo(stopping, job.as_mut(), wired_gate, &mut passes, cancel_ref)
+                            .await
+                    }
+                };
+                match outcome {
+                    Ok(()) => Ok(()),
+                    Err(Failure::Stopped) => Err(Stopped),
+                    Err(Failure::Cancelled) => {
+                        self.store.update(|run| {
+                            run.status = ExplicitBackfillStatus::Cancelled;
+                            run.finished_utc = Some(Utc::now());
+                            run.reason = Some("Stopped from the dashboard.".to_string());
+                        });
+                        Ok(())
+                    }
+                    Err(Failure::Error(failure)) => {
+                        error!("Explicit marking failed: {failure:#}");
+                        self.store.update(|run| {
+                            run.status = ExplicitBackfillStatus::Failed;
+                            run.reason = Some(failure.to_string());
+                            run.finished_utc = Some(Utc::now());
+                        });
+                        Ok(())
+                    }
+                }
+            })
+            .await
     }
 
     // ---- Preview ---------------------------------------------------------------------------
@@ -620,12 +846,12 @@ impl ExplicitBackfill {
             return Ok(list().await);
         }
         let root = self.music_path();
-        let base_url = self.settings.current().subsonic.url.clone();
         let listed = tokio::select! {
-            listed = navidrome_song_list::list(
+            listed = navidrome_song_list::list_for(
+                &self.settings,
+                self.services.library.as_ref().and_then(|library| library.own_store()),
                 self.services.identity.as_deref(),
                 self.services.http.as_ref(),
-                base_url.as_deref(),
                 &root,
             ) => listed,
             () = stopping.cancelled() => return Err(Failure::Stopped),
@@ -673,7 +899,15 @@ impl ExplicitBackfill {
 
     // ---- Apply -----------------------------------------------------------------------------
 
-    async fn apply(&self, username: &str, stopping: &CancellationToken) -> Result<(), Failure> {
+    async fn apply(
+        &self,
+        username: &str,
+        stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        wired_gate: Option<&Arc<PlacementGate>>,
+        passes: &mut Option<PassSet>,
+        cancel: &GateCancel,
+    ) -> Result<(), Failure> {
         let preview = self.store.current();
         if !preview.can_apply() {
             self.store
@@ -706,14 +940,34 @@ impl ExplicitBackfill {
             if self.cancelled() || stopping.is_cancelled() {
                 break;
             }
-            let (written_row, user, run_id) = (row.clone(), username.to_string(), apply_id.clone());
-            let journal = self.journal.clone();
-            let noted = self.edit_written.get().cloned();
-            let outcome = tokio::task::spawn_blocking(move || {
-                write_one(&written_row, &user, &run_id, &journal, noted.as_deref())
-            })
-            .await
-            .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+            let mut outcome = loop {
+                let (written_row, user, run_id) = (row.clone(), username.to_string(), apply_id.clone());
+                let journal = self.journal.clone();
+                let noted = self.edit_written.get().cloned();
+                let child = passes.as_ref().map(PassSet::for_child);
+                let attempt = tokio::task::spawn_blocking(move || {
+                    write_one(
+                        child.as_ref(),
+                        &written_row,
+                        &user,
+                        &run_id,
+                        &journal,
+                        noted.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+                if attempt.as_deref().is_some_and(|why| !why.is_empty())
+                    && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
+                    && self
+                        .check_after_write_error(job_ref, gate, passes, cancel, stopping)
+                        .await?
+                {
+                    continue;
+                }
+                break attempt;
+            };
+            let _ = &mut outcome;
             self.store.update(|run| {
                 run.step_done += 1;
                 run.last_song = Some(format!(
@@ -775,7 +1029,14 @@ impl ExplicitBackfill {
 
     // ---- Undo ------------------------------------------------------------------------------
 
-    async fn undo(&self, stopping: &CancellationToken) -> Result<(), Failure> {
+    async fn undo(
+        &self,
+        stopping: &CancellationToken,
+        mut job: Option<&mut LibraryJob<'_>>,
+        wired_gate: Option<&Arc<PlacementGate>>,
+        passes: &mut Option<PassSet>,
+        cancel: &GateCancel,
+    ) -> Result<(), Failure> {
         let Some(applied) = self.store.read(|run| run.applied_run_id.clone()) else {
             return Ok(());
         };
@@ -797,10 +1058,23 @@ impl ExplicitBackfill {
             if self.cancelled() || stopping.is_cancelled() {
                 break;
             }
-            let (target, journal) = (entry.clone(), self.journal.clone());
-            let (left_alone, problem, now) = tokio::task::spawn_blocking(move || undo_one(&target, &journal))
-                .await
-                .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+            let (left_alone, problem, now) = loop {
+                let (target, journal) = (entry.clone(), self.journal.clone());
+                let child = passes.as_ref().map(PassSet::for_child);
+                let attempt =
+                    tokio::task::spawn_blocking(move || undo_one(child.as_ref(), &target, &journal))
+                        .await
+                        .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+                if attempt.1.is_some()
+                    && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
+                    && self
+                        .check_after_write_error(job_ref, gate, passes, cancel, stopping)
+                        .await?
+                {
+                    continue;
+                }
+                break attempt;
+            };
             self.store.update(|run| {
                 run.step_done += 1;
                 run.last_song = Some(entry.path.clone());
@@ -866,6 +1140,8 @@ impl ExplicitBackfill {
 enum Failure {
     /// The host is stopping.
     Stopped,
+    /// Cancelled from the dashboard while waiting on the music folder.
+    Cancelled,
     Error(anyhow::Error),
 }
 
@@ -926,7 +1202,7 @@ fn from_navidrome(
 #[allow(clippy::type_complexity)]
 fn read_facts(path: &str) -> Result<Option<(LibrarySongFacts, i64, i64)>, String> {
     let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let file = TagFile::open(path).map_err(|error| match error {
+    let file = open_tags(path).map_err(|error| match error {
         TagError::Unsupported(_) | TagError::Read(_) => "the file could not be read as music".to_string(),
         other => other.to_string(),
     })?;
@@ -964,6 +1240,7 @@ fn read_facts(path: &str) -> Result<Option<(LibrarySongFacts, i64, i64)>, String
 /// None when written; "" when the file changed since the preview (left alone); otherwise why it
 /// could not be written.
 fn write_one(
+    passes: Option<&PassSet>,
     row: &ExplicitBackfillRow,
     username: &str,
     run_id: &str,
@@ -981,9 +1258,12 @@ fn write_one(
     } else {
         explicit_advisory::EXPLICIT
     };
+    let Some(passes) = passes else {
+        return Some("The music folder is not available.".to_string());
+    };
     let at = Path::new(&row.path);
     let before = time_of(at);
-    let result = library_tag_edits::set_advisory(at, Some(advisory));
+    let result = library_tag_edits::set_advisory(&GatedTagCommitter::new(passes), at, Some(advisory));
     if let Some(error) = result.error {
         return Some(error);
     }
@@ -1020,7 +1300,11 @@ fn write_one(
 
 /// Takes one journaled mark out: whether the file was left alone (changed since or missing),
 /// what went wrong, and the file's size and last write after.
-fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<String>, (i64, i64)) {
+fn undo_one(
+    passes: Option<&PassSet>,
+    entry: &TagEditEntry,
+    journal: &TagEditJournal,
+) -> (bool, Option<String>, (i64, i64)) {
     let as_left = file_state(&entry.path)
         .is_some_and(|(size, ticks)| size == entry.size_after && same_second(ticks, entry.write_ticks_after))
         && library_tag_edits::reads_back(&entry.kind, Path::new(&entry.path), entry.read_back.as_ref());
@@ -1033,9 +1317,16 @@ fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<Str
         .cloned()
         .flatten()
         .and_then(|was| was.trim().parse::<i32>().ok());
+    let Some(passes) = passes else {
+        return (
+            false,
+            Some("The music folder is not available.".to_string()),
+            file_state(&entry.path).unwrap_or_default(),
+        );
+    };
     let at = Path::new(&entry.path);
     let was = time_of(at);
-    let result = library_tag_edits::set_advisory(at, before);
+    let result = library_tag_edits::set_advisory(&GatedTagCommitter::new(passes), at, before);
     if result.error.is_none() {
         journal.mark_undone(&entry.id, false);
     }

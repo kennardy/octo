@@ -1,6 +1,12 @@
 //! getAcquisitions, getOpenSubsonicExtensions, getLibraryActions, getUpgrades and libraryAction
 //! as the Octo app sees them through the Subsonic API, plus the stars that feed getAcquisitions.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::{Path, PathBuf};
 
 use octo_core::settings::{
@@ -17,7 +23,7 @@ use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTempla
 use super::test_app::*;
 use crate::app::AppState;
 use crate::http::pipeline::App;
-use crate::services::library::LibraryActionState;
+use crate::services::library::StoredActionState;
 
 // ---------------------------------------------------------------------------------------
 // Shared helpers
@@ -145,7 +151,7 @@ impl Respond for AcquisitionNavidrome {
 }
 
 struct AcquisitionApp {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     _directory: tempfile::TempDir,
@@ -171,6 +177,7 @@ impl AcquisitionApp {
         state
             .settings
             .set_raw("Library:DownloadPath", Some(&directory.path().to_string_lossy()));
+        state.music_folder.set_for_tests(directory.path());
         AcquisitionApp {
             app: app(&state),
             state,
@@ -1069,7 +1076,7 @@ impl Respond for LibraryNavidrome {
 /// A real executor, resolver and quarantine over a temporary music folder. Library actions
 /// are on, real (no dry run), Delete is on and alice is allowed, unless a test says otherwise.
 struct LibraryApp {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     directory: tempfile::TempDir,
@@ -1141,6 +1148,7 @@ impl LibraryApp {
         state
             .settings
             .set_raw("Library:DownloadPath", Some(&directory.path().to_string_lossy()));
+        state.music_folder.set_for_tests(directory.path());
         LibraryApp {
             app: app(&state),
             state,
@@ -1279,6 +1287,137 @@ async fn extensions_list_octo_library_actions_only_while_they_are_on_in_xml_too(
             assert_eq!(first_version(ours[0]).as_deref(), Some("1"), "enabled={enabled}");
         } else {
             assert!(ours.is_empty(), "enabled={enabled}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn extensions_list_octo_radio_discovery_only_while_radio_is_enabled() {
+    for (enabled, listed) in [(true, true), (false, false)] {
+        let t = AcquisitionApp::new(|s| {
+            s.last_fm.enable_radio = enabled;
+            s.last_fm.api_key = if enabled { "test-key".into() } else { String::new() };
+        })
+        .await;
+
+        let json_reply = get(
+            &t.app,
+            "/rest/getOpenSubsonicExtensions.view?f=json&v=1.16.1&c=octo-web",
+        )
+        .await;
+        let json_exts = extensions_of(&json_reply.envelope());
+        if listed {
+            assert_eq!(
+                extension(&json_exts, "octoRadioDiscovery"),
+                Some(&vec![1]),
+                "JSON should advertise octoRadioDiscovery v1 when enabled"
+            );
+            assert_eq!(
+                extension(&json_exts, "octoRadioFollowUp"),
+                Some(&vec![1]),
+                "JSON should advertise octoRadioFollowUp v1 when enabled"
+            );
+            let sources_pos = json_exts
+                .iter()
+                .position(|(n, _)| n == "octoRadioSources")
+                .expect("octoRadioSources listed");
+            let discovery_pos = json_exts
+                .iter()
+                .position(|(n, _)| n == "octoRadioDiscovery")
+                .expect("octoRadioDiscovery listed");
+            assert_eq!(discovery_pos, sources_pos + 1);
+            if let Some(stations_pos) = json_exts.iter().position(|(n, _)| n == "octoStations") {
+                assert!(discovery_pos < stations_pos);
+            }
+        } else {
+            assert!(
+                extension(&json_exts, "octoRadioDiscovery").is_none(),
+                "JSON must omit octoRadioDiscovery when radio is off"
+            );
+            assert!(
+                extension(&json_exts, "octoRadioFollowUp").is_none(),
+                "JSON must omit octoRadioFollowUp when radio is off"
+            );
+        }
+
+        let xml_reply = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
+        let xml_exts = xml_extensions(&xml_reply.text());
+        let ours: Vec<_> = xml_exts
+            .iter()
+            .filter(|e| e.attribute("name") == Some("octoRadioDiscovery"))
+            .collect();
+        if listed {
+            assert_eq!(ours.len(), 1);
+            assert_eq!(first_version(ours[0]).as_deref(), Some("1"));
+        } else {
+            assert!(ours.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn extensions_report_the_outside_music_mode_and_off_drops_the_outside_only_ones() {
+    use octo_core::settings::OutsideMusic;
+    for family in [false, true] {
+        for (mode, version) in [
+            (OutsideMusic::Off, 1),
+            (OutsideMusic::StreamOnly, 2),
+            (OutsideMusic::StreamAndSave, 3),
+        ] {
+            let t = AcquisitionApp::new(|s| {
+                s.subsonic.outside_music = mode;
+                s.family.enabled = family;
+                s.last_fm.enable_radio = true;
+                s.last_fm.api_key = "test-key".into();
+            })
+            .await;
+            let at = format!("{mode:?} family={family}");
+
+            let reply = get(
+                &t.app,
+                "/rest/getOpenSubsonicExtensions.view?f=json&v=1.16.1&c=octo-android",
+            )
+            .await;
+            let extensions = extensions_of(&reply.envelope());
+            let listed = extensions
+                .iter()
+                .filter(|(name, _)| name == "octoOutsideMusic")
+                .count();
+            assert_eq!(listed, 1, "{at}");
+            assert_eq!(
+                extension(&extensions, "octoOutsideMusic"),
+                Some(&vec![version]),
+                "{at}"
+            );
+            let shown = mode != OutsideMusic::Off;
+            for name in ["octoRadioDiscovery", "octoStreamVersionChanges"] {
+                assert_eq!(extension(&extensions, name).is_some(), shown, "{name} {at}");
+            }
+            assert_eq!(
+                extension(&extensions, "octoRadioFollowUp"),
+                Some(&vec![1]),
+                "a two-part radio is offered whatever the outside music setting: {at}"
+            );
+            assert_eq!(
+                extension(&extensions, "octoWanted").is_some(),
+                mode == OutsideMusic::StreamAndSave,
+                "octoWanted {at}"
+            );
+            assert!(extension(&extensions, "octoPlaylistSongs").is_some(), "{at}");
+
+            let xml = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
+            let elements = xml_extensions(&xml.text());
+            let ours: Vec<_> = elements
+                .iter()
+                .filter(|e| e.attribute("name") == Some("octoOutsideMusic"))
+                .collect();
+            assert_eq!(ours.len(), 1, "{at}");
+            assert_eq!(first_version(ours[0]), Some(version.to_string()), "{at}");
+            assert_eq!(
+                elements.iter().any(|e| e.attribute("name") == Some("octoWanted")),
+                mode == OutsideMusic::StreamAndSave,
+                "octoWanted in XML {at}"
+            );
         }
     }
 }
@@ -1556,7 +1695,7 @@ async fn remove_moves_the_file_to_quarantine_as_delete_for_the_caller() {
     assert_eq!(entry.action, LibraryAction::Delete);
     assert_eq!(entry.navidrome_id, SONG_ID);
     assert_eq!(entry.username, "alice");
-    assert_eq!(entry.state, LibraryActionState::Applied);
+    assert_eq!(entry.state, StoredActionState::Applied);
     assert!(!entry.dry_run);
 }
 
@@ -1584,7 +1723,7 @@ async fn remove_in_a_dry_run_is_rehearsed_and_moves_nothing() {
     assert!(!t.quarantine().exists());
     let journal = t.state.library_action_journal.recent(200);
     assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0].state, LibraryActionState::Rehearsed);
+    assert_eq!(journal[0].state, StoredActionState::Rehearsed);
 }
 
 #[tokio::test]
@@ -1777,7 +1916,7 @@ async fn remove_with_only_an_api_key_acts_for_its_listener() {
     let journal = t.state.library_action_journal.recent(200);
     assert_eq!(journal.len(), 1, "{journal:?}");
     assert_eq!(journal[0].username, "alice");
-    assert_eq!(journal[0].state, LibraryActionState::Applied);
+    assert_eq!(journal[0].state, StoredActionState::Applied);
 }
 
 #[tokio::test]
@@ -2037,4 +2176,223 @@ async fn get_upgrades_tells_the_person_a_hidden_askers_allowlist_skip_as_their_o
         envelope(&listed)["upgrades"][0]["detail"],
         "You are not on the allowlist."
     );
+}
+
+#[tokio::test]
+async fn stations_stays_last_with_song_fix() {
+    use octo_subsonic::subsonic_response_builder::{SONG_FIX_EXTENSION, STATIONS_EXTENSION};
+
+    let t = AcquisitionApp::new(|_| {}).await;
+
+    let base_json = t
+        .state
+        .subsonic_response_builder
+        .merge_open_subsonic_extensions_with(
+            "json", None, None, true, true, true, true, true, true, false, false,
+        );
+    let with_fix_json = super::extensions::with_song_fix_extension(base_json, "json");
+    let parsed_json: Value = serde_json::from_str(&with_fix_json.text()).expect("valid json");
+    let json_exts = extensions_of(&parsed_json["subsonic-response"]);
+    assert_eq!(extension(&json_exts, SONG_FIX_EXTENSION), Some(&vec![1]));
+    assert_eq!(
+        json_exts.last().map(|(name, _)| name.as_str()),
+        Some(STATIONS_EXTENSION)
+    );
+
+    let base_xml = t
+        .state
+        .subsonic_response_builder
+        .merge_open_subsonic_extensions_with(
+            "xml", None, None, true, true, true, true, true, true, false, false,
+        );
+    let with_fix_xml = super::extensions::with_song_fix_extension(base_xml, "xml");
+    let xml_exts = xml_extensions(&with_fix_xml.text());
+    let xml_names: Vec<&str> = xml_exts.iter().filter_map(|e| e.attribute("name")).collect();
+    assert!(xml_names.contains(&SONG_FIX_EXTENSION));
+    assert_eq!(xml_names.last().copied(), Some(STATIONS_EXTENSION));
+
+    let http_json = get(
+        &t.app,
+        "/rest/getOpenSubsonicExtensions.view?f=json&v=1.16.1&c=octo-android",
+    )
+    .await;
+    let live_exts = extensions_of(&http_json.envelope());
+    assert_eq!(extension(&live_exts, SONG_FIX_EXTENSION), Some(&vec![1]));
+
+    let http_xml = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
+    let live_xml = xml_extensions(&http_xml.text());
+    let song_fix_xml: Vec<_> = live_xml
+        .iter()
+        .filter(|e| e.attribute("name") == Some(SONG_FIX_EXTENSION))
+        .collect();
+    assert_eq!(song_fix_xml.len(), 1);
+    assert_eq!(first_version(song_fix_xml[0]).as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs() {
+    use crate::services::family::{FamilyCaller, Member, SharedLibraries};
+    use crate::services::library::OWNER_ONLY_SHARED;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use octo_core::family::abilities::{Abilities, Preset};
+
+    let t = LibraryApp::new(|s| {
+        s.family.enabled = true;
+        s.library_actions.allowed_users = vec!["member1".into()];
+        s.library_actions.actions.push(LibraryActionDefinition {
+            action: LibraryAction::WrongLyrics,
+            enabled: true,
+            ..Default::default()
+        });
+        s.library_actions.actions.push(LibraryActionDefinition {
+            action: LibraryAction::WrongCover,
+            enabled: true,
+            ..Default::default()
+        });
+    })
+    .await;
+    t.admin.store(false, std::sync::atomic::Ordering::SeqCst);
+    let members = crate::services::family::members_place::resolve(&t.state.settings, &t.state.music_folder);
+    std::fs::create_dir_all(&members).expect("the members folder Family keeps");
+    t.state.family_store.upsert_member(Member {
+        username: "member1".into(),
+        display_name: "Member 1".into(),
+        preset: Preset::Member,
+        edits: serde_json::Map::new(),
+        navidrome_user_id: "nd-member1".into(),
+        navidrome_password: String::new(),
+        personal_library_id: Some(7),
+        shared_libraries: SharedLibraries::All,
+        account_password: String::new(),
+        created: chrono::Utc::now(),
+        suspended: false,
+        ntfy_topic: String::new(),
+    });
+    let caller = FamilyCaller::member("member1", Preset::Member, Abilities::preset(Preset::Member));
+
+    // getLibraryActions reports personalEdits: true and offers "remove" for listed managed members.
+    let mut actions_req = Request::builder()
+        .uri(format!("/rest/getLibraryActions.view?{}", lib_auth("member1")))
+        .body(Body::empty())
+        .expect("req");
+    actions_req.extensions_mut().insert(caller.clone());
+    let actions_resp = super::extensions::get_library_actions(State((*t.state).clone()), actions_req).await;
+    let actions_body = actions_resp.into_body().collect().await.expect("body").to_bytes();
+    let actions_doc: Value = serde_json::from_slice(&actions_body).expect("json");
+    let actions = &envelope(&actions_doc)["libraryActions"];
+    assert_eq!(actions["personalEdits"], true, "{actions}");
+    assert_eq!(actions["admin"], false, "{actions}");
+    let offered: Vec<&str> = actions["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        offered.contains(&"remove"),
+        "remove offered for personalEdits: {offered:?}"
+    );
+    assert!(
+        offered.contains(&"retag"),
+        "retag offered for personalEdits: {offered:?}"
+    );
+
+    // Targeting the shared song via copy=true remove is skipped with OWNER_ONLY_SHARED and zero path echo.
+    let mut remove_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=remove&copy=true",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    remove_req.extensions_mut().insert(caller.clone());
+    let remove_resp = t
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            super::extensions::apply_library_action(State((*t.state).clone()), unlocked, remove_req)
+        })
+        .await
+        .expect("ok");
+    let remove_body = remove_resp.into_body().collect().await.expect("body").to_bytes();
+    let remove_doc: Value = serde_json::from_slice(&remove_body).expect("json");
+    let remove_outcome = action(&remove_doc);
+    assert_eq!(remove_outcome["state"], "skipped", "{remove_doc}");
+    assert_eq!(remove_outcome["detail"], OWNER_ONLY_SHARED);
+    assert!(t.song_file().exists(), "shared file was never touched");
+
+    // Targeting the shared song via retag is also skipped with OWNER_ONLY_SHARED.
+    let mut retag_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=retag&year=2025",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    retag_req.extensions_mut().insert(caller.clone());
+    let retag_resp = t
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            super::extensions::apply_library_action(State((*t.state).clone()), unlocked, retag_req)
+        })
+        .await
+        .expect("ok");
+    let retag_body = retag_resp.into_body().collect().await.expect("body").to_bytes();
+    let retag_doc: Value = serde_json::from_slice(&retag_body).expect("json");
+    let retag_outcome = &envelope(&retag_doc)["libraryAction"];
+    assert_eq!(retag_outcome["state"], "skipped", "{retag_doc}");
+    assert_eq!(retag_outcome["detail"], OWNER_ONLY_SHARED);
+
+    // Targeting the shared song via lyrics or cover-swap is also skipped with
+    // OWNER_ONLY_SHARED (routed through the scoped executor rather than refused as owner-only error).
+    for action_name in ["lyrics", "cover-swap"] {
+        let mut req = Request::builder()
+            .uri(format!(
+                "/rest/libraryAction.view?{}&id={SONG_ID}&action={action_name}",
+                lib_auth("member1")
+            ))
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(caller.clone());
+        let resp = t
+            .state
+            .placement_gate
+            .run_root(|unlocked| {
+                super::extensions::apply_library_action(State((*t.state).clone()), unlocked, req)
+            })
+            .await
+            .expect("ok");
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let doc: Value = serde_json::from_slice(&body).expect("json");
+        let outcome = action(&doc);
+        assert_eq!(outcome["state"], "skipped", "{action_name}: {doc}");
+        assert_eq!(outcome["detail"], OWNER_ONLY_SHARED, "{action_name}: {doc}");
+    }
+
+    // Asking for a better copy of a shared song returns a clean sentence without internal IDs.
+    let mut upgrade_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=upgrade",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    upgrade_req.extensions_mut().insert(caller);
+    let upgrade_resp = t
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            super::extensions::apply_library_action(State((*t.state).clone()), unlocked, upgrade_req)
+        })
+        .await
+        .expect("ok");
+    let upgrade_body = upgrade_resp.into_body().collect().await.expect("body").to_bytes();
+    let upgrade_doc: Value = serde_json::from_slice(&upgrade_body).expect("json");
+    let upgrade_outcome = action(&upgrade_doc);
+    assert_eq!(upgrade_outcome["state"], "pending", "{upgrade_doc}");
+    assert_eq!(upgrade_outcome["detail"], "Asked for a better copy.");
 }

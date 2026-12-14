@@ -142,7 +142,7 @@ async fn no_credential_is_ever_returned() {
             ..Default::default()
         },
     );
-    let app = app(state);
+    let app = app((*state).clone());
     for url in [
         "/api/admin/settings",
         "/api/admin/raw-config",
@@ -296,7 +296,7 @@ async fn slskd_password_is_never_returned() {
     let mut settings = AppSettings::default();
     settings.soulseek.password = Some("synthetic-slskd-password".into());
     let state = AppState::for_tests(settings);
-    let app = app(state.clone());
+    let app = app((*state).clone());
     for url in ["/api/admin/settings", "/api/admin/raw-config"] {
         let reply = get(&app, url).await;
         assert!(!reply.text().contains("synthetic-slskd-password"), "{url}");

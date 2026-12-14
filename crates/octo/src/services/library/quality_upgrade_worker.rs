@@ -28,9 +28,11 @@ use super::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use super::upgrade_queue::{
     ApplyFn, HoldOverFn, MornyeHold, OfflineFn, apply_with, mornye_hold_over_with, soulseek_offline_with,
 };
-use super::{LibraryActionOutcome, LibraryActionState, NavidromePlaylistApi, UpgradeQueue, UpgradeSources};
+use super::{LibraryActionOutcome, LibraryActionState, UpgradeQueue, UpgradeSources};
 use crate::services::common::IAcquisitionActivity;
 use crate::services::framework::DotnetDictionary;
+use crate::services::library::library_api::LibraryApi;
+use crate::services::outside_music::{OutsideMusicRefused, outside_saves};
 use crate::services::soulseek::ISoulseekLink;
 use crate::services::state_file;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -381,7 +383,7 @@ impl QualityUpgradeWorker {
         store: Arc<QualityUpgradeStore>,
         executor: Arc<LibraryActionExecutor>,
         activity: Arc<dyn IAcquisitionActivity>,
-        navidrome: Arc<NavidromePlaylistApi>,
+        navidrome: Arc<dyn LibraryApi>,
         identity: NavidromeIdentityService,
         settings: Arc<SettingsStore>,
         soulseek: Option<Arc<dyn ISoulseekLink>>,
@@ -396,7 +398,7 @@ impl QualityUpgradeWorker {
             apply: apply_with(executor),
             list_songs: Arc::new(move || {
                 let navidrome = navidrome.clone();
-                async move { Self::walk(&navidrome).await }.boxed()
+                async move { Self::walk(navidrome.as_ref()).await }.boxed()
             }),
             // Out only when every source is: a Soulseek outage leaves Lidarr when it is set up.
             soulseek_offline: soulseek_offline_with(sources.clone(), soulseek),
@@ -546,6 +548,18 @@ impl QualityUpgradeWorker {
         }
     }
 
+    fn outside_off(refused: OutsideMusicRefused) -> WhyOff {
+        let mode = if refused.0.shows_outside() {
+            "Stream only"
+        } else {
+            "off"
+        };
+        WhyOff {
+            words: format!("Outside music is {mode}, so this server doesn't save songs found online."),
+            tab: Some("search/outside-music"),
+        }
+    }
+
     /// The library path and size, never the Navidrome id: ids change when a file moves, and
     /// Navidrome 0.64 changed all of them. A failed upgrade puts the original back unchanged, so
     /// its key holds. A successful one turns it into a FLAC, which is never picked.
@@ -597,6 +611,9 @@ impl QualityUpgradeWorker {
     /// One minute's check: off, not due, busy, Soulseek out, Navidrome silent, nothing left, or
     /// one song tried.
     pub async fn tick(&self) -> Tick {
+        if outside_saves(&self.settings.current()).is_err() {
+            return Tick::Off;
+        }
         let settings = self.settings.current().library_actions.clone();
         let seams = self.seams();
         let policy = Self::run_policy(&settings);
@@ -851,12 +868,15 @@ impl QualityUpgradeWorker {
         let state = self.store.snapshot();
         let policy = Self::run_policy(&settings);
         let missing = (seams.missing_source)();
-        let off = Self::why_off(
-            &policy,
-            settings.effective_upgrade_per_week(),
-            (seams.has_admin_identity)(),
-            missing.as_ref(),
-        );
+        let off = match outside_saves(&self.settings.current()) {
+            Err(refused) if settings.effective_upgrade_per_week() > 0 => Some(Self::outside_off(refused)),
+            _ => Self::why_off(
+                &policy,
+                settings.effective_upgrade_per_week(),
+                (seams.has_admin_identity)(),
+                missing.as_ref(),
+            ),
+        };
         let next = match (
             off.is_none(),
             Self::interval(settings.effective_upgrade_per_week()),
@@ -913,7 +933,7 @@ impl QualityUpgradeWorker {
     }
 
     /// One walk of the whole list: every song, or none and why (never a partial list).
-    async fn walk(api: &NavidromePlaylistApi) -> SongsWalked {
+    async fn walk(api: &dyn LibraryApi) -> SongsWalked {
         match api.list_all_songs().await {
             Ok(songs) => SongsWalked::of(songs, true),
             Err(failure) => SongsWalked {

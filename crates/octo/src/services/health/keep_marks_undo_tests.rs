@@ -2,16 +2,22 @@
 //! brings back, so Put back, a carry's hand back and an unfinished move all work after the
 //! server starts again, from every way out of the trash.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::services::library::QuarantineManifest;
 use crate::services::library::kept_notes::KeptCarry;
 use crate::services::library::library_action_executor::AnswersAt;
 use crate::services::library::library_action_journal::JournalStamp;
+use crate::services::library::{LibraryActionState, QuarantineManifest};
 
 // ---- the harness -----------------------------------------------------------------------------
 
@@ -83,7 +89,7 @@ impl Factory {
             },
         );
         configure(&state, &self.navidrome);
-        state
+        (*state).clone()
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -343,8 +349,15 @@ fn every_restore_route_calls_the_one_restore() {
             include_str!("../../controllers/admin/health_versions.rs"),
         ),
     ] {
-        assert!(source.contains("edits.restore("), "{route}");
-        assert!(!source.contains("quarantine.restore("), "{route}");
+        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("edits.restore(")
+                || compact.contains("edits.restore_unlocked(")
+                || compact.contains(".restore_scoped(")
+                || compact.contains(".restore_scoped_unlocked("),
+            "{route}"
+        );
+        assert!(!compact.contains("quarantine.restore("), "{route}");
     }
 }
 
@@ -571,7 +584,9 @@ async fn a_failed_kept_aside_write_changes_nothing_and_lets_go_of_the_claim() {
     );
     let job = tokio::time::timeout(
         Duration::from_secs(5),
-        f.state.library_write_gate.begin_job("Tidy artists"),
+        f.state
+            .library_write_gate
+            .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists"),
     )
     .await;
     assert!(job.is_ok_and(|job| job.is_ok()), "the gate is free");
@@ -622,7 +637,7 @@ async fn a_failed_commit_write_undoes_at_once() {
     let rows = f.state.library_action_journal.recent(10);
     assert_eq!(
         rows.iter()
-            .filter(|row| row.key.contains("keep-marks:") && row.state == LibraryActionState::Failed)
+            .filter(|row| row.key.contains("keep-marks:") && row.state == StoredActionState::Failed)
             .count(),
         2
     );
@@ -853,7 +868,7 @@ async fn the_dashboard_removes_and_moves_on_default_settings_and_an_app_only_reh
         .into_iter()
         .find(|entry| entry.navidrome_id == "B" && entry.action == LibraryAction::Delete)
         .expect("the removal's entry");
-    assert_eq!(removed.state, LibraryActionState::Applied);
+    assert_eq!(removed.state, StoredActionState::Applied);
     assert!(!removed.dry_run);
     assert!(removed.via.is_some_and(|via| via.is_dashboard()));
 
@@ -916,7 +931,7 @@ async fn an_unfinished_move_finishes_at_start_with_library_actions_off() {
     assert_eq!(f.navidrome.tracks("p1"), ["x", "B", "y"]);
     assert!(note_at(&state, &best).kept_move.expect("the move").finished);
     let entry = row(&state, &target_key);
-    assert_eq!(entry.state, LibraryActionState::Applied);
+    assert_eq!(entry.state, StoredActionState::Applied);
     assert_eq!(entry.username, "alice");
     assert!(!entry.dry_run);
 }
@@ -935,7 +950,7 @@ async fn a_move_navidrome_does_not_keep_is_put_back_at_start() {
 
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
     assert_eq!(genre(&f, A_BEST).as_deref(), Some("best copy"));
-    assert_eq!(row(&state, &target_key).state, LibraryActionState::Failed);
+    assert_eq!(row(&state, &target_key).state, StoredActionState::Failed);
 }
 
 /// A move stopped before its commit point is undone at start: the marked copy is back byte for
@@ -969,7 +984,7 @@ async fn a_move_stopped_before_its_commit_point_is_undone_at_start() {
             .iter()
             .find(|row| row.key.contains("keep-marks:") && row.navidrome_id == "B")
             .expect("the marked copy's entry");
-        assert_eq!(marked.state, LibraryActionState::Failed);
+        assert_eq!(marked.state, StoredActionState::Failed);
         assert_eq!(marked.detail.as_deref(), Some(STOPPED_PART_WAY));
     }
 }
@@ -1299,8 +1314,10 @@ fn a_claim_never_walks_and_every_miss_walk_runs_off_the_async_threads() {
     }
     // Every walk is in `walk_notes`, on the blocking pool, or in the start pass's disk work,
     // which runs only there.
-    assert_eq!(source.matches(".walk_kept(").count(), 3, "the walk sites");
-    assert!(body(&source, "async fn walk_notes(").contains("spawn_blocking(move || quarantine.walk_kept("));
+    assert_eq!(source.matches(".walk_kept_roots(").count(), 3, "the walk sites");
+    assert!(
+        body(&source, "async fn walk_notes(").contains("spawn_blocking(move || quarantine.walk_kept_roots(")
+    );
     assert_eq!(source.matches("start_disk(").count(), 2, "its one call");
     assert!(source.contains("spawn_blocking(move || me.start_disk("));
     for finding in [
@@ -1643,10 +1660,13 @@ async fn the_uncommitted_undo_claims_and_re_checks() {
 
     drop(held);
     keep.after_sweep(Vec::new(), CancellationToken::new()).await;
-    until("the retry undid it", || {
-        genre(&f, B_FLAC).as_deref() == Some("marked copy")
-    })
-    .await;
+    assert!(keep.retry_running(), "the retry started");
+    until("the retry ended", || !keep.retry_running()).await;
+    assert_eq!(
+        genre(&f, B_FLAC).as_deref(),
+        Some("marked copy"),
+        "the retry undid it"
+    );
 }
 
 /// A finished move is confirmed once: neither the start pass nor the hourly retry asks again.
@@ -1829,7 +1849,7 @@ async fn an_answer_of_not_there_still_puts_the_move_back() {
 
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
-    assert_eq!(row(&f.state, &target_key).state, LibraryActionState::Failed);
+    assert_eq!(row(&f.state, &target_key).state, StoredActionState::Failed);
 }
 
 /// The retry skips while the start pass runs, and the pass finishes the move once. Fails if the
@@ -1905,11 +1925,11 @@ async fn a_finish_completes_leftover_pending_rows() {
 
     let state = f.reopen();
     state.library_action_journal.reconcile(None);
-    assert_eq!(row(&state, &record.audio_key).state, LibraryActionState::Pending);
+    assert_eq!(row(&state, &record.audio_key).state, StoredActionState::Pending);
     keep_of(&state).start_pass(CancellationToken::new()).await;
 
-    assert_eq!(row(&state, &record.target_key).state, LibraryActionState::Applied);
-    assert_eq!(row(&state, &record.audio_key).state, LibraryActionState::Applied);
+    assert_eq!(row(&state, &record.target_key).state, StoredActionState::Applied);
+    assert_eq!(row(&state, &record.audio_key).state, StoredActionState::Applied);
 }
 
 /// Reconcile leaves keep-marks entries to the start pass, which undoes the stopped move and ends
@@ -1932,11 +1952,11 @@ async fn reconcile_leaves_keep_marks_entries_to_the_start_pass() {
             .find(|row| row.key.contains("keep-marks:") && row.navidrome_id == "B")
             .expect("the marked copy's entry")
     };
-    assert_eq!(marked(&state).state, LibraryActionState::Pending);
+    assert_eq!(marked(&state).state, StoredActionState::Pending);
 
     keep_of(&state).start_pass(CancellationToken::new()).await;
 
-    assert_eq!(marked(&state).state, LibraryActionState::Failed);
+    assert_eq!(marked(&state).state, StoredActionState::Failed);
     assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
 }
 
@@ -2044,7 +2064,7 @@ async fn moved_by_an_older_build(f: &Factory, kept: Option<bool>) -> (String, St
     }
     f.state.library_action_journal.complete(
         &record.target_key,
-        LibraryActionState::Applied,
+        StoredActionState::Applied,
         Some("Replaced."),
         None,
         kept,
@@ -2166,7 +2186,7 @@ async fn a_move_the_updates_restart_cut_off_is_backfilled_unfinished() {
     }
     f.state.library_action_journal.complete(
         &record.audio_key,
-        LibraryActionState::Applied,
+        StoredActionState::Applied,
         Some("Removed."),
         Some(best.as_str()),
         None,
@@ -2183,7 +2203,7 @@ async fn a_move_the_updates_restart_cut_off_is_backfilled_unfinished() {
             .kept_move
             .is_some_and(|record| record.finished)
     );
-    assert_eq!(row(&state, &record.target_key).state, LibraryActionState::Applied);
+    assert_eq!(row(&state, &record.target_key).state, StoredActionState::Applied);
     assert_eq!(
         again.app_move_back("B", "alice").await.detail.as_deref(),
         Some(PUT_BOTH_BACK)
@@ -2384,9 +2404,9 @@ async fn leftover_keep_marks_rows_are_settled_by_todays_rules() {
         "BetterQuality|S|keep-marks:2",
         "Delete|T|keep-marks:3",
     ] {
-        assert_ne!(state_of(key), LibraryActionState::Pending, "{key}");
+        assert_ne!(state_of(key), StoredActionState::Pending, "{key}");
     }
-    assert_eq!(state_of("Delete|U|keep-marks:4"), LibraryActionState::Pending);
+    assert_eq!(state_of("Delete|U|keep-marks:4"), StoredActionState::Pending);
     assert!(f.path("Leftovers/source.flac").exists(), "nothing moved");
 }
 
@@ -2722,14 +2742,16 @@ async fn a_routed_carry_restore_does_the_plain_restores_steps() {
         .into_iter()
         .find(|row| row.navidrome_id == "B" && row.action == LibraryAction::Delete)
         .expect("the removal's entry");
-    let asked = f.state.library_rescan.asked();
+    let rescan = &f.state.library_rescan;
+    let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
 
     let answer = f.state.library_edits.app_restore("B", "alice").await;
 
     assert_eq!(answer.state, "applied", "{answer:?}");
     assert!(maps(&f.state, "teardrop-b", &f.path(B_FLAC)).await);
-    assert_eq!(row(&f.state, &removal.key).state, LibraryActionState::Restored);
-    assert_eq!(f.state.library_rescan.asked(), asked + 1);
+    assert_eq!(row(&f.state, &removal.key).state, StoredActionState::Restored);
+    assert_eq!(rescan.scheduled(), scheduled + 1, "one scan for the put back");
+    assert!(rescan.asked() > asked, "the put back asked for a scan");
     until("the carry came off", || carry_undone(&f)).await;
 }
 
@@ -2745,23 +2767,29 @@ async fn a_routed_put_back_does_both_halves_steps_and_asks_for_a_scan() {
             .library_action_quarantine
             .record_mappings(&best, &[outside("teardrop-a")]);
         let record = note_at(&f.state, &best).kept_move.expect("the move");
-        let asked = f.state.library_rescan.asked();
+        let rescan = &f.state.library_rescan;
+        let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
 
         let answer = f.state.library_edits.app_restore(id, "alice").await;
 
         assert_eq!(answer.detail.as_deref(), Some(PUT_BOTH_BACK), "{id}: {answer:?}");
         assert_eq!(
             row(&f.state, &record.target_key).state,
-            LibraryActionState::Restored,
+            StoredActionState::Restored,
             "{id}"
         );
         assert_eq!(
             row(&f.state, &record.audio_key).state,
-            LibraryActionState::Restored,
+            StoredActionState::Restored,
             "{id}"
         );
         assert!(maps(&f.state, "teardrop-a", &f.path(A_BEST)).await, "{id}");
-        assert_eq!(f.state.library_rescan.asked(), asked + 1, "{id}");
+        assert_eq!(
+            rescan.scheduled(),
+            scheduled + 1,
+            "{id}: one scan for the put back"
+        );
+        assert!(rescan.asked() > asked, "{id}: the put back asked for a scan");
     }
 }
 
@@ -2801,4 +2829,71 @@ async fn trash_past_the_journal_cap_is_put_back_with_its_undo() {
     assert_eq!(removal_back.state, "applied", "{removal_back:?}");
     assert!(f.path(C_FLAC).exists());
     until("the carried rating came off", || f.admin("B").1 == 0).await;
+}
+
+#[tokio::test]
+async fn start_pass_waits_for_reconciled_and_music_root_outer_loop() {
+    use crate::services::gate::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let f = Factory::new().await;
+    the_pair(&f);
+    let keep = f.keep();
+    keep.stop_at(StopAt::AfterStamp);
+    assert_eq!(
+        keep.app_move_sound("B", "A", "alice", &IndexMap::new())
+            .await
+            .state,
+        "stopped"
+    );
+
+    let mut settings = (*f.state.settings.current()).clone();
+    settings.gate.gate_probe_start_ms = 5;
+    settings.gate.gate_probe_cap_ms = 20;
+    let checker = Arc::new(ScriptedChecker::new(f.root.clone(), f._dir.path().join("pool")));
+    checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
+
+    // Build a reopened app with startup adoption held so start_pass proves both waits.
+    let state = AppState::for_tests_with(
+        settings,
+        TestServices {
+            config_dir: Some(f._dir.path().join("config")),
+            raw_settings: vec![(
+                "Library:DownloadPath".into(),
+                f.root.to_string_lossy().into_owned(),
+            )],
+            gate_checker: Some(checker.clone()),
+            hold_action_reconcile: true,
+            ..Default::default()
+        },
+    );
+    configure(&state, &f.navidrome);
+
+    let stop = CancellationToken::new();
+    let started = tokio::spawn({
+        let keep = keep_of(&state);
+        let stop = stop.clone();
+        async move { keep.start_pass(stop).await }
+    });
+
+    // While reconciled is false, start_pass must not touch or check the music root.
+    tokio::task::yield_now().await;
+    assert_eq!(
+        checker.checks_for(Target::MusicRoot),
+        0,
+        "start_pass must await journal.reconciled() before checking the music root"
+    );
+
+    // Run startup adoption while the music root is still closed: reconciled flips true and
+    // start_pass checks and parks on the closed root.
+    state.library_action_executor.start_runtime();
+    until("start_pass parked on closed music root", || {
+        checker.checks_for(Target::MusicRoot) >= 1 && state.placement_gate.parked(Target::MusicRoot) >= 1
+    })
+    .await;
+
+    // Reopen the music root: start_pass runs start_disk and undoes the uncommitted move.
+    checker.set_pass(Target::MusicRoot);
+    started.await.expect("start_pass finished");
+    assert_eq!(genre(&f, B_FLAC).as_deref(), Some("marked copy"));
 }

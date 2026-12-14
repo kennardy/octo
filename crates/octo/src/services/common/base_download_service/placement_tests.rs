@@ -391,7 +391,7 @@ fn tagged_with_recording(path: &Path, recording: &str) {
     std::fs::write(path, mp3()).expect("written");
     let mut file = TagFile::open(path).expect("opens");
     tag_writer_extras::set_recording_id(&mut file, recording);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 #[tokio::test]
@@ -915,7 +915,7 @@ async fn enrich_files_own_album_beats_the_title() {
         let mut file = TagFile::open(&path).expect("opens");
         file.set_album(Some("Peer Album"));
         file.set_album_artists(&["Peer Artist".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let mut song = song("A", "T");
@@ -934,7 +934,7 @@ async fn enrich_compilation_flag_on_the_file_keeps_the_title_out_of_the_album() 
     {
         let mut file = TagFile::open(&path).expect("opens");
         tag_writer_extras::set_compilation(&mut file, true);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let mut song = song("A", "T");
@@ -974,7 +974,7 @@ fn replacement(root: &Root) -> Replacement {
     {
         let mut file = TagFile::open(&original).expect("opens");
         file.set_title(Some("Teardrop"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let staged = harness
         .service
@@ -1111,7 +1111,8 @@ async fn write_sidecars_new_album_folder_in_organized_gets_a_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(root.join("A/Album/cover.jpg").is_file());
 }
@@ -1135,7 +1136,8 @@ async fn write_sidecars_existing_album_folder_gets_no_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!album_dir.join("cover.jpg").exists());
 }
@@ -1150,7 +1152,8 @@ async fn write_sidecars_flat_never_gets_a_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!root.join("cover.jpg").exists());
 }
@@ -1171,10 +1174,75 @@ async fn write_sidecars_never_replaces_an_existing_cover() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!root.join("A/Album/cover.jpg").exists());
     assert_eq!(std::fs::read(&existing).expect("read"), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn write_sidecars_and_fix_landed_extension_refuse_stale_pass() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let root = Root::new();
+    let harness = root.service(FolderStructure::Organized, vec![]);
+    let checker = Arc::new(ScriptedChecker::new(
+        root.path().to_path_buf(),
+        root.join(".pool-unused"),
+    ));
+    harness.service.gate_parts.gate.set_checker(checker);
+
+    let placement = place(
+        &harness,
+        &song("A", "T"),
+        &requested("A", "T", "Album", Some(1)),
+        &root.landed("x.mp3", &mp3()),
+    )
+    .await;
+
+    let incoming = root.join(".octo-incoming");
+    std::fs::create_dir_all(&incoming).expect("incoming");
+    let misnamed = incoming.join("misnamed.mp3");
+    std::fs::write(&misnamed, flac()).expect("write flac bytes");
+
+    let gate = Arc::clone(&harness.service.gate_parts.gate);
+    let gate_inner = Arc::clone(&gate);
+    let checked = gate
+        .run_root(|mut unlocked| async move {
+            gate_inner
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+        })
+        .await;
+    let passes = match checked {
+        crate::services::gate::check::PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected open pass set, got {other:?}"),
+    };
+    harness
+        .service
+        .gate_parts
+        .gate
+        .bump_epoch_for_tests(Target::MusicRoot);
+
+    harness
+        .service
+        .write_sidecars_with_pass(&passes, &Song::default(), &placement, Some(&COVER_BYTES));
+    assert!(!root.join("A/Album/cover.jpg").exists());
+
+    let misnamed_str = misnamed.to_string_lossy().into_owned();
+    let ext_err = harness
+        .service
+        .fix_landed_extension(&passes, &misnamed_str, "test", "ext-stale")
+        .expect_err("stale pass must abort extension fix");
+    assert!(
+        ext_err
+            .downcast_ref::<GatedFsError>()
+            .is_some_and(GatedFsError::is_stale)
+    );
+    assert!(misnamed.exists());
+    assert!(!incoming.join("misnamed.flac").exists());
 }
 
 /// The small helpers the placement stands on, at their edges: a root, a bare name, no file.
@@ -1251,7 +1319,7 @@ mod cover_keep {
         if let Some(cover) = cover {
             let mut file = TagFile::open(&path).expect("opens");
             file.set_pictures(&[TagPicture::front_cover(cover.to_vec(), "image/jpeg")]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         path
     }
@@ -1341,7 +1409,7 @@ mod cover_keep {
 
         harness
             .service
-            .write_metadata_replacing(&staged, &mut cover_song(&server), Some(&original))
+            .write_metadata_replacing(None, &staged, &mut cover_song(&server), Some(&original))
             .await;
 
         assert_eq!(cover_of(&staged), Some(old_cover));
@@ -1366,7 +1434,7 @@ fn idle_lyrics_writer() -> Arc<crate::services::lyrics::LyricsSidecarWriter> {
 }
 
 /// Whether placing one download queues its lyrics, with the two switches set so.
-fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Option<bool>) -> bool {
+async fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Option<bool>) -> bool {
     let root = Root::new();
     let writer = idle_lyrics_writer();
     let harness = build(
@@ -1393,23 +1461,26 @@ fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Option<bo
     let placement = Placement::new(root.text("A - T.mp3"), true);
     std::fs::write(&placement.path, mp3()).expect("written");
 
-    harness.service.write_sidecars(&Song::default(), &placement, None);
+    harness
+        .service
+        .write_sidecars(&Song::default(), &placement, None)
+        .await;
 
     writer.queued() == 1
 }
 
 #[tokio::test]
 async fn lyrics_for_downloads_alone_saves_each_downloads_lyrics() {
-    assert!(download_queues_lyrics(false, Some(true)));
+    assert!(download_queues_lyrics(false, Some(true)).await);
 }
 
 #[tokio::test]
 async fn lyrics_as_songs_play_alone_saves_nothing_for_a_download() {
-    assert!(!download_queues_lyrics(true, Some(false)));
+    assert!(!download_queues_lyrics(true, Some(false)).await);
 }
 
 #[tokio::test]
 async fn an_install_from_before_the_two_switches_keeps_its_download_lyrics() {
-    assert!(download_queues_lyrics(true, None));
-    assert!(!download_queues_lyrics(false, None));
+    assert!(download_queues_lyrics(true, None).await);
+    assert!(!download_queues_lyrics(false, None).await);
 }
