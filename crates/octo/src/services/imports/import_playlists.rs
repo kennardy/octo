@@ -8,8 +8,12 @@ use tracing::{info, warn};
 
 use super::ImportList;
 use super::import_models::import_sources;
+use super::import_streaming;
+use crate::services::common::acquisition_tracker;
 use crate::services::library::NavidromePlaylistApi;
-use crate::services::playlists::held_playlists::HeldSlot;
+use crate::services::playlists::held_playlists::{CreateOutcome, CreateRequest, HeldSlot};
+use crate::services::playlists::held_store::{HeldEntry, SongSnapshot};
+use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// How keeping a list's playlist went.
@@ -269,6 +273,172 @@ impl ImportPlaylists {
             note,
             deleted: false,
             songs: wanted.len() as i32,
+        }
+    }
+
+    /// Converts an imported list into a standalone editable Navidrome playlist backed by
+    /// `HeldPlaylists` (when any tracks are not yet in the library), preserving exact track order
+    /// for both local and streamed songs without starting bulk downloads.
+    pub async fn adopt_editable(&self, list: &ImportList) -> PlaylistSyncResult {
+        if list.tracks.is_empty() {
+            return PlaylistSyncResult::failed(
+                list.playlist_id.clone(),
+                Some("This list has no songs to put in a playlist.".to_string()),
+                0,
+            );
+        }
+        if let Some(existing_id) = list.playlist_id.as_deref()
+            && self.navidrome.exists(existing_id).await == Some(true)
+        {
+            return PlaylistSyncResult {
+                ok: true,
+                playlist_id: Some(existing_id.to_string()),
+                note: list.playlist_note.clone(),
+                deleted: false,
+                songs: list.tracks.len() as i32,
+            };
+        }
+
+        let held = self.held.as_ref().and_then(|slot| slot.read().clone());
+        let candidate_libs: Vec<String> = list.tracks.iter().filter_map(|t| t.library_id.clone()).collect();
+        let readable_set: std::collections::HashSet<String> = match &held {
+            Some(held) if !candidate_libs.is_empty() => {
+                match held.readable_library_ids(&list.owner, candidate_libs).await {
+                    Ok(ids) => ids.into_iter().collect(),
+                    Err(_) => {
+                        return PlaylistSyncResult::failed(
+                            list.playlist_id.clone(),
+                            Some("Navidrome could not be reached right now.".to_string()),
+                            0,
+                        );
+                    }
+                }
+            }
+            _ => candidate_libs.into_iter().collect(),
+        };
+
+        let now = held.as_ref().map(|h| h.now()).unwrap_or_else(chrono::Utc::now);
+        let mut entries: Vec<HeldEntry> = Vec::with_capacity(list.tracks.len());
+        let mut library_only: Vec<String> = Vec::new();
+        for track in &list.tracks {
+            if let Some(lib_id) = track.library_id.as_ref().filter(|id| readable_set.contains(*id)) {
+                library_only.push(lib_id.clone());
+                entries.push(HeldEntry {
+                    library_id: Some(lib_id.clone()),
+                    outside_id: None,
+                    provider: None,
+                    external_id: None,
+                    key: None,
+                    seed_id: None,
+                    seed: None,
+                    song: None,
+                    added: now,
+                });
+            } else if let Some(held) = &held {
+                let routing = import_streaming::preview_routing(track);
+                let ext_id = held.register_routing(routing.clone());
+                let provider = SoulseekMetadataService::PROVIDER_NAME.to_string();
+                let key = acquisition_tracker::key_of(&provider, &ext_id);
+                let isrcs = track.isrc.iter().cloned().collect();
+                entries.push(HeldEntry {
+                    library_id: None,
+                    outside_id: Some(ext_id.clone()),
+                    provider: Some(provider),
+                    external_id: Some(ext_id.clone()),
+                    key: Some(key),
+                    seed_id: Some(ext_id.clone()),
+                    seed: Some(Arc::new(routing)),
+                    song: Some(SongSnapshot {
+                        title: track.title.clone(),
+                        artist: track.artist.clone(),
+                        album: track.album.clone().unwrap_or_default(),
+                        seconds: track.seconds,
+                        isrcs,
+                        cover_art: Some(ext_id),
+                        ..Default::default()
+                    }),
+                    added: now,
+                });
+            }
+        }
+
+        if entries.is_empty() {
+            return PlaylistSyncResult::failed(
+                None,
+                Some("No playable songs could be added to this playlist.".to_string()),
+                0,
+            );
+        }
+
+        let Some(new_id) = self.navidrome.create(&list.name, None).await else {
+            return PlaylistSyncResult::failed(
+                None,
+                Some("Navidrome could not create the playlist.".to_string()),
+                0,
+            );
+        };
+        let admin = self.navidrome.admin_name();
+        let mut note = None;
+        if !admin.as_deref().is_some_and(|a| eq_ignore_case(a, &list.owner))
+            && !self.navidrome.give_to(&new_id, &list.owner).await
+        {
+            note = Some(format!(
+                "Navidrome lists it under {}: it could not be given to {}.",
+                admin.as_deref().unwrap_or("Octo's admin account"),
+                list.owner
+            ));
+            warn!(
+                "Editable playlist {new_id} for {} stays the admin's: Navidrome would not change its owner",
+                list.owner
+            );
+        }
+        for chunk in library_only.chunks(Self::ADD_CHUNK) {
+            if !self.navidrome.add(&new_id, chunk).await {
+                return self.give_up(new_id, note, true, 0).await;
+            }
+        }
+
+        let total = entries.len() as i32;
+        let has_outside = entries.iter().any(HeldEntry::streams);
+        if has_outside && let Some(held) = &held {
+            let created_id = new_id.clone();
+            let request = CreateRequest {
+                owner: list.owner.clone(),
+                name: list.name.clone(),
+                entries,
+                skipped: Vec::new(),
+                before: Vec::new(),
+                relay: Box::pin(async move { Ok(created_id) }),
+            };
+            match held.create_with_outside(request).await {
+                Ok(CreateOutcome::Held { .. }) => {}
+                Ok(CreateOutcome::Relayed(_)) => {
+                    let mut failed = self.give_up(new_id, note, true, 0).await;
+                    failed
+                        .note
+                        .get_or_insert_with(|| "Could not save the playlist's streamed songs.".to_string());
+                    return failed;
+                }
+                Err(error) => {
+                    let mut failed = self.give_up(new_id, note, true, 0).await;
+                    failed.note = Some(error.message().to_string());
+                    return failed;
+                }
+            }
+        }
+
+        info!(
+            "Adopted imported list '{}' for {} as editable playlist {new_id} ({total} songs, {} in library)",
+            list.name,
+            list.owner,
+            library_only.len()
+        );
+        PlaylistSyncResult {
+            ok: true,
+            playlist_id: Some(new_id),
+            note,
+            deleted: false,
+            songs: total,
         }
     }
 

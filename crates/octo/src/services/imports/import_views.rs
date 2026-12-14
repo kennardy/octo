@@ -48,6 +48,8 @@ pub struct ListSummary {
     pub keep_playlist: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stream_without_downloading: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub editable_playlist: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub streaming_playlist_id: Option<String>,
     pub playlist_id: Option<String>,

@@ -110,6 +110,7 @@ struct Rig {
     service: Arc<ImportService>,
     library: Arc<Mutex<Vec<LibrarySongRow>>>,
     navidrome: Arc<FakeNavidrome>,
+    settings: Arc<SettingsStore>,
 }
 
 async fn rig() -> Rig {
@@ -180,7 +181,7 @@ async fn rig_with_file(
             SpotifyLinkReader::client(),
             &server.uri(),
         )),
-        settings,
+        settings: settings.clone(),
         tracker: None,
     });
     service.set_clock(clock);
@@ -193,6 +194,7 @@ async fn rig_with_file(
         service,
         library,
         navidrome,
+        settings,
     }
 }
 
@@ -1100,4 +1102,64 @@ async fn the_trickle_names_its_state_in_words() {
     let view = serde_json::to_value(rig.service.overview("alice")).expect("json");
     assert_eq!(view["trickle"]["state"], "idle");
     assert_eq!(view["trickle"]["label"], "Nothing to fetch");
+}
+
+#[tokio::test]
+async fn adopt_editable_turns_off_streaming_and_keep_playlist_without_queuing_downloads() {
+    let rig = rig().await;
+    let overview = rig.saved_from_spotify().await;
+    let id = &Rig::list(&overview, "Road trip").id;
+    assert!(rig.service.set_streaming("alice", id, true).ok);
+
+    let adopted = rig.service.set_editable("alice", id, true).await;
+    assert!(adopted.ok, "{}", adopted.message);
+    let saved = rig.store.get("alice", id).unwrap();
+    assert_eq!(saved.playlist_id.as_deref(), Some("pl1"));
+    assert!(saved.editable_playlist);
+    assert!(!saved.stream_without_downloading);
+    assert!(!saved.keep_playlist);
+    assert!(rig.queue.snapshot(None).is_empty());
+    assert_eq!(rig.navidrome.playlist("pl1"), ["nd-halo"]);
+
+    // Turning the switch off unlinks editable_playlist while keeping the Navidrome playlist intact.
+    let unlinked = rig.service.set_editable("alice", id, false).await;
+    assert!(unlinked.ok, "{}", unlinked.message);
+    let after = rig.store.get("alice", id).unwrap();
+    assert!(!after.editable_playlist);
+    assert_eq!(after.playlist_id.as_deref(), Some("pl1"));
+    assert_eq!(rig.navidrome.playlist("pl1"), ["nd-halo"]);
+}
+
+#[tokio::test]
+async fn editable_imports_auto_adopts_imported_playlist_and_streams_by_default_when_off() {
+    let rig = rig().await;
+
+    // With EditableImports off, newly imported lists default to Stream without downloading = on.
+    let streamed = rig
+        .service
+        .add_text("alice", Some("Streamed Mix"), "Massive Attack - Teardrop\n")
+        .await;
+    assert!(streamed.ok, "{}", streamed.message);
+    let streamed_saved = rig.store.get("alice", &streamed.list_id.unwrap()).unwrap();
+    assert!(streamed_saved.stream_without_downloading);
+    assert!(!streamed_saved.editable_playlist);
+    assert_eq!(streamed_saved.playlist_id, None);
+
+    // With EditableImports on, newly imported playlists are auto-adopted as editable without duplicate streaming.
+    let mut updated = (*rig.settings.current()).clone();
+    updated.subsonic.editable_imports = true;
+    rig.settings.set(updated);
+
+    let res = rig
+        .service
+        .add_text("alice", Some("Chill Mix"), "Massive Attack - Teardrop\n")
+        .await;
+    assert!(res.ok, "{}", res.message);
+    let id = res.list_id.unwrap();
+    let saved = rig.store.get("alice", &id).unwrap();
+    assert_eq!(saved.playlist_id.as_deref(), Some("pl1"));
+    assert!(saved.editable_playlist);
+    assert!(!saved.stream_without_downloading);
+    assert!(!saved.keep_playlist);
+    assert!(rig.queue.snapshot(None).is_empty());
 }

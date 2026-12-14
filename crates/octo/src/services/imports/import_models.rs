@@ -105,6 +105,10 @@ pub struct ImportList {
     /// not enqueue downloads or follow source changes. Independent of the older switches.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stream_without_downloading: bool,
+    /// Adopted as a standalone editable Navidrome + HeldPlaylists playlist (preserving both
+    /// local and streamed songs in exact order without starting bulk downloads).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub editable_playlist: bool,
     pub playlist_id: Option<String>,
     /// Whose the playlist is in Navidrome, when Octo could not give it to the owner.
     pub playlist_note: Option<String>,
@@ -136,6 +140,7 @@ impl Default for ImportList {
             matched_utc: None,
             keep_playlist: false,
             stream_without_downloading: false,
+            editable_playlist: false,
             playlist_id: None,
             playlist_note: None,
             get_missing: false,

@@ -239,9 +239,34 @@ pub fn with_stream_versions_extensions(reply: SubsonicReply, format: &str, may_p
 pub const INSTANT_HEARTS_EXTENSION: &str = "octoInstantHearts";
 pub const INSTANT_HEARTS_EXTENSION_VERSION: i32 = 1;
 
+/// octoPlaylistDownloads: adding an outside song to a playlist quietly starts a background
+/// download without starring it (`octoNoDownload=1` opts out for bulk copies/imports).
+pub const PLAYLIST_DOWNLOADS_EXTENSION: &str = "octoPlaylistDownloads";
+pub const PLAYLIST_DOWNLOADS_EXTENSION_VERSION: i32 = 1;
+
 /// A getOpenSubsonicExtensions answer with [`INSTANT_HEARTS_EXTENSION`] added.
 pub fn with_instant_hearts_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
     const EXT: &[(&str, &[i32])] = &[(INSTANT_HEARTS_EXTENSION, &[INSTANT_HEARTS_EXTENSION_VERSION])];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, EXT)
+    } else {
+        merge_extensions_xml(&reply.body, EXT)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
+/// A getOpenSubsonicExtensions answer with [`PLAYLIST_DOWNLOADS_EXTENSION`] added.
+pub fn with_playlist_downloads_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const EXT: &[(&str, &[i32])] = &[(
+        PLAYLIST_DOWNLOADS_EXTENSION,
+        &[PLAYLIST_DOWNLOADS_EXTENSION_VERSION],
+    )];
     let merged = if format.eq_ignore_ascii_case("json") {
         merge_extensions_json(&reply.body, EXT)
     } else {

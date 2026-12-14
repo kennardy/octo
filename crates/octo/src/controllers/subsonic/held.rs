@@ -201,12 +201,22 @@ fn relay_later(call: &SubsonicCall, endpoint: String, pairs: Vec<(String, String
     .boxed()
 }
 
-/// The request relayed as it came, without `octoSongToRemove`.
+/// Whether the caller explicitly opted out of automatic background downloads on playlist writes
+/// (`octoNoDownload=1`), used when duplicating or adopting existing streaming playlists.
+pub(crate) fn no_download_requested(call: &SubsonicCall) -> bool {
+    call.param("octoNoDownload")
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// The request relayed as it came, without `octoSongToRemove` or `octoNoDownload`.
 fn plain_relay(call: &SubsonicCall) -> Relay {
     let pairs: Vec<(String, String)> = call
         .parameters
         .iter()
-        .filter(|(key, _)| !key.eq_ignore_ascii_case("octoSongToRemove"))
+        .filter(|(key, _)| {
+            !key.eq_ignore_ascii_case("octoSongToRemove") && !key.eq_ignore_ascii_case("octoNoDownload")
+        })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     relay_later(call, relay_endpoint(call), pairs)
@@ -754,7 +764,9 @@ async fn update(state: &AppState, call: &SubsonicCall, id: &str) -> Response {
             added_outside,
             ..
         }) => {
-            queue_playlist_downloads(state, &view.username, &added_outside);
+            if !no_download_requested(call) {
+                queue_playlist_downloads(state, &view.username, &added_outside);
+            }
             with_skipped(
                 state
                     .subsonic_response_builder
@@ -835,7 +847,9 @@ async fn replace(state: &AppState, call: &SubsonicCall, id: &str) -> Response {
             added_outside,
             ..
         }) => {
-            queue_playlist_downloads(state, &view.username, &added_outside);
+            if !no_download_requested(call) {
+                queue_playlist_downloads(state, &view.username, &added_outside);
+            }
             answer_playlist(state, call, id, &skipped).await
         }
         Ok(ReplaceOutcome::Plain(answer)) => relayed(state, call, answer),
@@ -942,7 +956,9 @@ async fn create(state: &AppState, call: &SubsonicCall) -> Response {
             added_outside,
             ..
         }) => {
-            queue_playlist_downloads(state, &owner, &added_outside);
+            if !no_download_requested(call) {
+                queue_playlist_downloads(state, &owner, &added_outside);
+            }
             let new_id = made.lock().clone();
             match new_id {
                 Some(new_id) => answer_playlist(state, call, &new_id, &skipped).await,

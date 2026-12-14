@@ -12404,9 +12404,9 @@ async function impFailure(response, fallback) {
   return refused;
 }
 
-// The three switches on each list row, by the name in their `data-imp-<kind>` attribute and in
+// The four switches on each list row, by the name in their `data-imp-<kind>` attribute and in
 // the address they post to.
-const IMP_SWITCH_KINDS = ['stream', 'playlist', 'fetch'];
+const IMP_SWITCH_KINDS = ['stream', 'editable', 'playlist', 'fetch'];
 
 // The cell of one list's switch as the lists are drawn now, or null.
 function impSwitchCell(id, kind) {
@@ -12662,6 +12662,7 @@ function impShowResult({ error = null, list = null, message = '', from = '' }) {
   const missing = total - list.have;
   const pct = total ? Math.round(list.have / total * 100) : 0;
   const fetching = list.getMissing && missing > 0;
+  const editable = Boolean(list.editablePlaylist);
   box.innerHTML = `
     <div class="imp-result-head">${icon('i-check-circle-fill')}<div><strong>Added ${esc(list.name)}</strong>
       <p>${esc(impCount(total, 'song'))}${from ? ` from ${esc(from)}` : ''}</p></div></div>
@@ -12671,12 +12672,14 @@ function impShowResult({ error = null, list = null, message = '', from = '' }) {
     </div>
     <span class="lossy-meter imp-result-meter" aria-hidden="true"><span style="width:${pct}%"></span></span>
     <div class="imp-result-actions">
+      ${editable ? `<span class="imp-result-note">${icon('i-check')}Editable playlist</span>`
+        : `<button type="button" class="btn btn-primary" data-imp-result-adopt="${esc(list.id)}">${icon('i-playlist')}<span>Make editable</span></button>`}
       ${list.streamWithoutDownloading ? `<span class="imp-result-note">${icon('i-check')}Streaming in Octo</span>`
-        : `<button type="button" class="btn btn-primary" data-imp-result-stream="${esc(list.id)}">${icon('i-playlist')}<span>Stream without downloading</span></button>`}
-      ${missing && !fetching ? `<button type="button" class="btn btn-primary" data-imp-result-fetch="${esc(list.id)}">${icon('i-tray-arrow-down')}<span>Get the ${missing.toLocaleString()} missing</span></button>` : ''}
+        : !editable ? `<button type="button" class="btn" data-imp-result-stream="${esc(list.id)}">${icon('i-playlist')}<span>Stream without downloading</span></button>` : ''}
+      ${missing && !fetching ? `<button type="button" class="btn" data-imp-result-fetch="${esc(list.id)}">${icon('i-tray-arrow-down')}<span>Get the ${missing.toLocaleString()} missing</span></button>` : ''}
       ${fetching ? `<span class="imp-result-note">${icon('i-check')}Getting the missing songs</span>` : ''}
       ${list.keepPlaylist ? `<span class="imp-result-note">${icon('i-check')}Kept as a playlist</span>`
-        : `<button type="button" class="btn" data-imp-result-playlist="${esc(list.id)}">${icon('i-playlist')}<span>Keep as playlist</span></button>`}
+        : !editable ? `<button type="button" class="btn" data-imp-result-playlist="${esc(list.id)}">${icon('i-playlist')}<span>Keep as playlist</span></button>` : ''}
       <button type="button" class="btn btn-ghost" data-imp-result-open="${esc(list.id)}">See the songs</button>
     </div>`;
 }
@@ -12692,6 +12695,7 @@ async function impFinished(answer, from = '') {
 }
 
 impEl('imp-result')?.addEventListener('click', async event => {
+  const adoptBtn = event.target.closest('[data-imp-result-adopt]');
   const fetchBtn = event.target.closest('[data-imp-result-fetch]');
   const playlistBtn = event.target.closest('[data-imp-result-playlist]');
   const streamBtn = event.target.closest('[data-imp-result-stream]');
@@ -12701,11 +12705,13 @@ impEl('imp-result')?.addEventListener('click', async event => {
     return;
   }
   if (openBtn) { await loadImportDetail(openBtn.dataset.impResultOpen); return; }
-  const button = fetchBtn ?? playlistBtn ?? streamBtn;
+  const button = adoptBtn ?? fetchBtn ?? playlistBtn ?? streamBtn;
   if (!button) return;
-  const id = button.dataset.impResultFetch ?? button.dataset.impResultPlaylist ?? button.dataset.impResultStream;
+  const id = button.dataset.impResultAdopt ?? button.dataset.impResultFetch ?? button.dataset.impResultPlaylist ?? button.dataset.impResultStream;
   button.disabled = true;
-  const { ok, message } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${fetchBtn ? 'fetch' : streamBtn ? 'stream' : 'playlist'}`, { on: true }, null);
+  const action = adoptBtn ? 'editable' : fetchBtn ? 'fetch' : streamBtn ? 'stream' : 'playlist';
+  const payload = { on: true };
+  const { ok, message } = await impPost(`/api/admin/imports/lists/${encodeURIComponent(id)}/${action}`, payload, null);
   toast(message || 'Done.', ok ? 'ok' : 'error');
   await loadImports();
   const list = imp.view?.lists?.find(l => l.id === id);
@@ -12773,7 +12779,7 @@ function renderImportLists() {
   holder.innerHTML = `
     <div class="config-table">
       <div class="config-row config-row-head imp-row">
-        <span>List</span><span>In your library</span><span>Stream without downloading</span><span>Keep as playlist</span><span>Get missing songs</span><span></span>
+        <span>List</span><span>In your library</span><span>Stream without downloading</span><span>Editable playlist</span><span>Keep as playlist</span><span>Get missing songs</span><span></span>
       </div>
       ${lists.map(list => {
         const total = list.total || list.have + list.missing + list.queued + list.downloading + list.done + list.notFound + list.skipped;
@@ -12797,6 +12803,8 @@ function renderImportLists() {
             <span><span class="lossy-sub">${esc(counts)}</span><span class="lossy-meter"><span style="width:${pct}%"></span></span></span>
             <span class="imp-switch-cell"><span class="imp-cell-label">Stream without downloading</span><label class="switch" title="Stream without downloading"><input type="checkbox" data-imp-stream="${esc(list.id)}" ${list.streamWithoutDownloading ? 'checked' : ''}
               aria-label="Stream ${esc(list.name)} in Octo without downloading" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
+            <span class="imp-switch-cell"><span class="imp-cell-label">Editable playlist</span><label class="switch" title="Editable playlist"><input type="checkbox" data-imp-editable="${esc(list.id)}" ${list.editablePlaylist ? 'checked' : ''}
+              aria-label="Make ${esc(list.name)} an editable playlist" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
             <span class="imp-switch-cell"><span class="imp-cell-label">Keep as playlist</span><label class="switch" title="Keep as playlist"><input type="checkbox" data-imp-playlist="${esc(list.id)}" ${list.keepPlaylist ? 'checked' : ''}
               aria-label="Keep ${esc(list.name)} as a Navidrome playlist" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
             <span class="imp-switch-cell"><span class="imp-cell-label">Get missing songs</span><label class="switch" title="Get missing songs"><input type="checkbox" data-imp-fetch="${esc(list.id)}" ${list.getMissing ? 'checked' : ''}
@@ -13039,16 +13047,17 @@ impEl('imp-lists')?.addEventListener('click', async event => {
   }
 });
 
-// A list's three switches each save on their own: the change is sent after a moment, the tick
+// A list's switches each save on their own: the change is sent after a moment, the tick
 // or the reason shows beside that switch, and the lists are read again once it saved.
 impEl('imp-lists')?.addEventListener('change', event => {
   const playlist = event.target.closest('[data-imp-playlist]');
+  const editable = event.target.closest('[data-imp-editable]');
   const fetchSwitch = event.target.closest('[data-imp-fetch]');
   const streamSwitch = event.target.closest('[data-imp-stream]');
-  const input = playlist ?? fetchSwitch ?? streamSwitch;
+  const input = playlist ?? editable ?? fetchSwitch ?? streamSwitch;
   if (!input) return;
-  const id = input.dataset.impPlaylist ?? input.dataset.impFetch ?? input.dataset.impStream;
-  const kind = playlist ? 'playlist' : streamSwitch ? 'stream' : 'fetch';
+  const id = input.dataset.impPlaylist ?? input.dataset.impEditable ?? input.dataset.impFetch ?? input.dataset.impStream;
+  const kind = playlist ? 'playlist' : editable ? 'editable' : streamSwitch ? 'stream' : 'fetch';
   const cell = input.closest('.imp-switch-cell');
   saveInline(`import:${id}:${kind}`, {
     was: !input.checked,

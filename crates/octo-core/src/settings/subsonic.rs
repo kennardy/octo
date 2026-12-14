@@ -399,6 +399,12 @@ pub struct SubsonicSettings {
     /// background download without starring it; once landed, `HeldPlaylists` binds it in place.
     pub download_on_playlist_add: bool,
 
+    /// Automatically convert newly imported playlists (Spotify links, files, pasted lists) into
+    /// regular editable Navidrome + HeldPlaylists playlists instead of read-only `oi...` snapshots
+    /// (default: false).
+    /// Environment variable: EDITABLE_IMPORTS
+    pub editable_imports: bool,
+
     /// Never download a song already in the library (default: true). A heart, an album walk or a
     /// play of a song you have keeps your copy; a lossy copy is queued for a higher quality one
     /// when a lossless source is in the chain and Better quality may run. The same song means the
@@ -546,6 +552,7 @@ impl Default for SubsonicSettings {
             star_downloads_for_requester: false,
             instant_hearts: false,
             download_on_playlist_add: false,
+            editable_imports: false,
             skip_owned_songs: true,
             wait_for_lossless_on_play: false,
             lossless_wait_timeout_seconds: 0,

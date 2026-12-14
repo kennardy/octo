@@ -183,6 +183,7 @@ impl ImportStore {
             let existing = lists.remove(at);
             read.keep_playlist = existing.keep_playlist;
             read.stream_without_downloading = existing.stream_without_downloading;
+            read.editable_playlist = existing.editable_playlist;
             read.playlist_id = existing.playlist_id.clone();
             read.playlist_note = existing.playlist_note.clone();
             read.get_missing = existing.get_missing;

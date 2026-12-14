@@ -142,3 +142,31 @@ async fn a_playlist_that_would_not_go_is_filled_next_time_not_made_again() {
     assert_eq!(navidrome.playlists.lock().len(), 1, "still one playlist");
     assert_eq!(navidrome.playlist("pl1"), ["a"]);
 }
+
+#[tokio::test]
+async fn adopt_editable_creates_standalone_playlist_in_order_and_is_idempotent() {
+    let navidrome = Arc::new(FakeNavidrome::default());
+    let writer = writer(&navidrome);
+    let mut imported = list("alice", &[Some("a"), Some("b"), Some("a")]);
+    let first = writer.adopt_editable(&imported).await;
+    assert!(first.ok);
+    assert_eq!(first.playlist_id.as_deref(), Some("pl1"));
+    assert_eq!(first.songs, 3);
+    assert_eq!(navidrome.playlist("pl1"), ["a", "b", "a"]);
+    assert_eq!(
+        navidrome.calls(),
+        ["create Road trip", "give pl1 alice", "add a,b,a"]
+    );
+
+    // Adopting a list that already points at an existing Navidrome playlist does not duplicate it.
+    navidrome.calls.lock().clear();
+    imported.playlist_id = first.playlist_id;
+    let second = writer.adopt_editable(&imported).await;
+    assert!(second.ok);
+    assert_eq!(second.playlist_id.as_deref(), Some("pl1"));
+    assert!(navidrome.calls().is_empty());
+
+    // An empty list cannot become an editable playlist.
+    let empty = writer.adopt_editable(&list("alice", &[])).await;
+    assert!(!empty.ok);
+}

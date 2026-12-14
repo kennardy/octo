@@ -472,6 +472,7 @@ impl ImportService {
             return Ok(ImportActionResult::failed(full));
         }
         let count = read.tracks.len();
+        let editable_imports = self.settings.current().subsonic.editable_imports;
         self.store.save(ImportList {
             id: list_id.clone(),
             owner: user.to_string(),
@@ -482,6 +483,7 @@ impl ImportService {
             total: count as i32,
             tracks: read.tracks,
             read_utc: self.now(),
+            stream_without_downloading: !editable_imports,
             partial: read.capped.then(|| {
                 format!(
                     "A link shows only the first {} songs. Export the list with TuneMyMusic and import the file for the whole list.",
@@ -492,6 +494,18 @@ impl ImportService {
         });
         self.forget_unheld_answers();
         self.match_and_follow(user).await;
+        if editable_imports
+            && self
+                .store
+                .get(user, &list_id)
+                .is_some_and(|l| l.playlist_id.is_none())
+        {
+            let adopted = self.adopt_editable_unlocked(user, &list_id).await;
+            if !adopted.ok {
+                self.store
+                    .update(user, &list_id, |l| l.stream_without_downloading = true);
+            }
+        }
         Ok(
             ImportActionResult::ok(format!("Added {}, {count} songs.", read.name))
                 .with_list(Some(list_id))
@@ -588,10 +602,13 @@ impl ImportService {
         let songs: usize = lists.iter().map(|list| list.tracks.len()).sum();
         let count = lists.len();
         let first_name = lists[0].name.clone();
+        let editable_imports = self.settings.current().subsonic.editable_imports;
+        let mut saved_ids: Vec<String> = Vec::with_capacity(lists.len());
         for list in lists {
             // By name, so a newer export of the same playlist updates it rather than adding a second.
             let id = format!("file-{}", hash(&list.name));
             first.get_or_insert_with(|| id.clone());
+            saved_ids.push(id.clone());
             self.store.save(ImportList {
                 id,
                 owner: user.to_string(),
@@ -601,11 +618,23 @@ impl ImportService {
                 total: list.tracks.len() as i32,
                 tracks: list.tracks,
                 read_utc: self.now(),
+                stream_without_downloading: !editable_imports,
                 ..Default::default()
             });
         }
         self.forget_unheld_answers();
         self.match_and_follow(user).await;
+        if editable_imports {
+            for id in &saved_ids {
+                if self.store.get(user, id).is_some_and(|l| l.playlist_id.is_none()) {
+                    let adopted = self.adopt_editable_unlocked(user, id).await;
+                    if !adopted.ok {
+                        self.store
+                            .update(user, id, |l| l.stream_without_downloading = true);
+                    }
+                }
+            }
+        }
         ImportActionResult::ok(if count == 1 {
             format!("Added {first_name}, {songs} songs.")
         } else {
@@ -686,6 +715,57 @@ impl ImportService {
                 "Navidrome could not be reached to make the playlist. Octo tries again shortly.",
             )
         })
+    }
+
+    /// Toggles the list's standalone editable playlist state: turning it on adopts the list into
+    /// a real editable Navidrome + HeldPlaylists playlist without queuing bulk downloads; turning
+    /// it off unlinks the import flag while leaving the Navidrome playlist intact.
+    pub async fn set_editable(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
+        if on {
+            return self.adopt_editable(user, id).await;
+        }
+        if !self.store.update(user, id, |list| list.editable_playlist = false) {
+            return ImportActionResult::failed("There is no such list.");
+        }
+        ImportActionResult::ok("Turned off editable import link. The playlist stays in Navidrome as it is.")
+    }
+
+    /// Converts an imported snapshot into a standalone editable Navidrome + HeldPlaylists
+    /// playlist (keeping all local and streamed songs in order, disabling the read-only `oi...`
+    /// snapshot so there are no duplicates, and without queuing bulk downloads).
+    pub async fn adopt_editable(&self, user: &str, id: &str) -> ImportActionResult {
+        let gate = self.gate(user);
+        let _held = gate.lock().await;
+        self.adopt_editable_unlocked(user, id).await
+    }
+
+    async fn adopt_editable_unlocked(&self, user: &str, id: &str) -> ImportActionResult {
+        let Some(list) = self.store.get(user, id) else {
+            return ImportActionResult::failed("There is no such list.");
+        };
+        let result = self.playlists.adopt_editable(&list).await;
+        if !result.ok {
+            return ImportActionResult::failed(
+                result
+                    .note
+                    .unwrap_or_else(|| "Could not create an editable playlist right now.".to_string()),
+            );
+        }
+        self.store.update(user, id, |l| {
+            l.playlist_id = result.playlist_id.clone();
+            l.playlist_note = result.note.clone();
+            l.stream_without_downloading = false;
+            l.keep_playlist = false;
+            l.editable_playlist = true;
+        });
+        ImportActionResult::ok(format!(
+            "Created editable playlist '{}' with {} {}.",
+            list.name,
+            result.songs,
+            if result.songs == 1 { "song" } else { "songs" }
+        ))
+        .with_list(Some(id.to_string()))
+        .with_count(result.songs)
     }
 
     /// Gives imports Family's write gate and requests. Once only.
@@ -1271,6 +1351,7 @@ fn summary(list: &ImportList, jobs: &IndexMap<String, TrickleJob>) -> ListSummar
         skipped: count(import_track_states::SKIPPED),
         keep_playlist: list.keep_playlist,
         stream_without_downloading: list.stream_without_downloading,
+        editable_playlist: list.editable_playlist,
         streaming_playlist_id: list
             .stream_without_downloading
             .then(|| super::import_streaming::playlist_id(list)),

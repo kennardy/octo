@@ -1880,7 +1880,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .imp-trickle-head { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .imp-trickle-head > .imp-actions { margin-top: 0; justify-content: flex-start; }
 }
-.imp-row { grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.6fr) 112px 92px 104px 136px; gap: var(--s-l); align-items: center; }
+.imp-row { grid-template-columns: minmax(0, 2fr) minmax(0, 1.35fr) 112px 92px 92px 104px 136px; gap: var(--s-l); align-items: center; }
 .imp-row.picked, .imp-track.picked { background: var(--accent-selected); }
 .imp-row .key, .imp-track .key, .imp-trickle-row .key { font-family: inherit; color: var(--ink); overflow-wrap: anywhere; }
 .imp-name { color: var(--ink); font-weight: 500; text-align: left; }
@@ -1899,7 +1899,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .imp-cell-label { display: none; color: var(--ink-2); font-size: 12px; }
 @container (max-width: 900px) {
   .imp-row { grid-template-columns: 1fr 1fr; }
-  .imp-row > span:nth-child(1), .imp-row > span:nth-child(2), .imp-row > span:nth-child(6) { grid-column: 1 / -1; }
+  .imp-row > span:nth-child(1), .imp-row > span:nth-child(2), .imp-row > span:nth-child(7) { grid-column: 1 / -1; }
   .imp-row.config-row-head { display: none; }
   .imp-cell-label { display: inline; }
 }

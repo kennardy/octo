@@ -40,6 +40,8 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/imports/text", post(text))
         .route("/api/admin/imports/services", get(services))
         .route("/api/admin/imports/lists/{id}/playlist", post(playlist))
+        .route("/api/admin/imports/lists/{id}/editable", post(editable))
+        .route("/api/admin/imports/lists/{id}/adopt", post(adopt))
         .route("/api/admin/imports/lists/{id}/stream", post(stream))
         .route("/api/admin/imports/lists/{id}/fetch", post(fetch))
         .route("/api/admin/imports/lists/{id}/songs", post(songs))
@@ -448,6 +450,40 @@ async fn playlist(State(state): State<AppState>, Path(id): Path<String>, request
     };
     let imports = state.imports.clone();
     let result = tokio::spawn(async move { imports.set_playlist(&user, &id, request.on).await })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(answer(&result))
+}
+
+async fn editable(State(state): State<AppState>, Path(id): Path<String>, request: Request) -> AppResult {
+    let (parts, body) = split(request).await;
+    let request: OnRequest = match bind_body::<OnRequest>(&parts.headers, &body, "request") {
+        Ok(request) => request,
+        Err(refused) => return Ok(refused),
+    };
+    let (_, user) = match whose(&state, &parts.headers, &parts.uri).await {
+        Ok(people) => people,
+        Err(refused) => return Ok(refused),
+    };
+    let imports = state.imports.clone();
+    let result = tokio::spawn(async move { imports.set_editable(&user, &id, request.on).await })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+    Ok(answer(&result))
+}
+
+async fn adopt(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> AppResult {
+    let (_, user) = match whose(&state, &headers, &uri).await {
+        Ok(people) => people,
+        Err(refused) => return Ok(refused),
+    };
+    let imports = state.imports.clone();
+    let result = tokio::spawn(async move { imports.adopt_editable(&user, &id).await })
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(answer(&result))

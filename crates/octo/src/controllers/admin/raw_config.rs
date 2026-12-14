@@ -253,6 +253,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Notifications:NotifyMornyeCheck",
     "Subsonic:InstantHearts",
     "Subsonic:DownloadOnPlaylistAdd",
+    "Subsonic:EditableImports",
 ];
 
 /// What a set secret reads as on the config-sources page: always the same eight bullets, so the

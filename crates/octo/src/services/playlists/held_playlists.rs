@@ -1394,6 +1394,16 @@ impl HeldPlaylists {
         Ok(kept)
     }
 
+    /// Registers a routing seed in the external-id registry and returns its stable outside id.
+    pub fn register_routing(&self, routing: octo_core::soulseek::SoulseekRouting) -> String {
+        self.reg().register(routing)
+    }
+
+    /// Current clock timestamp used when stamping adopted playlist entries.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
     // ---- kept ids, counts and saves -------------------------------------------------------------
 
     /// Tells the registry and the seed index what a key holds now: kept, the registry ids of its

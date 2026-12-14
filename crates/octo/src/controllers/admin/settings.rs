@@ -190,6 +190,7 @@ pub fn render(
                 "DownloadOnPlaylistAdd",
                 Node::Bool(subsonic.download_on_playlist_add),
             ),
+            ("EditableImports", Node::Bool(subsonic.editable_imports)),
             ("SkipOwnedSongs", Node::Bool(subsonic.skip_owned_songs)),
             (
                 "WaitForLosslessOnPlay",
