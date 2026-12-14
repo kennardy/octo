@@ -608,7 +608,14 @@ pub(crate) async fn serve_held(
         &outside,
     );
     fields.insert("changed".into(), super::playlists::utc_millis(&changed).into());
-    // A held playlist is a list its songs are played from: the next ones are measured ahead.
+    // A held playlist is a list its songs are played from: the next ones are measured ahead,
+    // and the top outside songs warm their YouTube video + stream URL in the background so
+    // tapping Play does not wait for cold resolve + available_at.
+    if !outside.is_empty() {
+        let prewarm = outside.clone();
+        let metadata = Arc::clone(&state.metadata_service);
+        tokio::spawn(async move { metadata.prewarm_you_tube_ids_for_song_ids(&prewarm, 8).await });
+    }
     state
         .next_up_lists
         .register(&view.username, ListKind::Held, outside);

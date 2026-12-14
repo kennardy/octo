@@ -1475,6 +1475,9 @@ async fn with_starred_joins(
         .chain(saved_songs.iter().map(|saved| saved.id.clone()))
         .collect();
     if !next_up.is_empty() {
+        let prewarm = next_up.clone();
+        let prewarm_meta = state.metadata_service.clone();
+        tokio::spawn(async move { prewarm_meta.prewarm_you_tube_ids_for_song_ids(&prewarm, 8).await });
         state.next_up_lists.register(
             &who,
             crate::services::soulseek::next_up_lists::ListKind::Starred,

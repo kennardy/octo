@@ -94,15 +94,66 @@ def test_the_wait_is_bounded_and_skipped_once_ready(monkeypatch):
     assert slept == [2.0]
 
 
-def test_every_upstream_open_waits_for_its_url(monkeypatch):
+def test_upstream_open_tries_immediately_and_skips_wait_when_ready(monkeypatch):
     order = []
+    app._url_ready_put(URL + "&v=opt-ok", time.time() + 5)
     monkeypatch.setattr(app, "_wait_until_ready", lambda url, video_id: order.append("wait"))
+
+    class Resp:
+        status_code = 206
 
     class Session:
         def get(self, url, **kwargs):
             order.append("get")
-            return "answer"
+            return Resp()
 
     monkeypatch.setattr(app, "_SESSION", Session())
-    assert app._open_upstream(URL, {}, "vid") == "answer"
-    assert order == ["wait", "get"]
+    resp = app._open_upstream(URL + "&v=opt-ok", {}, "vid")
+    assert resp.status_code == 206
+    assert order == ["get"]
+
+
+def test_upstream_open_waits_and_retries_once_on_early_403(monkeypatch):
+    order = []
+    closed = []
+    app._url_ready_put(URL + "&v=opt-403", time.time() + 5)
+    monkeypatch.setattr(app, "_wait_until_ready", lambda url, video_id: order.append("wait"))
+
+    class Resp:
+        def __init__(self, code):
+            self.status_code = code
+
+        def close(self):
+            closed.append(self.status_code)
+
+    answers = iter([Resp(403), Resp(206)])
+
+    class Session:
+        def get(self, url, **kwargs):
+            order.append("get")
+            return next(answers)
+
+    monkeypatch.setattr(app, "_SESSION", Session())
+    resp = app._open_upstream(URL + "&v=opt-403", {}, "vid")
+    assert resp.status_code == 206
+    assert order == ["get", "wait", "get"]
+    assert closed == [403]
+
+
+def test_upstream_open_does_not_wait_on_403_after_available_at(monkeypatch):
+    order = []
+    app._url_ready_put(URL + "&v=opt-past", time.time() - 1)
+    monkeypatch.setattr(app, "_wait_until_ready", lambda url, video_id: order.append("wait"))
+
+    class Resp:
+        status_code = 403
+
+    class Session:
+        def get(self, url, **kwargs):
+            order.append("get")
+            return Resp()
+
+    monkeypatch.setattr(app, "_SESSION", Session())
+    resp = app._open_upstream(URL + "&v=opt-past", {}, "vid")
+    assert resp.status_code == 403
+    assert order == ["get"]

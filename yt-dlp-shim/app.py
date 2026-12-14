@@ -301,13 +301,18 @@ def _url_ready_put(url: str, at: Optional[float]):
             _URL_READY.popitem(last=False)
 
 
-def _wait_until_ready(url: str, video_id: str):
-    """Sleep until the URL's `available_at`, at most _URL_READY_WAIT_MAX_SEC."""
+def _url_ready_wait(url: str) -> float:
+    """Seconds remaining until the URL's `available_at`, bounded by _URL_READY_WAIT_MAX_SEC."""
     with _URL_READY_LOCK:
         at = _URL_READY.get(url)
     if at is None:
-        return
-    wait = min(at - time.time(), _URL_READY_WAIT_MAX_SEC)
+        return 0.0
+    return max(0.0, min(at - time.time(), _URL_READY_WAIT_MAX_SEC))
+
+
+def _wait_until_ready(url: str, video_id: str):
+    """Sleep until the URL's `available_at`, at most _URL_READY_WAIT_MAX_SEC."""
+    wait = _url_ready_wait(url)
     if wait > 0:
         log.info("stream %s: waiting %.1fs for the URL to be ready", video_id, wait)
         time.sleep(wait)
@@ -1982,12 +1987,28 @@ def _measure_stream(video_id: str, url: str) -> tuple:
 
 
 def _open_upstream(url: str, headers: dict, video_id: str):
-    _wait_until_ready(url, video_id)
+    """Open the googlevideo URL optimistically without blindly sleeping for `available_at`.
+
+    Many URLs already serve 200/206 before `available_at`. Only when the first attempt comes back
+    403 while `available_at` is still in the future do we wait the remaining seconds and retry once.
+    """
     try:
-        return _SESSION.get(url, stream=True, timeout=(8, 30), headers=headers)
+        resp = _SESSION.get(url, stream=True, timeout=(8, 30), headers=headers)
     except Exception as e:
         log.warning("stream upstream failed for %s: %s", video_id, e)
         return None
+    if getattr(resp, "status_code", None) == 403 and _url_ready_wait(url) > 0:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        _wait_until_ready(url, video_id)
+        try:
+            return _SESSION.get(url, stream=True, timeout=(8, 30), headers=headers)
+        except Exception as e:
+            log.warning("stream upstream retry failed for %s: %s", video_id, e)
+            return None
+    return resp
 
 
 # googlevideo sends a range that spans at most 10 MiB at full speed and a wider one at about

@@ -463,6 +463,11 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
 
         // Get playlist tracks
         let tracks = metadata.get_playlist_tracks(&provider, &external_id).await;
+        let outside: Vec<_> = tracks.iter().filter(|song| !song.is_local).cloned().collect();
+        if !outside.is_empty() {
+            let prewarm_meta = state.metadata_service.clone();
+            tokio::spawn(async move { prewarm_meta.prewarm_you_tube_ids(&outside, 8).await });
+        }
 
         // Convert to album response (playlist as album)
         return Ok(builder
@@ -503,7 +508,18 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
             barcode.as_deref(),
         );
 
-        // An outside album is a list its songs are played from: the next ones are measured ahead.
+        // An outside album is a list its songs are played from: the next ones are measured ahead,
+        // and the top outside tracks warm their YouTube video + stream URL in the background.
+        let outside_songs: Vec<_> = album
+            .songs
+            .iter()
+            .filter(|song| !song.is_local)
+            .cloned()
+            .collect();
+        if !outside_songs.is_empty() {
+            let prewarm_meta = state.metadata_service.clone();
+            tokio::spawn(async move { prewarm_meta.prewarm_you_tube_ids(&outside_songs, 8).await });
+        }
         let listener = listener_name(&state, &call).await;
         state.next_up_lists.register(
             &listener,
@@ -634,8 +650,10 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
                 number_from_catalog(row, &deezer_album.songs[*at]);
             }
         }
+        let mut missing_outside = Vec::new();
         for (deezer_song, owned) in deezer_album.songs.iter().zip(owned) {
             if !owned {
+                missing_outside.push(deezer_song.clone());
                 let mut row = builder.convert_song_to_json(deezer_song);
                 if let Some(disc) = deezer_song.disc_number.filter(|&disc| disc > 0) {
                     row.insert("discNumber".into(), disc.into());
@@ -646,6 +664,10 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
                 }
                 merged_songs.push(Value::Object(row));
             }
+        }
+        if !missing_outside.is_empty() {
+            let prewarm_meta = state.metadata_service.clone();
+            tokio::spawn(async move { prewarm_meta.prewarm_you_tube_ids(&missing_outside, 8).await });
         }
 
         let mut keyed = Vec::with_capacity(merged_songs.len());
