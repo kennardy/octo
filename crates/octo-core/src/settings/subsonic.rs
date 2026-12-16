@@ -452,6 +452,17 @@ pub struct SubsonicSettings {
     /// Environment variable: EDITABLE_IMPORTS
     pub editable_imports: bool,
 
+    /// Global track play counts fetched from YouTube Music via `yt-dlp-shim`, cached in
+    /// `<config>/global-plays.db`, and exposed as `globalPlayCount` under `octoGlobalPlays` v1
+    /// (default: true).
+    /// Environment variable: GLOBAL_PLAYS
+    pub global_plays: bool,
+
+    /// How many days a cached global play count stays fresh before being refreshed in the
+    /// background when a page is visited (default: 14, clamped to 1..=90).
+    /// Environment variable: GLOBAL_PLAYS_TTL_DAYS
+    pub global_plays_ttl_days: u32,
+
     /// Never download a song already in the library (default: true). A heart, an album walk or a
     /// play of a song you have keeps your copy; a lossy copy is queued for a higher quality one
     /// when a lossless source is in the chain and Better quality may run. The same song means the
@@ -601,6 +612,8 @@ impl Default for SubsonicSettings {
             instant_hearts: false,
             download_on_playlist_add: false,
             editable_imports: false,
+            global_plays: true,
+            global_plays_ttl_days: 14,
             skip_owned_songs: true,
             wait_for_lossless_on_play: false,
             lossless_wait_timeout_seconds: 0,

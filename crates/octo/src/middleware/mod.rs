@@ -52,6 +52,7 @@ pub mod family_gate;
 #[cfg(test)]
 mod family_reading_tests;
 pub mod forwarded;
+pub mod global_plays_fill;
 pub mod heart_marks;
 pub mod outside_off;
 pub mod path_canon;

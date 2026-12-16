@@ -24,6 +24,7 @@ pub struct YtmRow {
     pub duration_seconds: Option<i32>,
     pub video_type: Option<String>,
     pub is_explicit: Option<bool>,
+    pub plays: Option<i64>,
 }
 
 pub struct YouTubeMusicClient {
@@ -153,6 +154,46 @@ impl YouTubeMusicClient {
         })
     }
 
+    /// Global play counts for an artist's top songs (up to 100 tracks) via `/ytm/artist-plays`.
+    pub async fn artist_plays(
+        &self,
+        artist: &str,
+        background: bool,
+    ) -> anyhow::Result<Option<(Option<String>, Vec<YtmRow>)>> {
+        let suffix = if background { "&bg=1" } else { "" };
+        let answer = self
+            .get_rows(&format!(
+                "/ytm/artist-plays?q={}{suffix}",
+                dotnet::escape_data_string(artist)
+            ))
+            .await?;
+        Ok(answer.map(|(root, rows)| {
+            let found = match &root {
+                Value::Object(map) => map.get("artist").and_then(Value::as_str).map(str::to_string),
+                _ => None,
+            };
+            (found, rows)
+        }))
+    }
+
+    /// Global play counts for all tracks of an album via `/ytm/album-plays`.
+    pub async fn album_plays(
+        &self,
+        artist: &str,
+        album: &str,
+        background: bool,
+    ) -> anyhow::Result<Option<Vec<YtmRow>>> {
+        let suffix = if background { "&bg=1" } else { "" };
+        let answer = self
+            .get_rows(&format!(
+                "/ytm/album-plays?artist={}&album={}{suffix}",
+                dotnet::escape_data_string(artist),
+                dotnet::escape_data_string(album)
+            ))
+            .await?;
+        Ok(answer.map(|(_, rows)| rows))
+    }
+
     async fn get_rows(&self, path_and_query: &str) -> anyhow::Result<Option<(Value, Vec<YtmRow>)>> {
         Ok(match self.get_answer(path_and_query).await? {
             Answer::Rows(root, rows) => Some((root, rows)),
@@ -231,6 +272,10 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             Some(Value::Bool(flag)) => Some(*flag),
             _ => None,
         };
+        let plays = match try_get_property(row, "plays")? {
+            Some(Value::Number(n)) => n.as_i64().filter(|&v| v > 0),
+            _ => None,
+        };
         rows.push(YtmRow {
             video_id: id,
             title,
@@ -239,6 +284,7 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             duration_seconds: seconds,
             video_type: text(row, "videoType")?,
             is_explicit,
+            plays,
         });
     }
     Ok(rows)
@@ -399,6 +445,7 @@ mod tests {
             duration_seconds: seconds,
             video_type: kind.map(str::to_string),
             is_explicit: None,
+            plays: None,
         }
     }
 

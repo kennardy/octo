@@ -148,6 +148,17 @@
     return Number.isFinite(ms) ? ms : NaN;
   }
 
+  function formatGlobalPlays(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n < 1000) return String(Math.round(n));
+    if (n < 10000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}K`;
+    if (n < 1000000) return `${Math.round(n / 1000)}K`;
+    if (n < 10000000) return `${(n / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
+    if (n < 1000000000) return `${Math.round(n / 1000000)}M`;
+    return `${(n / 1000000000).toFixed(1).replace(/\.0$/, '')}B`;
+  }
+
   function sortClassicSongs(list, sortKey = 'default', dir = 'asc') {
     if (!Array.isArray(list)) return [];
     if (!sortKey || sortKey === 'default') return list.slice();
@@ -196,6 +207,9 @@
         if (c === 0) c = cmpText(a.title, b.title);
       } else if (sortKey === 'playCount') {
         c = cmpPosNum(a.playCount, b.playCount);
+        if (c === 0) c = cmpText(a.title, b.title);
+      } else if (sortKey === 'globalPlayCount') {
+        c = cmpPosNum(a.globalPlayCount, b.globalPlayCount);
         if (c === 0) c = cmpText(a.title, b.title);
       } else if (sortKey === 'rating') {
         c = cmpPosNum(a.userRating, b.userRating);
@@ -1478,6 +1492,12 @@
       supportsManage: false,
       supportsLyricsChoice: false,
       supportsRadioFollowUp: false,
+      supportsGlobalPlays: false,
+      globalPlaysCache: new Map(),
+      detailBaseSongs: [],
+      detailSortKey: 'default',
+      detailSortDir: 'desc',
+      detailSortRender: null,
       searchTimer: null,
       searchQuery: '',
       lastArtId: '',
@@ -3952,8 +3972,18 @@
             : ''}</div>`
         : '';
       const playsCount = Number(song.playCount) || 0;
-      const playsCell = showColumns
-        ? `<span class="track-plays">${playsCount > 0 ? esc(playsCount.toLocaleString('en-US')) : ''}</span>`
+      const gpValue = Number(ui.globalPlaysCache?.get(String(song.id || '')) ?? song.globalPlayCount) || 0;
+      const showGlobalPlays = Boolean(ui.supportsGlobalPlays);
+      const playsText = showGlobalPlays
+        ? formatGlobalPlays(gpValue)
+        : (playsCount > 0 ? playsCount.toLocaleString('en-US') : '');
+      const playsTitle = showGlobalPlays
+        ? (gpValue > 0
+          ? `${formatGlobalPlays(gpValue)} plays (YouTube Music)${playsCount > 0 ? ` · Played by you: ${playsCount.toLocaleString('en-US')}` : ''}`
+          : '')
+        : '';
+      const playsCell = (showColumns || showGlobalPlays)
+        ? `<span class="track-plays"${showGlobalPlays ? ` data-global-plays-for="${esc(song.id)}"` : ''}${playsTitle ? ` title="${esc(playsTitle)}"` : ''}>${esc(playsText)}</span>`
         : '';
       const rawNum = useListIndex ? String(idx + 1) : String(song.track || (idx + 1));
       const numCell = isPlaying
@@ -3977,7 +4007,7 @@
               <svg class="ic"><use href="#${loved ? 'pi-heart-fill' : 'pi-heart'}"/></svg>
             </button>`;
       return `
-        <div class="track-row${showThumb ? ' has-thumb' : ''}${showColumns ? ' has-cols' : ''}${loved ? ' is-loved' : ''}${isPlaying ? ' is-playing' : ''}${isPlaying && !snap.playing ? ' is-paused' : ''}" data-song-id="${esc(song.id)}" data-song-idx="${idx}" tabindex="0" role="button">
+        <div class="track-row${showThumb ? ' has-thumb' : ''}${showColumns ? ' has-cols' : ''}${!showColumns && showGlobalPlays ? ' has-global-plays' : ''}${loved ? ' is-loved' : ''}${isPlaying ? ' is-playing' : ''}${isPlaying && !snap.playing ? ' is-paused' : ''}" data-song-id="${esc(song.id)}" data-song-idx="${idx}" tabindex="0" role="button">
           ${showNumber ? `<span class="track-num" data-track-num="${esc(rawNum)}">${numCell}</span>` : ''}
           ${showThumb ? `<div class="track-thumb">${artImgTag(song.coverArt || song.albumId || song.id, 96)}</div>` : ''}
           <div class="track-main">
@@ -5349,7 +5379,7 @@
       let renderedCount = 0;
       let renderLimit = renderStep;
 
-      const descDefaultKeys = new Set(['created', 'playCount', 'rating', 'year']);
+      const descDefaultKeys = new Set(['created', 'playCount', 'globalPlayCount', 'rating', 'year']);
 
       const songsSig = list => (list || []).map(s => `${s.id || ''}:${s.created || ''}:${s.starred ? 1 : 0}:${s.userRating || 0}`).join(',');
 
@@ -5427,7 +5457,8 @@
           const titlePart = titleAttr ? ` title="${safeEsc(titleAttr)}"` : '';
           return `<button type="button" class="songs-col-btn ${cls}${on ? ' is-active' : ''}" data-songs-col="${key}" aria-sort="${ariaSort}"${titlePart}><span>${label}</span>${on ? chev : ''}</button>`;
         };
-        headEl.innerHTML = `${colBtn('default', '#', 'songs-col-num', 'Reset to Recently added')}<span class="songs-col-thumb-spacer" aria-hidden="true"></span>${colBtn('title', 'Title', 'songs-col-title')}${colBtn('album', 'Album', 'songs-col-album')}${colBtn('playCount', 'Plays', 'songs-col-plays')}<span class="songs-col-tools-spacer" aria-hidden="true"></span>${colBtn('duration', 'Time', 'songs-col-dur')}`;
+        const playsSortKey = ui.supportsGlobalPlays ? 'globalPlayCount' : 'playCount';
+        headEl.innerHTML = `${colBtn('default', '#', 'songs-col-num', 'Reset to Recently added')}<span class="songs-col-thumb-spacer" aria-hidden="true"></span>${colBtn('title', 'Title', 'songs-col-title')}${colBtn('album', 'Album', 'songs-col-album')}${colBtn(playsSortKey, 'Plays', 'songs-col-plays')}<span class="songs-col-tools-spacer" aria-hidden="true"></span>${colBtn('duration', 'Time', 'songs-col-dur')}`;
       };
 
       const appendMoreRows = () => {
@@ -5749,7 +5780,7 @@
           ['title', 'Title'],
           ['artist', 'Artist'],
           ['album', 'Album'],
-          ['playCount', 'Most played'],
+          ...(ui.supportsGlobalPlays ? [['globalPlayCount', 'Most popular'], ['playCount', 'My most played']] : [['playCount', 'Most played']]),
           ['rating', 'Highest rated'],
           ['duration', 'Duration'],
           ['year', 'Year'],
@@ -6254,6 +6285,79 @@
       }
     }
 
+    function detailTrackHeadHtml({ showNumber = true, showThumb = false } = {}) {
+      if (!ui.supportsGlobalPlays) return '';
+      const active = ui.detailSortKey === 'globalPlayCount';
+      const dir = ui.detailSortDir === 'asc' ? 'asc' : 'desc';
+      const chev = active
+        ? `<svg class="ic sort-ic" aria-hidden="true"><use href="#${dir === 'desc' ? 'pi-chev-down' : 'pi-chev-up'}"/></svg>`
+        : '';
+      const ariaSort = active ? (dir === 'desc' ? 'descending' : 'ascending') : 'none';
+      const tip = active
+        ? (dir === 'desc' ? 'Sorted by most played (click for ascending)' : 'Sorted by least played (click to reset)')
+        : 'Sort by global plays';
+      return `<div class="detail-track-head" data-detail-track-head="1">
+        ${showNumber ? '<span class="dth-num">#</span>' : ''}
+        ${showThumb ? '<span class="dth-thumb" aria-hidden="true"></span>' : ''}
+        <span class="dth-title">Title</span>
+        <button type="button" class="dth-plays${active ? ' is-active' : ''}" data-detail-sort-plays="1" aria-sort="${ariaSort}" title="${tip}"><span>Plays</span>${chev}</button>
+        <span class="dth-tools" aria-hidden="true"></span>
+        <span class="dth-dur">Time</span>
+      </div>`;
+    }
+
+    function applyGlobalPlayEntriesToDom(entries) {
+      if (!Array.isArray(entries) || !entries.length) return;
+      if (!ui.globalPlaysCache) ui.globalPlaysCache = new Map();
+      for (const entry of entries) {
+        const id = String(entry?.id || '');
+        const count = Number(entry?.globalPlayCount) || 0;
+        if (!id || count <= 0) continue;
+        ui.globalPlaysCache.set(id, count);
+        for (const s of ui.detailSongs || []) {
+          if (String(s?.id || '') === id) s.globalPlayCount = count;
+        }
+        for (const s of ui.detailBaseSongs || []) {
+          if (String(s?.id || '') === id) s.globalPlayCount = count;
+        }
+        const formatted = formatGlobalPlays(count);
+        doc.querySelectorAll(`[data-global-plays-for="${CSS?.escape ? CSS.escape(id) : id.replace(/"/g, '\\"')}"]`).forEach(el => {
+          el.textContent = formatted;
+          el.title = `${formatted} plays (YouTube Music)`;
+        });
+      }
+    }
+
+    function hydrateGlobalPlays(songs, { scope = 'list', artist = '', album = '', nonce = ui.viewNonce, maxItems = 100, attempt = 0 } = {}) {
+      if (!ui.supportsGlobalPlays || typeof client.getGlobalPlayCounts !== 'function') return;
+      if (nonce !== ui.viewNonce || !Array.isArray(songs) || !songs.length) return;
+      const missing = [];
+      for (const s of songs) {
+        if (!s || !s.id || !s.artist || !s.title) continue;
+        const cached = Number(ui.globalPlaysCache?.get(String(s.id)) ?? s.globalPlayCount) || 0;
+        if (cached > 0) continue;
+        missing.push({ id: String(s.id), artist: String(s.artist), title: String(s.title), ...(s.album ? { album: String(s.album) } : {}) });
+        if (missing.length >= maxItems) break;
+      }
+      if (!missing.length) return;
+      client.getGlobalPlayCounts(missing, { scope, artist, album }).then(res => {
+        if (nonce !== ui.viewNonce) return;
+        applyGlobalPlayEntriesToDom(res?.entries || []);
+        if (res?.pending && attempt < 2) {
+          setTimeout(() => hydrateGlobalPlays(songs, { scope, artist, album, nonce, maxItems, attempt: attempt + 1 }), attempt === 0 ? 1500 : 3000);
+        }
+      }).catch(() => {});
+    }
+
+    function sortedDetailSongs(baseSongs) {
+      if (ui.detailSortKey !== 'globalPlayCount') return baseSongs.slice();
+      const enriched = baseSongs.map(s => {
+        const gp = Number(ui.globalPlaysCache?.get(String(s?.id || '')) ?? s?.globalPlayCount) || 0;
+        return gp > 0 && s.globalPlayCount !== gp ? { ...s, globalPlayCount: gp } : s;
+      });
+      return sortClassicSongs(enriched, 'globalPlayCount', ui.detailSortDir);
+    }
+
     async function showAlbumDetail(albumId, { updateHash = true, preloaded = null, fillInTries = 0 } = {}) {
       const nonce = ++ui.viewNonce;
       const signal = !preloaded && typeof beginViewLoad === 'function' ? beginViewLoad() : null;
@@ -6267,6 +6371,9 @@
         if (!album) { setError('Album not found.'); return; }
         const songs = album.song || [];
         ui.detailAlbum = album;
+        ui.detailBaseSongs = songs.slice();
+        ui.detailSortKey = 'default';
+        ui.detailSortDir = 'desc';
         ui.detailSongs = songs;
         const totalDur = songs.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
         const firstCodec = formatCodecBadge(songs[0]);
@@ -6275,16 +6382,29 @@
 
         const discs = new Set(songs.map(s => Number(s.discNumber) || 1));
         const multiDisc = discs.size > 1;
-        let lastDisc = null;
-        const rows = songs.map((s, idx) => {
-          let prefix = '';
-          const d = Number(s.discNumber) || 1;
-          if (multiDisc && d !== lastDisc) {
-            lastDisc = d;
-            prefix = `<div class="disc-header">Disc ${d}</div>`;
-          }
-          return prefix + trackRowHtml(s, idx, { showThumb: false, showNumber: true, hideAlbum: true, useListIndex: false, albumArtist: album.artist || '' });
-        }).join('');
+        const renderAlbumTable = list => {
+          const isSorted = ui.detailSortKey !== 'default';
+          let lastDisc = null;
+          const body = list.map((s, idx) => {
+            let prefix = '';
+            const d = Number(s.discNumber) || 1;
+            if (multiDisc && !isSorted && d !== lastDisc) {
+              lastDisc = d;
+              prefix = `<div class="disc-header">Disc ${d}</div>`;
+            }
+            return prefix + trackRowHtml(s, idx, { showThumb: false, showNumber: true, hideAlbum: true, useListIndex: isSorted, albumArtist: album.artist || '' });
+          }).join('');
+          return list.length
+            ? (typeof detailTrackHeadHtml === 'function' ? detailTrackHeadHtml({ showNumber: true, showThumb: false }) : '') + body
+            : stateCard('This album has no songs', 'Its files may have moved. A fresh library scan picks them up again.', { icon: 'pi-disc' });
+        };
+        const rows = renderAlbumTable(songs);
+        ui.detailSortRender = () => {
+          const ordered = sortedDetailSongs(ui.detailBaseSongs);
+          ui.detailSongs = ordered;
+          const table = $('main-stage')?.querySelector('.track-table');
+          if (table) table.innerHTML = renderAlbumTable(ordered);
+        };
 
         const discCount = discs.size;
         const songCount = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`;
@@ -6369,10 +6489,11 @@
                   ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-icon-sm in-more" data-share-detail="${esc(album.name || 'Shared Album')}" aria-label="Share" title="Share"><svg class="ic"><use href="#pi-share"/></svg><span class="btn-label">Share</span></button>` : ''}
                 </div>
               </header>
-              <section class="track-table">${rows || stateCard('This album has no songs', 'Its files may have moved. A fresh library scan picks them up again.', { icon: 'pi-disc' })}</section>
+              <section class="track-table">${rows}</section>
             </div>
           </section>`;
         if (!preloaded && typeof animateStage === 'function') animateStage();
+        if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(songs, { scope: 'album', artist: detailAlbumArtist, album: detailAlbumName, nonce });
         if (album.octoFillInPending && fillInTries < ALBUM_FILL_IN_TRIES) {
           followAlbumFillIn(albumId, nonce, fillInTries + 1, songs.length);
         }
@@ -6618,6 +6739,28 @@
           ? `<div class="detail-actions">${artistPlayBtns}${artistIsExternal ? '' : detailHeartHtml('artist', artist)}${pageMoreHtml()}${artistRadioBtns}${artistEditBtn}</div>`
           : '';
         const artistHeroBg = '<div class="detail-hero-bg" aria-hidden="true"></div>';
+        let artistSongs = [];
+        if (typeof client.getTopSongs === 'function' && artist.name) {
+          artistSongs = await client.getTopSongs(artist.name, 20, reqOpts).catch(() => []);
+        }
+        if (nonce !== ui.viewNonce) return;
+        if (!artistSongs.length && albums.length && typeof client.getAlbum === 'function') {
+          const sample = await Promise.all(albums.slice(0, 4).map(a => client.getAlbum(a.id, reqOpts).catch(() => null)));
+          if (nonce !== ui.viewNonce) return;
+          artistSongs = sample.flatMap(a => a?.song || []).slice(0, 30);
+        }
+        ui.detailBaseSongs = artistSongs.slice();
+        ui.detailSortKey = ui.supportsGlobalPlays ? 'globalPlayCount' : 'default';
+        ui.detailSortDir = 'desc';
+        ui.detailSongs = typeof sortedDetailSongs === 'function' ? sortedDetailSongs(ui.detailBaseSongs) : ui.detailBaseSongs.slice();
+        const renderArtistSongsTable = list => (typeof detailTrackHeadHtml === 'function' ? detailTrackHeadHtml({ showNumber: true, showThumb: true }) : '')
+          + list.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('');
+        ui.detailSortRender = () => {
+          const ordered = sortedDetailSongs(ui.detailBaseSongs);
+          ui.detailSongs = ordered;
+          const table = $('artist-top-tracks-table');
+          if (table) table.innerHTML = renderArtistSongsTable(ordered);
+        };
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="artists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
@@ -6630,6 +6773,10 @@
               ${artistEditAction}
             </div>
           </section>
+          ${ui.detailSongs.length ? `<section class="shelf">
+            <div class="shelf-head"><h2>Popular songs</h2></div>
+            <section class="track-table" id="artist-top-tracks-table">${renderArtistSongsTable(ui.detailSongs)}</section>
+          </section>` : ''}
           <section class="shelf">
             <div class="shelf-head"><h2>Albums</h2></div>
             ${albums.length
@@ -6637,6 +6784,7 @@
               : stateCard('No albums for this artist', 'Their songs may sit on compilations instead.', { icon: 'pi-disc' })}
           </section>`;
         if (typeof animateStage === 'function') animateStage();
+        if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(ui.detailBaseSongs, { scope: 'artist', artist: artist.name || '', nonce });
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err, () => showArtistDetail(artistId, { updateHash: false }));
@@ -6729,8 +6877,20 @@
         if (nonce !== ui.viewNonce) return;
         if (!pl) { setError('Playlist not found.'); return; }
         const songs = pl.entry || [];
+        ui.detailBaseSongs = songs.slice();
+        ui.detailSortKey = 'default';
+        ui.detailSortDir = 'desc';
         ui.detailSongs = songs;
-        const rows = songs.map((s, idx) => trackRowHtml(s, idx, { showThumb: true, showNumber: true, useListIndex: true })).join('');
+        const renderPlaylistTable = list => list.length
+          ? (typeof detailTrackHeadHtml === 'function' ? detailTrackHeadHtml({ showNumber: true, showThumb: true }) : '') + list.map((s, idx) => trackRowHtml(s, idx, { showThumb: true, showNumber: true, useListIndex: true })).join('')
+          : stateCard('This playlist is empty', 'Use the plus button on any song to add it here.', { icon: 'pi-plus' });
+        const rows = renderPlaylistTable(songs);
+        ui.detailSortRender = () => {
+          const ordered = sortedDetailSongs(ui.detailBaseSongs);
+          ui.detailSongs = ordered;
+          const table = $('main-stage')?.querySelector('.track-table');
+          if (table) table.innerHTML = renderPlaylistTable(ordered);
+        };
         applyPageLight(doc, pl.coverArt ? client.coverArtUrl(pl.coverArt, 160) : '');
         const plHeroBg = '<div class="detail-hero-bg" aria-hidden="true"></div>';
         $('main-stage').innerHTML = `
@@ -6755,8 +6915,9 @@
               </div>
             </div>
           </section>
-          <section class="track-table">${rows || stateCard('This playlist is empty', 'Use the plus button on any song to add it here.', { icon: 'pi-plus' })}</section>`;
+          <section class="track-table">${rows}</section>`;
         setNavActive('playlist');
+        if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(songs, { scope: 'list', nonce });
         doc.querySelectorAll('.sidebar-pl-btn').forEach(b => {
           const on = b.dataset.openPlaylist === String(playlistId);
           b.classList.toggle('active', on);
@@ -6808,8 +6969,20 @@
 
         let content = '';
         if (ui.favTab === 'songs') {
+          ui.detailBaseSongs = songs.slice();
+          ui.detailSortKey = 'default';
+          ui.detailSortDir = 'desc';
+          ui.detailSongs = songs;
+          const renderFavTable = list => (typeof detailTrackHeadHtml === 'function' ? detailTrackHeadHtml({ showNumber: true, showThumb: true }) : '')
+            + list.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('');
+          ui.detailSortRender = () => {
+            const ordered = sortedDetailSongs(ui.detailBaseSongs);
+            ui.detailSongs = ordered;
+            const table = $('main-stage')?.querySelector('.track-table.is-favorites');
+            if (table) table.innerHTML = renderFavTable(ordered);
+          };
           content = songs.length
-            ? `<section class="track-table is-favorites">${songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('')}</section>`
+            ? `<section class="track-table is-favorites">${renderFavTable(songs)}</section>`
             : stateCard('No favorite songs yet', "Tap the heart while a song plays, or pick Favorite in any song's menu, and it lands here.", { icon: 'pi-heart' });
         } else if (ui.favTab === 'albums') {
           content = albums.length
@@ -6832,6 +7005,7 @@
           </header>
           ${content}`;
         if (animate && typeof animateStage === 'function') animateStage();
+        if (ui.favTab === 'songs' && typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(songs, { scope: 'list', nonce, maxItems: 50 });
       };
 
       const cached = cache?.favorites || null;
@@ -7046,7 +7220,19 @@
       try {
         const songs = await client.getSongsByGenre(genre, 100, 0, reqOpts);
         if (nonce !== ui.viewNonce) return;
+        ui.detailBaseSongs = songs.slice();
+        ui.detailSortKey = 'default';
+        ui.detailSortDir = 'desc';
         ui.detailSongs = songs;
+        const renderGenreTable = list => list.length
+          ? (typeof detailTrackHeadHtml === 'function' ? detailTrackHeadHtml({ showNumber: true, showThumb: true }) : '') + list.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('')
+          : stateCard('No songs in this genre', 'Its songs may have been retagged since the last scan.', { icon: 'pi-disc' });
+        ui.detailSortRender = () => {
+          const ordered = sortedDetailSongs(ui.detailBaseSongs);
+          ui.detailSongs = ordered;
+          const table = $('main-stage')?.querySelector('.track-table');
+          if (table) table.innerHTML = renderGenreTable(ordered);
+        };
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="explore"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <header class="page-head">
@@ -7058,8 +7244,9 @@
               <span class="page-count">${songs.length}${songs.length >= 100 ? '+' : ''} ${songs.length === 1 ? 'song' : 'songs'}</span>
             </div>
           </header>
-          <section class="track-table">${songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('') || stateCard('No songs in this genre', 'Its songs may have been retagged since the last scan.', { icon: 'pi-disc' })}</section>`;
+          <section class="track-table">${renderGenreTable(songs)}</section>`;
         if (typeof animateStage === 'function') animateStage();
+        if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(songs, { scope: 'list', nonce, maxItems: 50 });
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err, () => showGenreDetail(genre, { updateHash: false }));
@@ -7078,7 +7265,18 @@
       try {
         const res = await client.search3(query, reqOpts);
         if (nonce !== ui.viewNonce) return;
+        ui.detailBaseSongs = (res.songs || []).slice();
+        ui.detailSortKey = 'default';
+        ui.detailSortDir = 'desc';
         ui.detailSongs = res.songs;
+        const renderSearchSongsTable = list => (typeof detailTrackHeadHtml === 'function' ? detailTrackHeadHtml({ showNumber: false, showThumb: true }) : '')
+          + list.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: false })).join('');
+        ui.detailSortRender = () => {
+          const ordered = sortedDetailSongs(ui.detailBaseSongs);
+          ui.detailSongs = ordered;
+          const table = $('main-stage')?.querySelector('.track-table');
+          if (table) table.innerHTML = renderSearchSongsTable(ordered);
+        };
         const empty = !res.artists.length && !res.albums.length && !res.songs.length;
         $('main-stage').innerHTML = `
           <header class="page-head">
@@ -7086,10 +7284,11 @@
             <div class="page-controls"><span class="page-count">Results for “${esc(query)}”</span></div>
           </header>
           ${empty ? stateCard(`Nothing matches “${query}”`, 'Check the spelling, or try part of an artist, album or song name.', { icon: 'pi-search' }) : ''}
-          ${res.songs.length ? `<section class="shelf"><div class="shelf-head"><h2>Songs</h2></div><section class="track-table">${res.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: false })).join('')}</section></section>` : ''}
+          ${res.songs.length ? `<section class="shelf"><div class="shelf-head"><h2>Songs</h2></div><section class="track-table">${renderSearchSongsTable(res.songs)}</section></section>` : ''}
           ${res.albums.length ? `<section class="shelf"><div class="shelf-head"><h2>Albums</h2></div><div class="album-grid">${res.albums.map(albumCardHtml).join('')}</div></section>` : ''}
           ${res.artists.length ? `<section class="shelf"><div class="shelf-head"><h2>Artists</h2></div><div class="artist-grid">${res.artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div></section>` : ''}`;
         if (typeof animateStage === 'function') animateStage();
+        if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(res.songs || [], { scope: 'list', nonce });
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err, () => showSearch(query, { updateHash: false }));
@@ -10075,6 +10274,8 @@
       ui.supportsManage = false;
       ui.supportsLyricsChoice = false;
       ui.supportsRadioFollowUp = false;
+      ui.supportsGlobalPlays = false;
+      ui.globalPlaysCache?.clear?.();
       ui.profilePromise = null;
       ui.playlists = [];
       ui.activePlaylistId = '';
@@ -10213,6 +10414,7 @@
       ui.supportsManage = hasExt('octoManage', 1);
       ui.supportsLyricsChoice = hasExt('octoLyrics', 1);
       ui.supportsRadioFollowUp = hasExt('octoRadioFollowUp', 1);
+      ui.supportsGlobalPlays = hasExt('octoGlobalPlays', 1);
       if (offered !== ui.supportsRadioDiscovery && typeof renderPlayerChrome === 'function') renderPlayerChrome(engine.getSnapshot());
     }
 
@@ -11874,6 +12076,20 @@
 
       if (ev.target.closest('#btn-create-playlist')) { openCreatePlaylistModal(); return; }
 
+      if (ev.target.closest('[data-detail-sort-plays]') && typeof ui.detailSortRender === 'function') {
+        if (ui.detailSortKey !== 'globalPlayCount') {
+          ui.detailSortKey = 'globalPlayCount';
+          ui.detailSortDir = 'desc';
+        } else if (ui.detailSortDir === 'desc') {
+          ui.detailSortDir = 'asc';
+        } else {
+          ui.detailSortKey = 'default';
+          ui.detailSortDir = 'desc';
+        }
+        ui.detailSortRender();
+        return;
+      }
+
       const playDetail = ev.target.closest('[data-play-detail]');
       if (playDetail && ui.detailSongs.length) {
         const startIdx = Number(playDetail.dataset.playDetail) || 0;
@@ -12676,6 +12892,7 @@
     fmtCompactDuration,
     parseCreatedTimestamp,
     sortClassicSongs,
+    formatGlobalPlays,
     sortClassicArtists,
     isLosslessSong,
     extractSongFilterFacets,

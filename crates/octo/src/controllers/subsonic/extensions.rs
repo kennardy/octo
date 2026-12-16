@@ -60,6 +60,10 @@ pub fn routes() -> RouteSet {
             get(apply_library_action).post(apply_library_action),
         )
         .subsonic("jukeboxControl", get(jukebox_control).post(jukebox_control))
+        .subsonic(
+            "getGlobalPlayCounts",
+            get(get_global_play_counts).post(get_global_play_counts),
+        )
 }
 
 /// The caller's own hearted downloads, while they run and for half an hour after, so the
@@ -184,6 +188,9 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
     }
     if settings.subsonic.download_on_playlist_add && mode.saves_outside() {
         reply = octo_subsonic::subsonic_response_builder::with_playlist_downloads_extension(reply, &format);
+    }
+    if state.global_plays.offered() {
+        reply = octo_subsonic::subsonic_response_builder::with_global_plays_extension(reply, &format);
     }
     reply = with_song_fix_extension(reply, &format);
     // The library manager: octoWanted for everyone while this server saves songs found online;
@@ -1095,4 +1102,202 @@ pub async fn jukebox_control(State(state): State<AppState>, req: Request) -> Res
         .subsonic_response_builder
         .create_error(&call.format(), 0, "Jukebox is not supported")
         .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct GlobalPlaysRequestBody {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    items: Vec<GlobalPlaysRequestItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct GlobalPlaysRequestItem {
+    id: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    album: Option<String>,
+}
+
+/// Stateless hydration endpoint (`POST` JSON or `GET` query `item=<id>\t<artist>\t<title>\t<album>`)
+/// advertised under `octoGlobalPlays` v1. Returns currently cached `globalPlayCount` values and
+/// triggers/reports background refresh status without blocking.
+pub async fn get_global_play_counts(State(state): State<AppState>, req: Request) -> AppResult {
+    use crate::services::global_plays::{RefreshScope, TrackQuery, track_norm_key};
+
+    let call = match SubsonicCall::read(&state, req).await {
+        Ok(call) => call,
+        Err(response) => return Ok(response),
+    };
+    let format = call.format();
+    let builder = &state.subsonic_response_builder;
+
+    let mut auth = call.parameters.clone();
+    auth.insert("f".into(), "json".into());
+    if !state.settings.startup_mode().is_octo() {
+        let Some(check) = call.proxy.relay_safe("rest/ping", &auth).await else {
+            return Ok(builder
+                .create_error(&format, 0, "Octo can't reach Navidrome to check who is asking")
+                .into_response());
+        };
+        if !is_successful_subsonic_response(&check.body, "json") {
+            return Ok(builder
+                .create_error(&format, 40, "Wrong username or password")
+                .into_response());
+        }
+    }
+
+    let mut items: Vec<TrackQuery> = Vec::new();
+    let mut scope_name = call.parameters.get("scope").cloned();
+    let mut scope_artist = call.parameters.get("artist").cloned();
+    let mut scope_album = call.parameters.get("album").cloned();
+
+    if !call.incoming.body.is_empty()
+        && let Ok(parsed) = serde_json::from_slice::<GlobalPlaysRequestBody>(&call.incoming.body)
+    {
+        if parsed.scope.is_some() {
+            scope_name = parsed.scope;
+        }
+        if parsed.artist.is_some() {
+            scope_artist = parsed.artist;
+        }
+        if parsed.album.is_some() {
+            scope_album = parsed.album;
+        }
+        for row in parsed.items.into_iter().take(100) {
+            if !row.id.is_empty() && !row.artist.trim().is_empty() && !row.title.trim().is_empty() {
+                items.push(TrackQuery {
+                    id: row.id,
+                    artist: row.artist,
+                    title: row.title,
+                    album: row.album.filter(|a| !a.trim().is_empty()),
+                });
+            }
+        }
+    }
+
+    // Also support GET ?item=<id>\t<artist>\t<title>\t<album>
+    if items.is_empty()
+        && let Some(query) = call.incoming.query.as_deref()
+    {
+        for (k, raw) in url::form_urlencoded::parse(query.as_bytes()) {
+            if !k.eq_ignore_ascii_case("item") {
+                continue;
+            }
+            let parts: Vec<&str> = raw.split('\t').collect();
+            if parts.len() >= 3
+                && !parts[0].is_empty()
+                && !parts[1].trim().is_empty()
+                && !parts[2].trim().is_empty()
+            {
+                items.push(TrackQuery {
+                    id: parts[0].to_string(),
+                    artist: parts[1].to_string(),
+                    title: parts[2].to_string(),
+                    album: parts
+                        .get(3)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+                if items.len() >= 100 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let lookup = state.global_plays.lookup_batch(&items).await;
+    let scope = match scope_name.as_deref() {
+        Some("artist") => {
+            let artist = scope_artist
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| items.first().map(|t| t.artist.clone()))
+                .unwrap_or_default();
+            if artist.is_empty() {
+                RefreshScope::List
+            } else {
+                RefreshScope::Artist(artist)
+            }
+        }
+        Some("album") => {
+            let artist = scope_artist
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| items.first().map(|t| t.artist.clone()))
+                .unwrap_or_default();
+            let album = scope_album
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| items.first().and_then(|t| t.album.clone()))
+                .unwrap_or_default();
+            if album.is_empty() {
+                RefreshScope::List
+            } else {
+                RefreshScope::Album { artist, album }
+            }
+        }
+        _ => RefreshScope::List,
+    };
+
+    let pending = if !lookup.need_refresh.is_empty() {
+        state
+            .global_plays
+            .schedule_refresh(scope, lookup.need_refresh)
+            .await
+    } else {
+        false
+    };
+
+    let mut entries: Vec<(String, i64)> = Vec::new();
+    for item in &items {
+        if let Some(key) = track_norm_key(&item.artist, &item.title)
+            && let Some(&plays) = lookup.by_key.get(&key)
+        {
+            entries.push((item.id.clone(), plays));
+        }
+    }
+
+    if format.eq_ignore_ascii_case("json") {
+        let entry_json: Vec<Value> = entries
+            .into_iter()
+            .map(|(id, plays)| serde_json::json!({ "id": id, "globalPlayCount": plays }))
+            .collect();
+        let body = serde_json::json!({
+            "subsonic-response": {
+                "status": "ok",
+                "version": "1.16.1",
+                "type": "Octo",
+                "openSubsonic": true,
+                "globalPlayCounts": {
+                    "pending": pending,
+                    "entry": entry_json,
+                }
+            }
+        });
+        Ok(SubsonicReply::json(&body).into_response())
+    } else {
+        let mut root = octo_subsonic::xml::XElement::new("subsonic-response");
+        root.set_attr("xmlns", "http://subsonic.org/restapi");
+        root.set_attr("status", "ok");
+        root.set_attr("version", "1.16.1");
+        root.set_attr("type", "Octo");
+        root.set_attr("openSubsonic", "true");
+        let mut container = octo_subsonic::xml::XElement::new("globalPlayCounts");
+        container.set_attr("pending", if pending { "true" } else { "false" });
+        for (id, plays) in entries {
+            let mut el = octo_subsonic::xml::XElement::new("entry");
+            el.set_attr("id", id);
+            el.set_attr("globalPlayCount", plays);
+            container.push(el);
+        }
+        root.push(container);
+        Ok(SubsonicReply::xml(&root).into_response())
+    }
 }

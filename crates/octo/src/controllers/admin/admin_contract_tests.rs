@@ -1431,8 +1431,8 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // Subsonic:OutsideMusic beside Subsonic:ExplicitFilter, and the own server's keys
     // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys),
     // then Soulseek:PreferHigherResolution and our fork's InstantHearts / DownloadOnPlaylistAdd /
-    // EditableImports keys, listed last.
-    assert_eq!(rows.len(), 244);
+    // EditableImports / GlobalPlays / GlobalPlaysTtlDays keys, listed last.
+    assert_eq!(rows.len(), 246);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()

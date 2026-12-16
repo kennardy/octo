@@ -748,6 +748,24 @@
         call('getSongsByGenre', { genre, count, offset }, null, opts).then(e => e.songsByGenre?.song || []),
       getRandomSongs: (size = 50, opts = {}) =>
         call('getRandomSongs', { size }, null, opts).then(e => e.randomSongs?.song || []),
+      getTopSongs: (artist, count = 20, opts = {}) =>
+        call('getTopSongs', { artist, count }, null, opts).then(e => e.topSongs?.song || []),
+      getGlobalPlayCounts: (items = [], { scope = 'list', artist = '', album = '', signal = null, timeoutMs = 8000 } = {}) =>
+        send('getGlobalPlayCounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            scope,
+            ...(artist ? { artist } : {}),
+            ...(album ? { album } : {}),
+            items: (items || []).slice(0, 100),
+          }),
+          contentType: 'application/json',
+          signal,
+          timeoutMs,
+        }).then(e => ({
+          pending: Boolean(e.globalPlayCounts?.pending),
+          entries: e.globalPlayCounts?.entry || [],
+        })),
       getSimilarSongs2: (id, count = 20, opts = {}) =>
         call('getSimilarSongs2', radioParams(id, count, opts?.discoveryPercent), null, opts).then(e => e.similarSongs2?.song || []),
       radioInParts,

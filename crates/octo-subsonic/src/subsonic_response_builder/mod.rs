@@ -265,6 +265,11 @@ pub const INSTANT_HEARTS_EXTENSION_VERSION: i32 = 1;
 pub const PLAYLIST_DOWNLOADS_EXTENSION: &str = "octoPlaylistDownloads";
 pub const PLAYLIST_DOWNLOADS_EXTENSION_VERSION: i32 = 1;
 
+/// octoGlobalPlays: global track play counts (from YouTube Music) attached as `globalPlayCount`
+/// on song rows and hydrated on cold visits via `getGlobalPlayCounts`.
+pub const GLOBAL_PLAYS_EXTENSION: &str = "octoGlobalPlays";
+pub const GLOBAL_PLAYS_EXTENSION_VERSION: i32 = 1;
+
 /// A getOpenSubsonicExtensions answer with [`INSTANT_HEARTS_EXTENSION`] added.
 pub fn with_instant_hearts_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
     const EXT: &[(&str, &[i32])] = &[(INSTANT_HEARTS_EXTENSION, &[INSTANT_HEARTS_EXTENSION_VERSION])];
@@ -288,6 +293,23 @@ pub fn with_playlist_downloads_extension(reply: SubsonicReply, format: &str) -> 
         PLAYLIST_DOWNLOADS_EXTENSION,
         &[PLAYLIST_DOWNLOADS_EXTENSION_VERSION],
     )];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, EXT)
+    } else {
+        merge_extensions_xml(&reply.body, EXT)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
+/// A getOpenSubsonicExtensions answer with [`GLOBAL_PLAYS_EXTENSION`] added.
+pub fn with_global_plays_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const EXT: &[(&str, &[i32])] = &[(GLOBAL_PLAYS_EXTENSION, &[GLOBAL_PLAYS_EXTENSION_VERSION])];
     let merged = if format.eq_ignore_ascii_case("json") {
         merge_extensions_json(&reply.body, EXT)
     } else {

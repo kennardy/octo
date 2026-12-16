@@ -281,6 +281,8 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Subsonic:InstantHearts",
     "Subsonic:DownloadOnPlaylistAdd",
     "Subsonic:EditableImports",
+    "Subsonic:GlobalPlays",
+    "Subsonic:GlobalPlaysTtlDays",
 ];
 
 /// What a set secret reads as on the config-sources page: always the same eight bullets, so the

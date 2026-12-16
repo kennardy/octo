@@ -899,15 +899,27 @@ test('motion system markup, zero-jolt play stack, buffering arc, back arrow, and
 
 test('classic library sort helpers order songs and artists cleanly with missing values at bottom', () => {
   const sampleSongs = [
-    { id: '1', title: 'Track 10', artist: 'B', album: 'Beta', created: '2024-01-01T00:00:00Z', playCount: 0, userRating: 0, year: 0, duration: 180 },
-    { id: '2', title: 'Track 2', artist: 'A', album: 'Alpha', created: '2025-05-01T00:00:00Z', playCount: 42, userRating: 5, year: 2023, duration: 240 },
-    { id: '3', title: 'Track 1', artist: '', album: '', created: '', playCount: 5, userRating: 3, year: 1999, duration: 120 },
+    { id: '1', title: 'Track 10', artist: 'B', album: 'Beta', created: '2024-01-01T00:00:00Z', playCount: 0, globalPlayCount: null, userRating: 0, year: 0, duration: 180 },
+    { id: '2', title: 'Track 2', artist: 'A', album: 'Alpha', created: '2025-05-01T00:00:00Z', playCount: 42, globalPlayCount: 2_400_000_000, userRating: 5, year: 2023, duration: 240 },
+    { id: '3', title: 'Track 1', artist: '', album: '', created: '', playCount: 5, globalPlayCount: 8_100_000, userRating: 3, year: 1999, duration: 120 },
   ];
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'title', 'asc').map(s => s.id), ['3', '2', '1']);
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'title', 'desc').map(s => s.id), ['1', '2', '3']);
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'artist', 'asc').map(s => s.id), ['2', '1', '3']);
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'playCount', 'desc').map(s => s.id), ['2', '3', '1']);
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'playCount', 'asc').map(s => s.id), ['3', '2', '1']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'globalPlayCount', 'desc').map(s => s.id), ['2', '3', '1']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'globalPlayCount', 'asc').map(s => s.id), ['3', '2', '1']);
+  assert.equal(App.formatGlobalPlays(null), '');
+  assert.equal(App.formatGlobalPlays(0), '');
+  assert.equal(App.formatGlobalPlays(842), '842');
+  assert.equal(App.formatGlobalPlays(1200), '1.2K');
+  assert.equal(App.formatGlobalPlays(2000), '2K');
+  assert.equal(App.formatGlobalPlays(363000), '363K');
+  assert.equal(App.formatGlobalPlays(8100000), '8.1M');
+  assert.equal(App.formatGlobalPlays(151000000), '151M');
+  assert.equal(App.formatGlobalPlays(2400000000), '2.4B');
+  assert.equal(App.formatGlobalPlays(2000000000), '2B');
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'rating', 'desc').map(s => s.id), ['2', '3', '1']);
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'year', 'desc').map(s => s.id), ['2', '3', '1']);
   assert.deepEqual(App.sortClassicSongs(sampleSongs, 'created', 'desc').map(s => s.id), ['2', '1', '3']);

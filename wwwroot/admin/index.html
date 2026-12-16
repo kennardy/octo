@@ -1187,6 +1187,21 @@
             </div>
             <div class="set-row">
               <div class="set-info">
+                <div class="set-info-t">Global play counts (YouTube Music)</div>
+                <div class="set-info-d">Shows rounded global play counts (e.g. 2.4B, 151M) from YouTube Music on every track list and enables popularity sorting across Web, Desktop, Android, and iOS.</div>
+                <div class="set-info-more">Cached in global-plays.db and refreshed lazily in the background when pages are visited. Advertises octoGlobalPlays v1 without changing personal play counts.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-global-plays" name="Subsonic.GlobalPlays" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Global play counts refresh interval (days)</div>
+                <div class="set-info-d">How many days cached YouTube Music play counts remain fresh before a background refresh runs on page visit (1–90).</div>
+              </div>
+              <input class="input input-num" type="number" id="f-global-plays-ttl-days" name="Subsonic.GlobalPlaysTtlDays" min="1" max="90" step="1" style="width:88px" />
+            </div>
+            <div class="set-row">
+              <div class="set-info">
                 <div class="set-info-t">Show who asked</div>
                 <div class="set-info-d">Shows who asked for each download in Fetched songs, the download notifications and the dashboard's In progress list.</div>
                 <div class="set-info-more">Off, names are left out there and in Better quality, older entries too; Hidden shows where a name was held back. Each heart, hold and follow still belongs to the person who made it, and the server log names them.</div>

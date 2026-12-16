@@ -2195,11 +2195,20 @@ _YTM_GATE = threading.BoundedSemaphore(int(os.environ.get("YTM_MAX_CONCURRENT", 
 _YTM_GATE_WAIT = float(os.environ.get("YTM_GATE_WAIT_SEC", "5"))
 # Background searches share one slot, so they never crowd out a radio someone is waiting on.
 _YTM_BG_GATE = threading.BoundedSemaphore(1)
+# Global play-count batch lookups have their own low-priority gate so they never compete with
+# playback, interactive search, or radio.
+_YTM_PLAYS_GATE = threading.BoundedSemaphore(int(os.environ.get("YTM_PLAYS_MAX_CONCURRENT", "2")))
 # One cache per kind, so a burst of radios never pushes the searches out.
-_YTM_CACHE: "dict[str, OrderedDict]" = {"search": OrderedDict(), "radio": OrderedDict(), "artist": OrderedDict()}
-_YTM_LIMIT = {"search": 2000, "radio": 500, "artist": 500}
+_YTM_CACHE: "dict[str, OrderedDict]" = {
+    "search": OrderedDict(),
+    "radio": OrderedDict(),
+    "artist": OrderedDict(),
+    "artist_plays": OrderedDict(),
+    "album_plays": OrderedDict(),
+}
+_YTM_LIMIT = {"search": 2000, "radio": 500, "artist": 500, "artist_plays": 1000, "album_plays": 1000}
 _YTM_LOCK = threading.Lock()
-_YTM_TTL = {"search": 24 * 3600, "radio": 3600, "artist": 3600}
+_YTM_TTL = {"search": 24 * 3600, "radio": 3600, "artist": 3600, "artist_plays": 6 * 3600, "album_plays": 6 * 3600}
 
 
 def _arg_int(name, default, low, high):
@@ -2209,7 +2218,7 @@ def _arg_int(name, default, low, high):
         return default
 
 
-def _ytm_cached(kind, key, load, bg=False):
+def _ytm_cached(kind, key, load, bg=False, gate=None):
     """A cached answer, else load() under the gate; None when the gate stays full.
     Background work has its own one-slot gate that never waits, and never fills the cache."""
     cache = _YTM_CACHE[kind]
@@ -2218,15 +2227,15 @@ def _ytm_cached(kind, key, load, bg=False):
         if hit and time.time() - hit[0] < _YTM_TTL[kind]:
             cache.move_to_end(key)
             return hit[1]
-    gate = _YTM_BG_GATE if bg else _YTM_GATE
-    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_YTM_GATE_WAIT)
+    use_gate = gate if gate is not None else (_YTM_BG_GATE if bg else _YTM_GATE)
+    taken = use_gate.acquire(blocking=False) if bg else use_gate.acquire(timeout=_YTM_GATE_WAIT)
     if not taken:
         return None
     try:
         value = load()
     finally:
-        gate.release()
-    if bg:
+        use_gate.release()
+    if bg and gate is None:
         return value
     with _YTM_LOCK:
         cache[key] = (time.time(), value)
@@ -2286,6 +2295,51 @@ def ytm_artist_radio():
         return jsonify(error="busy"), 503
     artist, rows = found
     return jsonify(artist=artist, tracks=rows)
+
+
+@app.get("/ytm/artist-plays")
+def ytm_artist_plays():
+    q = request.args.get("q", "").strip()
+    if not q:
+        abort(400, "missing q")
+    try:
+        found = _ytm_cached(
+            "artist_plays",
+            q.lower(),
+            lambda: ytm.artist_plays(q),
+            bg=_is_bg(),
+            gate=_YTM_PLAYS_GATE,
+        )
+    except Exception as e:
+        log.warning("ytm artist plays failed for %r: %s", q, e)
+        return jsonify(error="ytm_failed"), 502
+    if found is None:
+        return jsonify(error="busy"), 503
+    artist, rows = found
+    return jsonify(artist=artist, tracks=rows)
+
+
+@app.get("/ytm/album-plays")
+def ytm_album_plays():
+    artist = request.args.get("artist", "").strip()
+    album = request.args.get("album", "").strip()
+    if not album:
+        abort(400, "missing album")
+    try:
+        found = _ytm_cached(
+            "album_plays",
+            (artist.lower(), album.lower()),
+            lambda: ytm.album_plays(artist, album),
+            bg=_is_bg(),
+            gate=_YTM_PLAYS_GATE,
+        )
+    except Exception as e:
+        log.warning("ytm album plays failed for %r - %r: %s", artist, album, e)
+        return jsonify(error="ytm_failed"), 502
+    if found is None:
+        return jsonify(error="busy"), 503
+    matched_artist, matched_album, rows = found
+    return jsonify(artist=matched_artist, album=matched_album, tracks=rows)
 
 
 # --- Fresh resolves ---------------------------------------------------------------

@@ -78,6 +78,10 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/lastfm/scrobble", get(lastfm::get_last_fm_scrobbling))
         // Listening.
         .route("/api/admin/listening", get(listening::get_listening))
+        .route(
+            "/api/admin/global-plays",
+            get(get_global_plays_stats).delete(clear_global_plays_cache),
+        )
         .route("/api/admin/listening/clear", post(listening::clear_listening))
         .route("/api/admin/lastfm/check", post(lastfm::check_last_fm_credentials))
         .route(
@@ -273,6 +277,26 @@ mod mornye_row_tests;
 #[cfg(test)]
 #[path = "admin_downloads_tests.rs"]
 mod admin_downloads_tests;
+
+async fn get_global_plays_stats(
+    axum::extract::State(state): axum::extract::State<crate::app::AppState>,
+) -> axum::Json<crate::services::global_plays::GlobalPlaysStats> {
+    axum::Json(state.global_plays.stats().await)
+}
+
+async fn clear_global_plays_cache(
+    axum::extract::State(state): axum::extract::State<crate::app::AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match state.global_plays.clear().await {
+        Ok(()) => axum::Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
 
 #[cfg(test)]
 #[path = "accounts_tests.rs"]

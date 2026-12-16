@@ -192,6 +192,8 @@ pub fn render(
                 Node::Bool(subsonic.download_on_playlist_add),
             ),
             ("EditableImports", Node::Bool(subsonic.editable_imports)),
+            ("GlobalPlays", Node::Bool(subsonic.global_plays)),
+            ("GlobalPlaysTtlDays", n_num(subsonic.global_plays_ttl_days)),
             ("SkipOwnedSongs", Node::Bool(subsonic.skip_owned_songs)),
             (
                 "WaitForLosslessOnPlay",

@@ -527,6 +527,8 @@ pub struct AppInner {
     pub last_fm: Arc<LastFmService>,
     /// Album notes for Octo mode's `getAlbumInfo`, kept in `info-cache.db`.
     pub album_notes: Arc<crate::services::album_notes::AlbumNotes>,
+    /// Global track play counts from YouTube Music, cached in `global-plays.db`.
+    pub global_plays: Arc<crate::services::global_plays::GlobalPlaysService>,
     /// `LastFmScrobbleService` ("lastfm-scrobble" client): the scrobble queue and the
     /// dashboard's Connect flow, saving sessions through `settings_writer`.
     pub last_fm_scrobbles: Arc<LastFmScrobbleService>,
@@ -5457,7 +5459,7 @@ impl AppState {
         let inner = AppInner {
             settings_writer,
             restart_tracker: Arc::new(restart_tracker),
-            settings,
+            settings: settings.clone(),
             workers,
             album_rule,
             edit_written: stores.edit_written.clone(),
@@ -5557,6 +5559,11 @@ impl AppState {
             fetched_covers: Arc::new(crate::services::admin::FetchedCovers::new()),
             last_fm: integrations.last_fm,
             album_notes: Arc::new(crate::services::album_notes::AlbumNotes::new(&config_dir)),
+            global_plays: Arc::new(crate::services::global_plays::GlobalPlaysService::in_config(
+                &config_dir,
+                settings.clone(),
+                Arc::new(YouTubeMusicClient::new(&settings)),
+            )),
             last_fm_scrobbles: integrations.last_fm_scrobbles,
             listen_brainz: integrations.listen_brainz,
             notifications: integrations.notifications,
@@ -6338,7 +6345,7 @@ impl AppState {
         }
         let inner = AppInner {
             restart_tracker,
-            settings,
+            settings: settings.clone(),
             settings_writer,
             workers: Arc::new(WorkerSupervisor::new()),
             album_rule,
@@ -6437,6 +6444,11 @@ impl AppState {
             fetched_covers: Arc::new(crate::services::admin::FetchedCovers::new()),
             last_fm: integrations.last_fm,
             album_notes: Arc::new(crate::services::album_notes::AlbumNotes::new(&config_dir)),
+            global_plays: Arc::new(crate::services::global_plays::GlobalPlaysService::in_config(
+                &config_dir,
+                settings.clone(),
+                Arc::new(YouTubeMusicClient::new(&settings)),
+            )),
             last_fm_scrobbles: integrations.last_fm_scrobbles,
             listen_brainz: integrations.listen_brainz,
             notifications: integrations.notifications,

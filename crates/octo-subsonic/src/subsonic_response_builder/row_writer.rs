@@ -161,6 +161,7 @@ const CHILD: &[Rule] = &[
     open("groupings", Form::Texts, false, true),
     open("works", Form::Items, false, true),
     open("movements", Form::Items, false, true),
+    open("globalPlayCount", Form::Attr, false, true),
 ];
 
 /// Navidrome's `AlbumID3` and `OpenSubsonicAlbumID3`.

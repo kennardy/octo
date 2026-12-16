@@ -455,6 +455,7 @@ mod tests {
             duration_seconds: Some(seconds),
             video_type: Some(ATV.into()),
             is_explicit: None,
+            plays: None,
         }
     }
 

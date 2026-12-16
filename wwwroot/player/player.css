@@ -2932,6 +2932,117 @@ html[data-theme="daylight"] .track-row.is-playing .track-title { color: var(--ac
 .track-row:focus-within .track-tools,
 .track-row.is-playing .track-tools { opacity: 1; }
 .track-tools .star-rating { margin-right: 6px; }
+.track-plays {
+  width: 62px;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.detail-track-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 12px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+}
+.detail-track-head .dth-num {
+  width: 26px;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+.detail-track-head .dth-thumb {
+  width: 42px;
+  flex-shrink: 0;
+}
+.detail-track-head .dth-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.detail-track-head .dth-plays {
+  width: 62px;
+  flex-shrink: 0;
+  display: inline-flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: color var(--t-fast) ease;
+}
+.detail-track-head .dth-plays:hover,
+.detail-track-head .dth-plays.is-active {
+  color: var(--ink);
+}
+.detail-track-head .dth-plays .sort-ic {
+  width: 12px;
+  height: 12px;
+  color: var(--accent-bright);
+}
+html[data-theme="daylight"] .detail-track-head .dth-plays .sort-ic {
+  color: var(--accent);
+}
+.detail-track-head .dth-tools {
+  width: 210px;
+  flex-shrink: 0;
+}
+.album-main .detail-track-head .dth-tools {
+  display: none;
+}
+.album-main .track-row.has-global-plays {
+  position: relative;
+}
+.album-main .track-row.has-global-plays .track-tools {
+  position: absolute;
+  right: 132px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 2px 6px 2px 18px;
+  border-radius: var(--r-sm);
+  background: linear-gradient(90deg, transparent 0%, var(--bg-1, #14171d) 16%, var(--bg-1, #14171d) 100%);
+  pointer-events: none;
+}
+html[data-theme="daylight"] .album-main .track-row.has-global-plays .track-tools {
+  background: linear-gradient(90deg, transparent 0%, var(--bg-1, #f6f4ef) 16%, var(--bg-1, #f6f4ef) 100%);
+}
+.album-main .track-row.has-global-plays:hover .track-tools,
+.album-main .track-row.has-global-plays:focus-within .track-tools {
+  pointer-events: auto;
+}
+.album-main .track-row.has-global-plays .track-tools .star-rating {
+  display: none;
+}
+.album-main .track-row.has-global-plays .track-plays {
+  margin-left: auto;
+}
+.detail-track-head .dth-dur {
+  width: 48px;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
 .track-dur {
   width: 48px;
   text-align: right;
@@ -6068,13 +6179,13 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
 
 @media (max-width: 1120px) {
   .songs-col-plays,
-  .track-plays {
-    display: none;
+  .track-row.has-cols .track-plays {
+    width: 52px;
   }
   .songs-col-head,
   .track-row.has-cols {
-    grid-template-columns: 26px 42px minmax(0, 2.2fr) minmax(0, 1fr) 210px 48px;
-    column-gap: 12px;
+    grid-template-columns: 26px 42px minmax(0, 2.2fr) minmax(0, 1fr) 52px 210px 48px;
+    column-gap: 10px;
   }
 }
 
@@ -6085,8 +6196,11 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   }
   .songs-col-head,
   .track-row.has-cols {
-    grid-template-columns: 26px 42px minmax(0, 1fr) 210px 48px;
+    grid-template-columns: 26px 42px minmax(0, 1fr) 52px 210px 48px;
     column-gap: 10px;
+  }
+  .detail-track-head .dth-tools {
+    display: none;
   }
   .track-sub-album {
     display: inline;
@@ -6094,6 +6208,11 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
 }
 
 @media (max-width: 768px) {
+  .track-plays,
+  .detail-track-head .dth-plays {
+    width: 46px;
+    font-size: 11.5px;
+  }
   .songs-sheet,
   .track-table:where(:not(.songs-sheet .track-table):not(:empty):not(:has(> .state-card:only-child))) {
     padding: 6px;
