@@ -6285,10 +6285,10 @@
       }
     }
 
-    function detailTrackHeadHtml({ showNumber = true, showThumb = false } = {}) {
+    function detailTrackHeadHtml({ showNumber = true, showThumb = false, sortTarget = '1', sortKey = ui.detailSortKey, sortDir = ui.detailSortDir } = {}) {
       if (!ui.supportsGlobalPlays) return '';
-      const active = ui.detailSortKey === 'globalPlayCount';
-      const dir = ui.detailSortDir === 'asc' ? 'asc' : 'desc';
+      const active = sortKey === 'globalPlayCount';
+      const dir = sortDir === 'asc' ? 'asc' : 'desc';
       const chev = active
         ? `<svg class="ic sort-ic" aria-hidden="true"><use href="#${dir === 'desc' ? 'pi-chev-down' : 'pi-chev-up'}"/></svg>`
         : '';
@@ -6300,7 +6300,7 @@
         ${showNumber ? '<span class="dth-num">#</span>' : ''}
         ${showThumb ? '<span class="dth-thumb" aria-hidden="true"></span>' : ''}
         <span class="dth-title">Title</span>
-        <button type="button" class="dth-plays${active ? ' is-active' : ''}" data-detail-sort-plays="1" aria-sort="${ariaSort}" title="${tip}"><span>Plays</span>${chev}</button>
+        <button type="button" class="dth-plays${active ? ' is-active' : ''}" data-detail-sort-plays="${esc(sortTarget)}" aria-sort="${ariaSort}" title="${tip}"><span>Plays</span>${chev}</button>
         <span class="dth-tools" aria-hidden="true"></span>
         <span class="dth-dur">Time</span>
       </div>`;
@@ -6319,6 +6319,11 @@
         }
         for (const s of ui.detailBaseSongs || []) {
           if (String(s?.id || '') === id) s.globalPlayCount = count;
+        }
+        for (const list of Object.values(ui.detailLists || {})) {
+          for (const s of list || []) {
+            if (String(s?.id || '') === id) s.globalPlayCount = count;
+          }
         }
         const formatted = formatGlobalPlays(count);
         doc.querySelectorAll(`[data-global-plays-for="${CSS?.escape ? CSS.escape(id) : id.replace(/"/g, '\\"')}"]`).forEach(el => {
@@ -6349,13 +6354,120 @@
       }).catch(() => {});
     }
 
-    function sortedDetailSongs(baseSongs) {
-      if (ui.detailSortKey !== 'globalPlayCount') return baseSongs.slice();
+    function sortedDetailSongs(baseSongs, sortKey = ui.detailSortKey, sortDir = ui.detailSortDir) {
+      if (sortKey !== 'globalPlayCount') return baseSongs.slice();
       const enriched = baseSongs.map(s => {
         const gp = Number(ui.globalPlaysCache?.get(String(s?.id || '')) ?? s?.globalPlayCount) || 0;
         return gp > 0 && s.globalPlayCount !== gp ? { ...s, globalPlayCount: gp } : s;
       });
-      return sortClassicSongs(enriched, 'globalPlayCount', ui.detailSortDir);
+      return sortClassicSongs(enriched, 'globalPlayCount', sortDir);
+    }
+
+    const ARTIST_DISCOGRAPHY_BATCH_SIZE = 5;
+    const ARTIST_DISCOGRAPHY_INITIAL_ONLINE = 40;
+    const ARTIST_STRIPPABLE_TAG_RE = /^(?:(?:feat\.?|ft\.?|featuring|with)\b.*|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|explicit(?:\s+version)?|clean(?:\s+version)?|radio\s+edit|album\s+version|single\s+version|original\s+mix|original\s+version|bonus\s+track|deluxe(?:\s+edition|\s+version)?|explicit\s+edit)$/i;
+    const ARTIST_TRAILING_DASH_RE = /\s*[-\u2013\u2014]\s*(?:remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?|single\s+version|album\s+version|radio\s+edit|explicit|clean|original\s+mix|bonus\s+track|deluxe(?:\s+edition)?)\s*$/i;
+    const ARTIST_FEAT_SUFFIX_RE = /\s+(?:feat\.?|ft\.?|featuring)\s+.+$/i;
+
+    function normalizeDiscographyTitle(raw) {
+      let s = String(raw || '').trim();
+      if (!s) return '';
+      s = s.replace(/[\(\[]([^\)\]]+)[\)\]]/g, (_, inner) => {
+        const trimmed = String(inner || '').trim();
+        return ARTIST_STRIPPABLE_TAG_RE.test(trimmed) ? ' ' : ` (${trimmed.toLowerCase()}) `;
+      });
+      while (true) {
+        const next = s.replace(ARTIST_TRAILING_DASH_RE, '').trim();
+        if (next === s) break;
+        s = next;
+      }
+      s = s.replace(ARTIST_FEAT_SUFFIX_RE, '').toLowerCase();
+      s = s.replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/g, ' ').trim();
+      return s;
+    }
+
+    function isSongExternal(song) {
+      if (!song) return false;
+      if (typeof isExternalLive === 'function') return Boolean(isExternalLive(song));
+      return Boolean(song.isExternal || song.external);
+    }
+
+    function deduplicateArtistSongs(songs) {
+      if (!Array.isArray(songs) || songs.length <= 1) return (songs || []).slice();
+      const result = [];
+      const seenIds = new Set();
+      const byTitle = new Map();
+      for (const song of songs) {
+        if (!song) continue;
+        const id = String(song.id || '');
+        if (id && seenIds.has(id)) continue;
+        if (id) seenIds.add(id);
+        const key = normalizeDiscographyTitle(song.title);
+        if (!key) {
+          result.push(song);
+          continue;
+        }
+        const dur = Number(song.duration) || 0;
+        const ext = isSongExternal(song);
+        const bucket = byTitle.get(key) || [];
+        let matchIdx = -1;
+        for (const idx of bucket) {
+          const existingDur = Number(result[idx]?.duration) || 0;
+          if (dur <= 0 || existingDur <= 0 || Math.abs(existingDur - dur) <= 12) {
+            matchIdx = idx;
+            break;
+          }
+        }
+        if (matchIdx < 0) {
+          const newIdx = result.length;
+          result.push(song);
+          bucket.push(newIdx);
+          byTitle.set(key, bucket);
+        } else {
+          const existing = result[matchIdx];
+          const existingExt = isSongExternal(existing);
+          if (existingExt && !ext) {
+            result[matchIdx] = song;
+          } else if (existingExt && ext) {
+            const newPlays = Number(ui.globalPlaysCache?.get(id) ?? song.globalPlayCount) || 0;
+            const oldPlays = Number(ui.globalPlaysCache?.get(String(existing.id || '')) ?? existing.globalPlayCount) || 0;
+            if (newPlays > oldPlays) result[matchIdx] = song;
+          } else if (!existingExt && !ext) {
+            const newIdx = result.length;
+            result.push(song);
+            bucket.push(newIdx);
+            byTitle.set(key, bucket);
+          }
+        }
+      }
+      return result;
+    }
+
+    function orderDiscographyAlbums(albums) {
+      const list = Array.isArray(albums) ? albums : [];
+      const local = [];
+      const external = [];
+      for (const a of list) {
+        if (isSongExternal(a)) external.push(a);
+        else local.push(a);
+      }
+      const priority = a => {
+        const raw = Array.isArray(a?.releaseTypes) ? a.releaseTypes : (typeof a?.releaseType === 'string' ? [a.releaseType] : []);
+        const lower = raw.map(t => String(t || '').trim().toLowerCase());
+        if (!lower.length) return 0;
+        if (lower.some(t => t === 'compilation' || t === 'live' || t === 'remix' || t === 'dj-mix' || t === 'mixtape/street')) return 4;
+        if (lower.some(t => t === 'soundtrack' || t === 'broadcast' || t === 'spokenword' || t === 'interview')) return 3;
+        if (lower.some(t => t === 'single')) return 2;
+        if (lower.some(t => t === 'ep')) return 1;
+        return 0;
+      };
+      external.sort((a, b) => {
+        const pa = priority(a);
+        const pb = priority(b);
+        if (pa !== pb) return pa - pb;
+        return (Number(b?.year) || 0) - (Number(a?.year) || 0);
+      });
+      return [...local, ...external];
     }
 
     async function showAlbumDetail(albumId, { updateHash = true, preloaded = null, fillInTries = 0 } = {}) {
@@ -6739,28 +6851,184 @@
           ? `<div class="detail-actions">${artistPlayBtns}${artistIsExternal ? '' : detailHeartHtml('artist', artist)}${pageMoreHtml()}${artistRadioBtns}${artistEditBtn}</div>`
           : '';
         const artistHeroBg = '<div class="detail-hero-bg" aria-hidden="true"></div>';
-        let artistSongs = [];
+        const isExt = item => (typeof isSongExternal === 'function'
+          ? Boolean(isSongExternal(item))
+          : (typeof isExternalLive === 'function' ? Boolean(isExternalLive(item)) : Boolean(item?.isExternal || item?.external)));
+        const dedupSongs = list => {
+          const out = typeof deduplicateArtistSongs === 'function' ? deduplicateArtistSongs(list) : null;
+          return Array.isArray(out) ? out : list.slice();
+        };
+        const batchSize = typeof ARTIST_DISCOGRAPHY_BATCH_SIZE === 'number' ? ARTIST_DISCOGRAPHY_BATCH_SIZE : 5;
+        const initialOnline = typeof ARTIST_DISCOGRAPHY_INITIAL_ONLINE === 'number' ? ARTIST_DISCOGRAPHY_INITIAL_ONLINE : 40;
+        const maybeOrdered = typeof orderDiscographyAlbums === 'function' ? orderDiscographyAlbums(albums) : null;
+        const orderedAlbums = Array.isArray(maybeOrdered) ? maybeOrdered : albums.slice();
+        const localAlbums = orderedAlbums.filter(a => !isExt(a));
+        const onlineAlbums = orderedAlbums.filter(a => isExt(a));
+        const hasBothScopes = localAlbums.length > 0 && onlineAlbums.length > 0;
+        const artistState = {
+          nonce,
+          artist,
+          localAlbums,
+          onlineAlbums,
+          scope: 'all',
+          localSongs: [],
+          onlineSongs: [],
+          localLoaded: false,
+          onlineLoadedCount: 0,
+          onlineTarget: initialOnline,
+          loading: false,
+          allSortKey: 'default',
+          allSortDir: 'desc',
+        };
+        ui.artistDiscography = artistState;
+        ui.detailLists = {};
+
+        let topSongs = [];
         if (typeof client.getTopSongs === 'function' && artist.name) {
-          artistSongs = await client.getTopSongs(artist.name, 20, reqOpts).catch(() => []);
+          const rawTop = await client.getTopSongs(artist.name, 20, reqOpts).catch(() => []);
+          topSongs = Array.isArray(rawTop) ? rawTop : [];
         }
         if (nonce !== ui.viewNonce) return;
-        if (!artistSongs.length && albums.length && typeof client.getAlbum === 'function') {
-          const sample = await Promise.all(albums.slice(0, 4).map(a => client.getAlbum(a.id, reqOpts).catch(() => null)));
-          if (nonce !== ui.viewNonce) return;
-          artistSongs = sample.flatMap(a => a?.song || []).slice(0, 30);
-        }
-        ui.detailBaseSongs = artistSongs.slice();
+        ui.detailBaseSongs = topSongs.slice();
         ui.detailSortKey = ui.supportsGlobalPlays ? 'globalPlayCount' : 'default';
         ui.detailSortDir = 'desc';
-        ui.detailSongs = typeof sortedDetailSongs === 'function' ? sortedDetailSongs(ui.detailBaseSongs) : ui.detailBaseSongs.slice();
-        const renderArtistSongsTable = list => (typeof detailTrackHeadHtml === 'function' ? detailTrackHeadHtml({ showNumber: true, showThumb: true }) : '')
+        const maybeSortedTop = typeof sortedDetailSongs === 'function' ? sortedDetailSongs(ui.detailBaseSongs) : null;
+        ui.detailSongs = Array.isArray(maybeSortedTop) ? maybeSortedTop : ui.detailBaseSongs.slice();
+        ui.detailLists['artist-top'] = ui.detailSongs;
+
+        const renderTrackListHtml = (list, { sortTarget = '1', sortKey = ui.detailSortKey, sortDir = ui.detailSortDir } = {}) =>
+          (typeof detailTrackHeadHtml === 'function' ? (detailTrackHeadHtml({ showNumber: true, showThumb: true, sortTarget, sortKey, sortDir }) || '') : '')
           + list.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('');
-        ui.detailSortRender = () => {
+
+        const currentAllSongs = () => {
+          const base = artistState.scope === 'library'
+            ? artistState.localSongs.slice()
+            : dedupSongs([...artistState.localSongs, ...artistState.onlineSongs]);
+          const sorted = typeof sortedDetailSongs === 'function'
+            ? sortedDetailSongs(base, artistState.allSortKey, artistState.allSortDir)
+            : null;
+          return Array.isArray(sorted) ? sorted : base;
+        };
+
+        const renderArtistAllSection = () => {
+          if (nonce !== ui.viewNonce) return;
+          const ordered = currentAllSongs();
+          ui.detailLists['artist-all'] = ordered;
+          if (!ui.detailSongs.length) ui.detailSongs = ordered;
+          const table = $('artist-all-tracks-table');
+          if (table) {
+            if (ordered.length) {
+              table.innerHTML = renderTrackListHtml(ordered, {
+                sortTarget: 'artist-all',
+                sortKey: artistState.allSortKey,
+                sortDir: artistState.allSortDir,
+              });
+            } else if (artistState.loading) {
+              table.innerHTML = '<div class="state-inline">Loading songs…</div>';
+            } else {
+              table.innerHTML = '<div class="state-inline">No songs found.</div>';
+            }
+          }
+          const countEl = $('artist-all-count');
+          if (countEl) {
+            const totalTarget = Math.min(artistState.onlineTarget, onlineAlbums.length);
+            const suffix = artistState.scope === 'all' && artistState.loading && onlineAlbums.length
+              ? ` · loading ${artistState.onlineLoadedCount}/${totalTarget}`
+              : '';
+            countEl.textContent = ordered.length ? `${ordered.length}${suffix}` : (artistState.loading ? 'Loading…' : '0');
+          }
+          const foot = $('artist-all-footer');
+          if (foot) {
+            const remaining = onlineAlbums.length - artistState.onlineLoadedCount;
+            if (artistState.scope === 'all' && !artistState.loading && remaining > 0) {
+              foot.innerHTML = `<div class="load-more"><button type="button" class="btn" data-artist-load-more="1">Load more releases (${remaining} left)</button></div>`;
+            } else {
+              foot.innerHTML = '';
+            }
+          }
+          doc.querySelectorAll?.('[data-artist-songs-scope]')?.forEach?.(btn => {
+            const active = btn.dataset.artistSongsScope === artistState.scope;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+          });
+        };
+
+        const loadArtistDiscographyBatches = async targetOnline => {
+          if (typeof client.getAlbum !== 'function') return;
+          if (artistState.loading) return;
+          artistState.loading = true;
+          renderArtistAllSection();
+          try {
+            if (!artistState.localLoaded && localAlbums.length) {
+              const queue = localAlbums.slice();
+              while (queue.length) {
+                if (nonce !== ui.viewNonce) return;
+                const batch = queue.splice(0, batchSize);
+                const fetched = await Promise.all(batch.map(a => client.getAlbum(a.id, reqOpts).catch(() => null)));
+                if (nonce !== ui.viewNonce) return;
+                const chunk = fetched.flatMap(a => a?.song || []);
+                if (chunk.length) {
+                  artistState.localSongs.push(...chunk);
+                  renderArtistAllSection();
+                  if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(chunk, { scope: 'artist', artist: artist.name || '', nonce });
+                }
+              }
+              artistState.localLoaded = true;
+            }
+            const goal = Math.min(targetOnline, onlineAlbums.length);
+            while (artistState.onlineLoadedCount < goal) {
+              if (nonce !== ui.viewNonce) return;
+              const slice = onlineAlbums.slice(artistState.onlineLoadedCount, Math.min(artistState.onlineLoadedCount + batchSize, goal));
+              const fetched = await Promise.all(slice.map(a => client.getAlbum(a.id, reqOpts).catch(() => null)));
+              if (nonce !== ui.viewNonce) return;
+              artistState.onlineLoadedCount += slice.length;
+              const chunk = fetched.flatMap(a => a?.song || []);
+              if (chunk.length) {
+                artistState.onlineSongs.push(...chunk);
+                if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(chunk, { scope: 'artist', artist: artist.name || '', nonce });
+              }
+              renderArtistAllSection();
+            }
+          } finally {
+            artistState.loading = false;
+            renderArtistAllSection();
+          }
+        };
+        artistState.render = renderArtistAllSection;
+        artistState.loadMore = () => {
+          artistState.onlineTarget += initialOnline;
+          loadArtistDiscographyBatches(artistState.onlineTarget);
+        };
+        artistState.getSongsForPlayback = async () => {
+          if (artistState.scope === 'library') {
+            if (!artistState.localLoaded) await loadArtistDiscographyBatches(0);
+            return currentAllSongs();
+          }
+          if (!artistState.localLoaded || artistState.onlineLoadedCount < Math.min(artistState.onlineTarget, onlineAlbums.length)) {
+            await loadArtistDiscographyBatches(artistState.onlineTarget);
+          }
+          return currentAllSongs();
+        };
+
+        ui.detailSortRender = target => {
+          if (target === 'artist-all') {
+            renderArtistAllSection();
+            return;
+          }
           const ordered = sortedDetailSongs(ui.detailBaseSongs);
           ui.detailSongs = ordered;
+          ui.detailLists['artist-top'] = ordered;
           const table = $('artist-top-tracks-table');
-          if (table) table.innerHTML = renderArtistSongsTable(ordered);
+          if (table) table.innerHTML = renderTrackListHtml(ordered, { sortTarget: 'artist-top' });
         };
+
+        const scopeToggleHtml = hasBothScopes
+          ? `<div class="pill-bar is-compact" role="tablist" aria-label="Song scope">
+              <button type="button" class="pill active" data-artist-songs-scope="all" aria-selected="true">All</button>
+              <button type="button" class="pill" data-artist-songs-scope="library" aria-selected="false">In library</button>
+            </div>`
+          : '';
+
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="artists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
@@ -6775,16 +7043,29 @@
           </section>
           ${ui.detailSongs.length ? `<section class="shelf">
             <div class="shelf-head"><h2>Popular songs</h2></div>
-            <section class="track-table" id="artist-top-tracks-table">${renderArtistSongsTable(ui.detailSongs)}</section>
+            <section class="track-table" id="artist-top-tracks-table" data-track-list="artist-top">${renderTrackListHtml(ui.detailSongs, { sortTarget: 'artist-top' })}</section>
           </section>` : ''}
           <section class="shelf">
             <div class="shelf-head"><h2>Albums</h2></div>
             ${albums.length
               ? `<div class="album-grid">${albums.map(albumCardHtml).join('')}</div>`
               : stateCard('No albums for this artist', 'Their songs may sit on compilations instead.', { icon: 'pi-disc' })}
-          </section>`;
+          </section>
+          ${albums.length ? `<section class="shelf" id="artist-all-section">
+            <div class="shelf-head artist-all-head">
+              <div class="artist-all-title"><h2>All songs</h2><span class="meta-chip" id="artist-all-count">Loading…</span></div>
+              ${scopeToggleHtml}
+            </div>
+            <section class="track-table" id="artist-all-tracks-table" data-track-list="artist-all"><div class="state-inline">Loading songs…</div></section>
+            <div id="artist-all-footer"></div>
+          </section>` : ''}`;
         if (typeof animateStage === 'function') animateStage();
-        if (typeof hydrateGlobalPlays === 'function') hydrateGlobalPlays(ui.detailBaseSongs, { scope: 'artist', artist: artist.name || '', nonce });
+        if (typeof hydrateGlobalPlays === 'function' && ui.detailBaseSongs.length) {
+          hydrateGlobalPlays(ui.detailBaseSongs, { scope: 'artist', artist: artist.name || '', nonce });
+        }
+        if (albums.length) {
+          Promise.resolve().then(() => loadArtistDiscographyBatches(artistState.onlineTarget)).catch(() => {});
+        }
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err, () => showArtistDetail(artistId, { updateHash: false }));
@@ -7896,11 +8177,18 @@
       btn.setAttribute('aria-busy', 'true');
       const nonce = ui.viewNonce;
       try {
-        const songs = [];
-        const albums = (artist.album || []).slice();
-        while (albums.length && songs.length < SONGS_QUEUE_CAP) {
-          const some = await Promise.all(albums.splice(0, 6).map(a => client.getAlbum(a.id)));
-          some.forEach(a => songs.push(...(a?.song || [])));
+        let songs = [];
+        if (ui.artistDiscography && ui.artistDiscography.nonce === nonce && typeof ui.artistDiscography.getSongsForPlayback === 'function') {
+          songs = await ui.artistDiscography.getSongsForPlayback();
+        } else {
+          const rawOrdered = typeof orderDiscographyAlbums === 'function' ? orderDiscographyAlbums(artist.album || []) : null;
+          const albums = (Array.isArray(rawOrdered) ? rawOrdered : (artist.album || [])).slice();
+          while (albums.length && songs.length < SONGS_QUEUE_CAP) {
+            const some = await Promise.all(albums.splice(0, 6).map(a => client.getAlbum(a.id).catch(() => null)));
+            some.forEach(a => songs.push(...(a?.song || [])));
+          }
+          const deduped = typeof deduplicateArtistSongs === 'function' ? deduplicateArtistSongs(songs) : null;
+          if (Array.isArray(deduped)) songs = deduped;
         }
         if (nonce !== ui.viewNonce) return;
         if (!songs.length) {
@@ -12076,7 +12364,38 @@
 
       if (ev.target.closest('#btn-create-playlist')) { openCreatePlaylistModal(); return; }
 
-      if (ev.target.closest('[data-detail-sort-plays]') && typeof ui.detailSortRender === 'function') {
+      const scopeBtn = ev.target.closest('[data-artist-songs-scope]');
+      if (scopeBtn && ui.artistDiscography && ui.artistDiscography.nonce === ui.viewNonce) {
+        const nextScope = scopeBtn.dataset.artistSongsScope === 'library' ? 'library' : 'all';
+        if (ui.artistDiscography.scope !== nextScope) {
+          ui.artistDiscography.scope = nextScope;
+          ui.artistDiscography.render?.();
+        }
+        return;
+      }
+
+      if (ev.target.closest('[data-artist-load-more]') && ui.artistDiscography && ui.artistDiscography.nonce === ui.viewNonce) {
+        ui.artistDiscography.loadMore?.();
+        return;
+      }
+
+      const sortPlaysBtn = ev.target.closest('[data-detail-sort-plays]');
+      if (sortPlaysBtn && typeof ui.detailSortRender === 'function') {
+        const target = sortPlaysBtn.dataset.detailSortPlays || '1';
+        if (target === 'artist-all' && ui.artistDiscography && ui.artistDiscography.nonce === ui.viewNonce) {
+          const st = ui.artistDiscography;
+          if (st.allSortKey !== 'globalPlayCount') {
+            st.allSortKey = 'globalPlayCount';
+            st.allSortDir = 'desc';
+          } else if (st.allSortDir === 'desc') {
+            st.allSortDir = 'asc';
+          } else {
+            st.allSortKey = 'default';
+            st.allSortDir = 'desc';
+          }
+          ui.detailSortRender('artist-all');
+          return;
+        }
         if (ui.detailSortKey !== 'globalPlayCount') {
           ui.detailSortKey = 'globalPlayCount';
           ui.detailSortDir = 'desc';
@@ -12086,7 +12405,7 @@
           ui.detailSortKey = 'default';
           ui.detailSortDir = 'desc';
         }
-        ui.detailSortRender();
+        ui.detailSortRender(target);
         return;
       }
 
@@ -12240,9 +12559,11 @@
       }
 
       const row = ev.target.closest('.track-row[data-song-idx]');
-      if (row && ui.detailSongs.length) {
+      const listKey = row?.closest?.('[data-track-list]')?.dataset?.trackList;
+      const activeList = (listKey && ui.detailLists?.[listKey]) || ui.detailSongs;
+      if (row && activeList?.length) {
         const idx = Number(row.dataset.songIdx) || 0;
-        const song = ui.detailSongs[idx];
+        const song = activeList[idx];
         const clickMode = prefs?.getUser?.().defaultTrackClick || 'playQueue';
         if (clickMode === 'playNext' && song) {
           engine.playNext(song);
@@ -12257,11 +12578,11 @@
             engine.playNext(song);
             engine.next(false);
           }
-        } else if (ui.detailSongs.length > SONGS_QUEUE_CAP) {
-          const start = Math.max(0, Math.min(idx - 50, ui.detailSongs.length - SONGS_QUEUE_CAP));
-          playTracksWithUndo(ui.detailSongs.slice(start, start + SONGS_QUEUE_CAP), idx - start);
+        } else if (activeList.length > SONGS_QUEUE_CAP) {
+          const start = Math.max(0, Math.min(idx - 50, activeList.length - SONGS_QUEUE_CAP));
+          playTracksWithUndo(activeList.slice(start, start + SONGS_QUEUE_CAP), idx - start);
         } else {
-          playTracksWithUndo(ui.detailSongs, idx);
+          playTracksWithUndo(activeList, idx);
         }
       }
     });

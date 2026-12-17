@@ -2160,6 +2160,12 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   font-variant-numeric: tabular-nums;
   opacity: 0.84;
 }
+.pill-bar.is-compact { padding: 2px; gap: 2px; }
+.pill-bar.is-compact .pill { height: 26px; padding: 0 11px; font-size: 12px; }
+.artist-all-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.artist-all-title { display: inline-flex; align-items: center; gap: 10px; }
+.artist-all-title h2 { margin: 0; }
+.state-inline { padding: 14px 12px; color: var(--ink-2); font-size: 13px; }
 .load-more { display: flex; justify-content: center; margin-top: 32px; }
 /* Album sort: six choices do not fit a segmented row, so it is one quiet dropdown that says
  * the current order in words, with a small chevron */
